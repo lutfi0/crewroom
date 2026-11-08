@@ -3,3 +3,8 @@ export { scan, type ScanOptions } from "./scan.js";
 export { SafeFs, AccessDenied } from "./safe-fs.js";
 export { redact } from "./redact.js";
 export { toolPaths, readRoots, type ToolPaths } from "./paths.js";
+export * from "./staff/crew.js";
+export { buildDigest, digestText, staffable, type DigestEntry, type DigestOptions } from "./staff/digest.js";
+export { ClaudeCliRunner, RunnerError, parseCliResult, type LlmRunner, type ClaudeCliOptions } from "./staff/runner.js";
+export { staff, applyProposal, pendingEntries, systemPrompt, userPrompt, PROPOSAL_SCHEMA, type Proposal, type ApplyResult, type StaffOptions } from "./staff/staffing.js";
+export { dataDir, crewFile, loadCrew, saveCrew } from "./store.js";
