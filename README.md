@@ -16,9 +16,16 @@ working, who needs you and who is done.
 
 ![The office: crew members at their desks, with today's list on the right](docs/images/office.jpg)
 
-> Status: early version (MVP). Windows today; a macOS build is included but unsigned.
-> No installer has been published yet, so for now Crewroom is built from source
-> (see [Build it yourself](#build-it-yourself)).
+> Status: early version. Windows today; a macOS build can be made from source but is unsigned.
+
+## Install
+
+1. Open the [latest release](https://github.com/lutfi0/crewroom/releases/latest) and download the
+   file that ends in `x64-setup.exe`.
+2. Run it. Windows may show a blue "Windows protected your PC" box, because the installer is not
+   signed with a paid Microsoft certificate: click **More info**, then **Run anyway**.
+3. Crewroom opens when the installer finishes. Later versions arrive by themselves: Crewroom tells
+   you when one is out and installs it when you press **Update now**.
 
 ## What you see
 
