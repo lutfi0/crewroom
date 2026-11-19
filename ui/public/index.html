@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost" />
+    <title>Crewroom</title>
+    <link rel="icon" href="icon.png" />
+    <link rel="stylesheet" href="xterm.css" />
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header id="top">
+      <div class="brand"><img class="logo" src="icon.png" alt="" />Crewroom<span id="version" class="version"></span></div>
+      <nav id="views" class="views" hidden><button id="viewOffice" class="tab"></button><button id="viewDesk" class="tab"></button></nav>
+      <div id="counts" class="counts"></div>
+      <div class="spacer"></div>
+      <div id="busy" class="busy" hidden></div>
+      <button id="themeBtn" class="btn small secondary">Theme</button>
+      <button id="settingsBtn" class="btn small secondary">Settings</button>
+    </header>
+    <main>
+      <section id="officeWrap">
+        <canvas id="office"></canvas>
+        <div id="loading" class="overlay">
+          <div class="loadbox">
+            <canvas id="loadCanvas" width="160" height="78"></canvas>
+            <div id="loadText"></div>
+          </div>
+        </div>
+      </section>
+      <aside id="panel"></aside>
+      <section id="desk" hidden></section>
+      <div id="personOver" hidden><div id="personOverCard" class="personover-card"></div></div>
+    </main>
+    <div id="modal" hidden></div>
+    <div id="toast" class="toast" hidden></div>
+    <script src="app.js"></script>
+  </body>
+</html>

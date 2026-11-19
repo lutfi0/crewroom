@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": {
+      "../target/release/crewroom-mcp.exe": "crewroom-mcp.exe"
+    }
+  }
+}

@@ -1,0 +1,192 @@
+// Release builds on Windows are GUI apps (no console window).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod commands;
+mod connect;
+mod engine;
+mod state;
+mod term;
+
+use state::{load_settings, AppState, Inner, Settings};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Mutex;
+use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+
+/// Brings the main window to the front (second launch, notification click).
+pub fn focus_main_window(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        if w.is_minimized().unwrap_or(false) {
+            let _ = w.unminimize();
+        }
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+fn build_state(app: &tauri::AppHandle) -> AppState {
+    let dir = commands::data_dir();
+    let home = crewroom_core::paths::home_dir();
+    let settings_file = dir.join("settings.json");
+    let first_run = !settings_file.exists() && !dir.join("archive").exists();
+    let mut settings: Settings = load_settings(&settings_file);
+    // A new install keeps its notes where the person can find them. Existing installs stay where they are.
+    if first_run && std::env::var_os("CREWROOM_HOME").is_none() && settings.vault_path.is_empty() {
+        if let Some(docs) = dirs::document_dir() {
+            settings.vault_path = docs.join("Crewroom").to_string_lossy().into_owned();
+            let _ = state::save_settings(&dir, &settings_file, &settings);
+        }
+    }
+    // A crew file this version cannot fully read is copied aside before anything can save over it.
+    let mut crew_skipped = 0;
+    let mut crew_error = None;
+    let crew = match crewroom_core::store::load_crew_checked(&dir) {
+        Ok((c, skipped)) => {
+            if skipped > 0 {
+                crewroom_core::store::keep_newer_copy(&dir);
+                crew_skipped = skipped;
+            }
+            c
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            crewroom_core::store::keep_newer_copy(&dir);
+            crew_error = Some(e.to_string());
+            crewroom_core::staff::crew::empty_crew(None)
+        }
+    };
+    // A connected install keeps the copy of the MCP server in the data folder as new as the app,
+    // so a tool never keeps running an old one after an update.
+    if settings.connected {
+        if let Some(src) = connect::find_mcp_binary() {
+            let _ = connect::install_mcp_binary(&dir, &src);
+        }
+        // Installs that connected before the helper was allowed to run without asking get that too.
+        // The same goes for the instructions, which are also refreshed when their wording changes in an update.
+        let helper = connect::installed_mcp_path(&dir);
+        std::thread::spawn(move || {
+            connect::set_auto_allow(true);
+            connect::set_guidance(true);
+            connect::set_hook(true, &helper);
+        });
+    }
+    // An existing crew from an earlier version counts as onboarded.
+    if !crew.members.is_empty() && !settings.onboarded {
+        settings.onboarded = true;
+    }
+    AppState {
+        inner: Mutex::new(Inner {
+            settings,
+            crew,
+            last: None,
+            tools: vec![],
+            runner_names: vec![],
+            busy: None,
+            last_error: None,
+            global_agents: BTreeMap::new(),
+            launches: vec![],
+            last_presence: HashMap::new(),
+            limited: HashSet::new(),
+            last_ai_run: 0,
+            last_archive: 0,
+            archiving: false,
+            crew_skipped,
+            crew_error,
+            mcp_check: None,
+            tool_issues: vec![],
+            tool_peak: HashMap::new(),
+            tool_files: HashMap::new(),
+        }),
+        cache: Mutex::new(Default::default()),
+        dir,
+        home,
+        version: app.package_info().version.to_string(),
+        locale: sys_locale::get_locale(),
+    }
+}
+
+fn main() {
+    // On macOS and Linux a desktop launch has a bare PATH; add the one the person's shell has so their AI tools are found.
+    crewroom_core::launch::fix_path_for_gui();
+    // Test runs (CREWROOM_SCRIPT / CREWROOM_SNAPSHOT) may run next to a normal copy.
+    let test_run = std::env::var_os("CREWROOM_SCRIPT").is_some() || std::env::var_os("CREWROOM_SNAPSHOT").is_some() || std::env::var_os("CREWROOM_DEBUG_VIEW").is_some();
+    let mut builder = tauri::Builder::default();
+    if !test_run {
+        // One Crewroom at a time: opening it again brings the existing window forward.
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            focus_main_window(app);
+        }));
+    }
+    builder
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .setup(|app| {
+            let handle = app.handle().clone();
+            app.manage(build_state(&handle));
+            // The window is created here (not from tauri.conf.json alone) so navigation can be locked:
+            // no leaving the app page, no popups. There is no application menu.
+            let cfg = app.config().app.windows.first().cloned().ok_or("no window configured")?;
+            let w = WebviewWindowBuilder::from_config(app.handle(), &cfg)?
+                .on_navigation(|url| matches!(url.scheme(), "tauri" | "ipc" | "about" | "asset") || url.host_str() == Some("tauri.localhost") || url.host_str() == Some("ipc.localhost") || url.host_str() == Some("localhost"))
+                .build()?;
+            let h = handle.clone();
+            w.on_window_event(move |e| {
+                if let WindowEvent::ThemeChanged(_) = e {
+                    engine::apply_appearance(&h);
+                }
+            });
+            engine::apply_appearance(&handle);
+            let _ = WebviewUrl::default();
+            engine::start_background(handle);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::office_get,
+            commands::onboard_build,
+            commands::onboard_finish,
+            commands::office_sort,
+            commands::member_update,
+            commands::member_merge,
+            commands::member_remove,
+            commands::session_move,
+            commands::member_open,
+            commands::member_current,
+            commands::session_peek,
+            commands::session_open,
+            commands::desk_list,
+            commands::desk_read,
+            commands::desk_picture,
+            commands::desk_reveal,
+            commands::term_open,
+            commands::term_new,
+            commands::term_write,
+            commands::term_resize,
+            commands::term_close,
+            commands::member_ack,
+            commands::session_hide,
+            commands::connect_set,
+            commands::connect_test,
+            commands::member_start,
+            commands::member_handoff,
+            commands::handoff_start,
+            commands::member_rules_draft,
+            commands::member_suggest_tool,
+            commands::member_set_tool,
+            commands::member_folders,
+            commands::member_set_folders,
+            commands::member_work_folders,
+            commands::member_set_work_folders,
+            commands::member_set_persona,
+            commands::member_rules_save,
+            commands::member_rules_remove,
+            commands::settings_set,
+            commands::crew_reset,
+            commands::open_data,
+            commands::open_site,
+            commands::open_archive,
+            commands::open_obsidian,
+            commands::debug_log,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Crewroom");
+}

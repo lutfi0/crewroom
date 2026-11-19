@@ -1,0 +1,1045 @@
+// The desk: every conversation in one list, and the one that is open read as a chat.
+// The text comes from the tool's own history file, so it works for conversations running in any
+// terminal or app, and keeps working when a tool changes how its screen looks.
+//
+// A conversation can also be carried on here: its tool then runs in a terminal inside Crewroom.
+// That terminal is the real thing and one key away; the chat is the same conversation read from
+// the tool's history, and what is typed under it is typed into that terminal.
+import type { MemberView } from "@crewroom/core";
+import { FitAddon } from "@xterm/addon-fit";
+import { Terminal } from "@xterm/xterm";
+import { ago, t, toolName, where } from "./i18n.js";
+import { portrait, toolColor } from "./office.js";
+
+export interface DeskRow {
+  key: string;
+  tool: string;
+  memberId?: string | null;
+  title: string;
+  folder?: string | null;
+  origin?: string | null;
+  startedAt?: string | null;
+  lastAt?: string | null;
+  userMessages: number;
+  assistantMessages: number;
+  tokens?: number | null;
+  models: string[];
+  /** Changes whenever the conversation does. */
+  stamp: string;
+  /** Open in some window right now, as far as its tool says. */
+  live?: boolean;
+  /** Open in a terminal inside Crewroom. */
+  here?: boolean;
+  /** How it stands right now: working, waiting (it asked something), done (it reported back) or off. */
+  state?: string;
+  /** Started here a moment ago: its tool has not written a history yet, so there is only its terminal. */
+  isNew?: boolean;
+}
+/** A tool a new conversation can be started in. */
+export interface DeskTool { id: string; label: string }
+/** One thing the tool did while answering. `path` is the file it touched, when there is one. */
+export interface DeskStep { name: string; what?: string; path?: string }
+/** A picture in the conversation: a file on this computer, or the picture itself as a data address. */
+export interface DeskPicture { path?: string; data?: string }
+export interface TermJoin { replay: string; end: number; fresh: boolean }
+export interface TermData { key: string; data: string; end: number }
+export interface TermApi {
+  open(key: string, cols: number, rows: number): Promise<TermJoin>;
+  write(key: string, data: string): Promise<unknown>;
+  resize(key: string, cols: number, rows: number): Promise<unknown>;
+  close(key: string): Promise<unknown>;
+  onData(fn: (e: TermData) => void): void;
+  onExit(fn: (e: { key: string }) => void): void;
+  /** A new conversation's terminal got its real key. */
+  onMoved(fn: (e: { from: string; to: string }) => void): void;
+}
+export interface DeskTurn { role: string; text: string; steps?: DeskStep[]; pictures?: DeskPicture[] }
+export interface DeskTalk { key: string; stamp: string; total: number; from: number; turns: DeskTurn[] }
+
+export interface DeskDeps {
+  list(): Promise<DeskRow[]>;
+  read(key: string, all?: boolean): Promise<DeskTalk>;
+  members(): MemberView[];
+  /** Whether the app is past loading and the first-run steps. */
+  ready(): boolean;
+  explain(e: unknown): string;
+  toast(text: string): void;
+  term: TermApi;
+  /** A picture file as a data address; nothing when it is gone or too large. */
+  picture(path: string): Promise<string | null | undefined>;
+  /** Shows a file in the file manager. */
+  reveal(path: string): void;
+  /** Says the person has dealt with what this member's conversations asked or reported. */
+  ack(memberId: string): void;
+  /** Continues the conversation in a window of its own, outside Crewroom. */
+  resume(key: string): void;
+  /** The terminal tools a new conversation can be started in: for this member, or for nobody yet. */
+  tools(memberId?: string): DeskTool[];
+  /** Starts a new conversation in a clean terminal here and says which key it is listed under. */
+  newTerm(memberId: string | undefined, tool: string, cols: number, rows: number): Promise<{ key: string; pasted?: boolean }>;
+  /** Asks, then takes the conversation out of Crewroom. */
+  remove(key: string): void;
+  /** Hands the conversation to another member, a new one, or nobody. */
+  move(key: string, to: string): void;
+  /** Who the conversation can be handed to: members that take its tool, without its current owner. */
+  moveOptions(key: string, current?: string): { id: string; name: string; role: string }[];
+  /** Sorts the conversations that belong to nobody into jobs. */
+  sort(): void;
+  /** How many conversations are waiting to be sorted. */
+  pending(): number;
+  openPerson(id: string): void;
+  onToggle(open: boolean): void;
+}
+
+export interface Desk {
+  /** Shows the desk, on this conversation when one is given; `start` also carries it on in its terminal here. */
+  open(key?: string, start?: boolean): void;
+  /** How many conversations are at work, waiting for the person or just finished. */
+  counts(): Record<string, number>;
+  /** Starts a new conversation in a clean terminal here, for a member or for nobody yet, and shows it. */
+  startNew(memberId: string | undefined, tool: string): void;
+  /** Shows the desk with one member's conversations unfolded. */
+  openMember(id: string): void;
+  close(): void;
+  toggle(): void;
+  isOpen(): boolean;
+  /** Called when the app has fresh data. */
+  update(): void;
+  /** How many terminals are running inside Crewroom. */
+  running(): number;
+}
+
+/** A terminal inside Crewroom and what the window knows about it. */
+interface Tm {
+  /** The conversation it belongs to. A new conversation's changes once, to its real key. */
+  key: string;
+  x: Terminal;
+  fit: FitAddon;
+  el: HTMLDivElement;
+  /** Drawn on the page (a terminal can run before anyone looks at it). */
+  mounted: boolean;
+  /** Its tool is running and this window is receiving its output. */
+  alive: boolean;
+  joining?: Promise<boolean>;
+  /** How much of the output has been drawn. */
+  seen: number;
+  /** Output that arrived while joining. */
+  queue: TermData[];
+  lastOut: number;
+}
+
+/** Conversations shown per person before "more" is asked for. */
+const PER_GROUP = 8;
+/** Messages longer than this start folded. */
+const LONG_TURN = 2500;
+/** Conversations whose text is kept in memory. */
+const KEEP_TALKS = 8;
+/** A tool that has printed nothing for this long after starting is taken to be waiting for input. */
+const SETTLED_MS = 2000;
+/** How long a tool gets to start before a message is typed into it anyway. */
+const START_MS = 25_000;
+/** A sent message that has not shown up in the history after this long is reported. */
+const UNSEEN_MS = 90_000;
+/** How often an open chat is read again while its terminal runs here. */
+const FOLLOW_MS = 2000;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const NOBODY = "-";
+const NOW = "now";
+/** Steps listed when an answer's steps are opened. */
+const MAX_STEPS = 60;
+const PREF = "crewroom.deskView";
+/** Conversations that need the person come before the ones still at work, then the finished ones. */
+const STATE_ORDER: Record<string, number> = { waiting: 0, working: 1, done: 2 };
+const baseName = (p: string) => p.split(/[\\/]/).pop() ?? p;
+
+/** The colour of the tool a conversation is in: tools are coloured by the name they start with. */
+const STARTS_AS: Record<string, string> = { "claude-code": "claude", antigravity: "agy", "gemini-cli": "gemini", zcode: "zcode-app" };
+const colorOf = (tool: string) => toolColor(STARTS_AS[tool] ?? tool);
+
+const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
+const fold = (s: string) => s.toLocaleLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/ı/g, "i");
+
+function compact(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+  if (n >= 1_000) return `${Math.round(n / 1_000)}K`;
+  return String(n);
+}
+
+/** Inline marks of an already escaped line: `code` and **bold**. */
+function inline(escaped: string): string {
+  return escaped.replace(/`([^`\n]+)`/g, "<code>$1</code>").replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
+}
+
+/** An answer as HTML: code blocks, inline code, bold and headings. Everything else stays as typed. */
+export function answerHtml(src: string): string {
+  return src
+    .split("```")
+    .map((part, i) => {
+      if (i % 2 === 0) {
+        const text = part.replace(/^\n+|\n+$/g, "");
+        return text ? `<div class="turn-t">${inline(esc(text)).replace(/^#{1,6} (.*)$/gm, "<b>$1</b>")}</div>` : "";
+      }
+      // The first line of a code block names its language when it is one short word.
+      const nl = part.indexOf("\n");
+      const first = nl >= 0 ? part.slice(0, nl).trim() : "";
+      const code = nl >= 0 && /^[\w+#.-]{0,20}$/.test(first) ? part.slice(nl + 1) : part;
+      return `<pre><code>${esc(code.replace(/\n$/, ""))}</code></pre>`;
+    })
+    .join("");
+}
+
+export function initDesk(d: DeskDeps): Desk {
+  const root = document.getElementById("desk")!;
+  root.innerHTML = `<aside id="deskRail"><div class="rail-top"><div class="rail-row"><input id="deskSearch" type="search" spellcheck="false" autocomplete="off"/><button id="deskNew" class="btn small"></button></div><div id="deskNewMenu" class="chooser" hidden></div><select id="deskTools" class="rail-pick" hidden></select></div><div id="deskList"></div></aside>
+    <div id="deskMain"><div id="deskHead" class="desk-head"></div><div id="deskBody" class="desk-body"></div><div id="deskTerm" class="desk-term" hidden></div><div id="deskFoot" class="desk-foot"></div></div>`;
+  const search = document.getElementById("deskSearch") as HTMLInputElement;
+  const listEl = document.getElementById("deskList")!;
+  const toolsEl = document.getElementById("deskTools") as HTMLSelectElement;
+  const newBtn = document.getElementById("deskNew") as HTMLButtonElement;
+  const newMenu = document.getElementById("deskNewMenu")!;
+  /** Whose new conversation the tool list is open for: a member's id, null for nobody yet; closed when unset. */
+  let newFor: string | null | undefined;
+  /** The conversation whose "move" chooser is open under its title. */
+  let moveFor: string | undefined;
+  const headEl = document.getElementById("deskHead")!;
+  const bodyEl = document.getElementById("deskBody")!;
+  const footEl = document.getElementById("deskFoot")!;
+  const termEl = document.getElementById("deskTerm")!;
+
+  let on = false;
+  let rows: DeskRow[] = [];
+  let listed = false;
+  let listing = false;
+  let openKey: string | undefined;
+  let query = "";
+  /** The one AI tool whose conversations are listed; all of them when unset. */
+  let onlyTool: string | undefined;
+  let lastTools = "";
+  /** Keys in the order the list shows them, for moving up and down. */
+  let order: string[] = [];
+  /** The next drawing of the chat starts at its end. */
+  let jump = false;
+  const talks = new Map<string, DeskTalk>();
+  const errors = new Map<string, string>();
+  const reading = new Set<string>();
+  const wantAll = new Set<string>();
+  const closed = new Set<string>([NOBODY]);
+  const fullGroups = new Set<string>();
+  const unfolded = new Set<string>();
+  const terms = new Map<string, Tm>();
+  /** Conversations whose view the person chose by hand: true for the terminal, false for the chat. */
+  const modeOf = new Map<string, boolean>();
+  /** The view a conversation opens in: the terminal, unless the person last chose the chat. */
+  let preferTerm = true;
+  try {
+    preferTerm = localStorage.getItem(PREF) !== "chat";
+  } catch {
+    /* the terminal stays the default */
+  }
+  const isTerm = (key: string) => modeOf.get(key) ?? preferTerm;
+  /** Conversations whose tool the person asked to run here. Looking at one never starts it. */
+  const wantStart = new Set<string>();
+  /** The conversation's tool is running here, or about to. */
+  const runsHere = (key: string) => {
+    const tm = terms.get(key);
+    return !!(tm?.alive || tm?.joining) || wantStart.has(key);
+  };
+  /** A conversation is shown as its terminal only while its tool runs here; otherwise it is read as a chat. */
+  const showsTerm = (key: string) => runsHere(key) && isTerm(key);
+  const openSteps = new Set<string>();
+  const zoomed = new Set<string>();
+  /** Picture files already fetched (null: not there any more). */
+  const pics = new Map<string, string | null>();
+  const drafts = new Map<string, string>();
+  /** Messages typed here that the tool's history does not show yet. */
+  const unseen = new Map<string, { text: string; total: number; at: number }>();
+  const last = { list: "", head: "", body: "", foot: "" };
+
+  const rowOf = (key?: string) => rows.find((r) => r.key === key);
+  const memberOf = (r?: DeskRow) => (r?.memberId ? d.members().find((m) => m.id === r.memberId) : undefined);
+
+  /** How the conversation stands right now; nothing for one that is at rest. */
+  function presenceOf(r: DeskRow): string | undefined {
+    return r.state && r.state in STATE_ORDER ? r.state : undefined;
+  }
+
+  function paint(el: HTMLElement): void {
+    el.querySelectorAll<HTMLImageElement>("img[data-portrait]").forEach((img) => {
+      img.src = portrait(img.dataset.portrait!, { agent: img.dataset.agent === "1" });
+    });
+  }
+
+  // ---------- list ----------
+
+  function matches(r: DeskRow, q: string): boolean {
+    const m = memberOf(r);
+    return fold([r.title, r.folder ?? "", toolName(r.tool), m?.name ?? "", m?.role ?? ""].join(" ")).includes(q);
+  }
+
+  const stateText = (p?: string) => (p === "working" ? t("working") : p === "waiting" ? t("waiting") : p === "done" ? t("doneTitle") : "");
+
+  /** One conversation in the list. `who` names its person, for the list of what is going on now. */
+  function rowHtml(r: DeskRow, who = false): string {
+    const p = presenceOf(r);
+    const sub = who ? [memberOf(r)?.name ?? t("deskNobody"), stateText(p)] : [toolName(r.tool), ago(r.lastAt ?? undefined)];
+    return `<li><button class="dr ${r.key === openKey ? "on" : ""}" data-key="${esc(r.key)}" title="${esc(r.title)}">
+      <span class="dr-t">${p ? `<span class="dot ${p}" title="${esc(stateText(p))}"></span>` : ""}${esc(r.isNew ? t("deskNew") : r.title || t("deskUntitled"))}${r.here ? ` <span class="here" title="${esc(t("deskHere"))}">&gt;_</span>` : ""}</span>
+      <span class="small muted">${esc(sub.filter(Boolean).join(" · "))}</span></button></li>`;
+  }
+
+  function groupHtml(id: string, head: string, own: DeskRow[], searching: boolean, tip = ""): string {
+    // The unassigned group carries the sorting button: this is where the person sees what belongs to nobody.
+    const pending = id === NOBODY ? d.pending() : 0;
+    if (!own.length && !pending) return "";
+    const open = searching || !closed.has(id);
+    const all = searching || fullGroups.has(id);
+    // The open conversation stays in view even when it is older than the first few.
+    const cut = all ? own : own.filter((r, i) => i < PER_GROUP || r.key === openKey);
+    if (open) order.push(...cut.map((r) => r.key).filter((k) => !order.includes(k)));
+    const plus = id === NOBODY ? "" : `<button class="dg-new" data-new="${esc(id)}" title="${esc(t("deskNewFor", { name: d.members().find((m) => m.id === id)?.name ?? "" }))}" aria-label="${esc(t("deskNew"))}">+</button>`;
+    const sort = pending ? `<button class="link dg-sort" data-sort="1">${esc(t("placeNow"))} (${pending})</button>` : "";
+    return `<div class="dg"><div class="dg-top"><button class="dg-h" data-group="${esc(id)}" aria-expanded="${open}" title="${esc(tip)}">${head}<span class="small muted">${own.length || pending}</span>${open ? "" : `<span class="dg-a">▸</span>`}</button>${sort}${plus}</div>
+      ${open ? `<ul class="dg-l">${cut.map((r) => rowHtml(r)).join("")}${cut.length < own.length ? `<li class="dg-more"><button class="link" data-more="${esc(id)}">${esc(t("deskMore", { n: own.length - cut.length }))}</button></li>` : ""}</ul>` : ""}</div>`;
+  }
+
+  /** The list of tools a new conversation can be started in, under the search box. */
+  function renderNewMenu(): void {
+    newBtn.textContent = `+ ${t("deskNew")}`;
+    newBtn.title = t("deskNewHint");
+    newBtn.setAttribute("aria-expanded", String(newFor !== undefined));
+    newMenu.hidden = newFor === undefined;
+    if (newFor === undefined) return;
+    const m = newFor ? d.members().find((x) => x.id === newFor) : undefined;
+    const tools = d.tools(m?.id);
+    newMenu.innerHTML = `<div class="pick-h">${esc(m ? t("deskNewFor", { name: m.name }) : t("deskNewNobody"))}</div>${
+      tools.length ? tools.map((tl) => `<button class="pick" data-new-tool="${esc(tl.id)}">&gt;_ ${esc(tl.label)}</button>`).join("") : `<p class="small muted">${esc(t("deskNewNone"))}</p>`
+    }`;
+  }
+
+  function startNew(memberId: string | undefined, tool: string): void {
+    newFor = undefined;
+    renderNewMenu();
+    show(true);
+    const size = openKey ? terms.get(openKey)?.fit.proposeDimensions() : undefined;
+    void d.newTerm(memberId, tool, size?.cols || 120, size?.rows || 32).then(
+      async (r) => {
+        modeOf.set(r.key, true);
+        wantStart.add(r.key);
+        openKey = r.key;
+        if (memberId) closed.delete(memberId);
+        if (r.pasted) d.toast(t("startedPaste", { tool: d.tools(memberId).find((x) => x.id === tool)?.label ?? tool }));
+        render();
+        await refresh();
+      },
+      (e) => d.toast(d.explain(e)),
+    );
+  }
+
+  function renderList(): void {
+    renderNewMenu();
+    search.placeholder = t("deskSearch");
+    const q = fold(query.trim());
+    // One button per AI tool that has conversations, most used first. Picking one lists only its conversations under everyone.
+    const count = new Map<string, number>();
+    for (const r of rows) count.set(r.tool, (count.get(r.tool) ?? 0) + 1);
+    if (onlyTool && !count.has(onlyTool)) onlyTool = undefined;
+    const pick = (tool: string | undefined, label: string, n: number) => `<option value="${esc(tool ?? "")}">${esc(label)} · ${n}</option>`;
+    const tools = count.size > 1 ? [pick(undefined, t("deskAllTools"), rows.length), ...[...count].sort((a, b) => b[1] - a[1]).map(([tool, n]) => pick(tool, toolName(tool), n))].join("") : "";
+    if (tools !== lastTools) {
+      lastTools = tools;
+      toolsEl.innerHTML = tools;
+      toolsEl.hidden = !tools;
+    }
+    toolsEl.value = onlyTool ?? "";
+    toolsEl.title = t("deskToolHint");
+    toolsEl.classList.toggle("on", !!onlyTool);
+    toolsEl.style.setProperty("--tool", onlyTool ? colorOf(onlyTool) : "transparent");
+    const shown = rows.filter((r) => (!onlyTool || r.tool === onlyTool) && (!q || matches(r, q)));
+    const by = new Map<string, DeskRow[]>();
+    for (const r of shown) {
+      const id = r.memberId && memberOf(r) ? r.memberId : NOBODY;
+      by.set(id, [...(by.get(id) ?? []), r]);
+    }
+    // People who are at work come first, then whoever talked last. Rows already come newest first.
+    const rank = (m: MemberView) => (m.activity.presence === "off" ? 1 : 0);
+    const people = d.members().filter((m) => by.has(m.id)).sort((a, b) => rank(a) - rank(b) || (by.get(b.id)![0]!.lastAt ?? "").localeCompare(by.get(a.id)![0]!.lastAt ?? ""));
+    order = [];
+    // What is going on right now, across everyone: who needs an answer, who is at work, who just finished.
+    const now = shown.filter((r) => presenceOf(r)).sort((a, b) => STATE_ORDER[a.state!]! - STATE_ORDER[b.state!]!);
+    order.push(...now.map((r) => r.key));
+    const nowHtml = now.length ? `<div class="now"><div class="now-h">${esc(t("deskNow"))} · ${now.length}</div><ul class="dg-l">${now.map((r) => rowHtml(r, true)).join("")}</ul></div>` : "";
+    const parts = people.map((m) =>
+      groupHtml(
+        m.id,
+        `<img alt="" data-portrait="${esc(m.id)}" data-agent="${m.profile ? 1 : 0}"/><span class="who"><b>${esc(m.name)}</b></span>${m.activity.presence === "off" ? "" : `<span class="dot ${m.activity.presence}"></span>`}`,
+        by.get(m.id)!,
+        !!q,
+        m.role,
+      ),
+    );
+    parts.push(groupHtml(NOBODY, `<span class="who"><b>${esc(t("deskNobody"))}</b></span>`, by.get(NOBODY) ?? [], !!q));
+    const html = nowHtml + parts.join("") || `<p class="small muted desk-none">${esc(!listed ? t("deskReading") : q ? t("deskNoMatch") : t("deskNone"))}</p>`;
+    if (html === last.list) return;
+    last.list = html;
+    const scroll = listEl.scrollTop;
+    listEl.innerHTML = html;
+    listEl.scrollTop = scroll;
+    paint(listEl);
+  }
+
+  // ---------- the open conversation ----------
+
+  function headHtml(r: DeskRow | undefined): string {
+    if (!openKey) return "";
+    if (!r) return `<h2>${esc(t("deskUntitled"))}</h2>`;
+    const m = memberOf(r);
+    const facts = [
+      ...r.models.slice(0, 2),
+      typeof r.tokens === "number" ? t("deskTokens", { n: compact(r.tokens) }) : "",
+      r.isNew ? "" : t("deskMessages", { n: r.userMessages }),
+      r.lastAt ? ago(r.lastAt) : "",
+    ].filter(Boolean);
+    const bits = [
+      m ? `<button class="link strong desk-who" data-act="person" data-id="${esc(m.id)}" title="${esc(t("deskPerson", { name: m.name }))}"><img alt="" data-portrait="${esc(m.id)}" data-agent="${m.profile ? 1 : 0}"/>${esc(m.name)}</button>` : `<span class="muted">${esc(t("deskNobody"))}</span>`,
+      `<span class="tag tool" style="--tool:${colorOf(r.tool)}">${esc(where(r.tool, r.origin ?? undefined))}</span>`,
+      r.folder ? `<span class="tag">${esc(r.folder)}</span>` : "",
+      `<span class="muted desk-facts">${esc(facts.join(" · "))}</span>`,
+    ];
+    const term = showsTerm(r.key) && !blocked(r);
+    const p = presenceOf(r);
+    const acts = [
+      // An answer that asked or reported something can be marked as dealt with, here as in the office.
+      m && (p === "waiting" || p === "done") ? `<button class="btn small secondary" data-act="ack" data-id="${esc(m.id)}">${esc(t("ack"))}</button>` : "",
+      r.isNew ? "" : `<button class="link quiet" data-act="move" title="${esc(t("whose"))}">${esc(t("move"))}</button>`,
+      r.isNew ? "" : `<button class="link quiet" data-act="remove" title="${esc(t("deleteHint"))}">${esc(t("delete"))}</button>`,
+    ];
+    const tab = (mode: string, label: string, on: boolean) => `<button class="tab ${on ? "on" : ""}" data-act="mode" data-mode="${mode}" ${r.isNew && mode === "chat" ? "disabled" : ""}>${esc(label)}</button>`;
+    // A conversation open in another window has one view here, so there is nothing to switch.
+    const views = blocked(r) ? "" : `<span class="views" title="${esc(t("deskModeHint"))}">${tab("chat", t("deskChat"), !term)}${tab("term", t("deskTerminal"), term)}</span>`;
+    return `<div class="desk-title"><h2 title="${esc(r.title)}">${esc(r.isNew ? t("deskNew") : r.title || t("deskUntitled"))}</h2>${views}</div>
+      <div class="desk-meta">${bits.filter(Boolean).join("")}<span class="desk-acts">${acts.join("")}</span></div>${moveFor === r.key ? moveChooserHtml(r) : ""}`;
+  }
+
+  /** Who this conversation can be handed to, under its title: the same choice the office used to keep. */
+  function moveChooserHtml(r: DeskRow): string {
+    const opts = d.moveOptions(r.key, r.memberId ?? undefined)
+      .map((m) => `<button class="pick" data-act="move-to" data-to="${esc(m.id)}">${esc(m.name)} <span class="muted">${esc(m.role)}</span></button>`)
+      .join("");
+    return `<div class="chooser desk-move">${opts}
+      <button class="pick strong" data-act="move-to" data-to="new">${esc(t("newPerson"))}</button>
+      <button class="pick" data-act="move-to" data-to="none">${esc(t("nobody"))}</button></div>`;
+  }
+
+  /** What the tool did on the way to an answer: one line that opens into the list of steps. */
+  function stepsHtml(steps: DeskStep[], id: string): string {
+    const count = new Map<string, number>();
+    for (const s of steps) count.set(s.name, (count.get(s.name) ?? 0) + 1);
+    const names = [...count].map(([n, c]) => (c > 1 ? `${n} ×${c}` : n)).join(", ");
+    const open = openSteps.has(id);
+    const list = open
+      ? `<div class="steps-l">${steps.slice(0, MAX_STEPS).map((s) => `<div class="step"><b>${esc(s.name)}</b> <span>${esc(s.what ?? "")}</span>${
+          s.path ? ` <button class="link" data-act="reveal" data-path="${esc(s.path)}" title="${esc(s.path)}">${esc(t("deskReveal"))}</button>` : ""
+        }</div>`).join("")}${steps.length > MAX_STEPS ? `<div class="step muted">+${steps.length - MAX_STEPS}</div>` : ""}</div>`
+      : "";
+    return `<button class="steps-h" data-act="steps" data-turn="${esc(id)}" aria-expanded="${open}">${open ? "▾" : "▸"} ${esc(t("deskSteps", { n: steps.length }))} <span class="muted">${esc(names)}</span></button>${list}`;
+  }
+
+  /** A picture from the conversation. One on this computer is fetched once, then shown; a click goes to where it is. */
+  function pictureHtml(p: DeskPicture, id: string, i: number): string {
+    if (p.path) {
+      if (!pics.has(p.path)) {
+        const path = p.path;
+        pics.set(path, null);
+        void d.picture(path).then((src) => {
+          if (!src) return;
+          pics.set(path, src);
+          renderMain();
+        }).catch(() => undefined);
+      }
+      const src = pics.get(p.path);
+      return src ? `<button class="pic" data-act="reveal" data-path="${esc(p.path)}" title="${esc(`${t("deskReveal")}: ${p.path}`)}"><img alt="" src="${esc(src)}"/><span class="small">${esc(baseName(p.path))}</span></button>` : "";
+    }
+    const pid = `${id}/${i}`;
+    return p.data ? `<button class="pic ${zoomed.has(pid) ? "big" : ""}" data-act="zoom" data-pic="${esc(pid)}"><img alt="" src="${esc(p.data)}"/></button>` : "";
+  }
+
+  function turnHtml(tn: DeskTurn, index: number, name: string): string {
+    const person = tn.role === "person";
+    const id = `${openKey}#${index}`;
+    const long = tn.text.length > LONG_TURN;
+    const clip = long && !unfolded.has(id);
+    const text = !tn.text ? "" : person ? `<div class="turn-t">${esc(tn.text)}</div>` : answerHtml(tn.text);
+    const pictures = (tn.pictures ?? []).map((p, i) => pictureHtml(p, id, i)).join("");
+    return `<div class="turn ${person ? "person" : "assistant"} ${clip ? "clip" : ""}"><span class="who">${esc(person ? t("deskYou") : name)}</span>${
+      tn.steps?.length ? stepsHtml(tn.steps, id) : ""
+    }<div class="turn-b">${text}</div>${pictures ? `<div class="pics">${pictures}</div>` : ""}${
+      long ? `<button class="link" data-act="unfold" data-turn="${esc(id)}">${esc(clip ? t("deskUnfold") : t("deskFold"))}</button>` : ""
+    }</div>`;
+  }
+
+  function bodyHtml(r: DeskRow | undefined): string {
+    if (!openKey) return `<div class="desk-empty"><div class="desk-prompt">&gt;_</div>${esc(listed && !rows.length ? t("deskNone") : t("deskEmpty"))}<div class="small">${esc(t("deskKeys"))}</div></div>`;
+    const err = errors.get(openKey);
+    if (err) return `<div class="card error small">${esc(err)}</div>`;
+    const talk = talks.get(openKey);
+    if (!talk) return `<div class="desk-empty">${esc(t("deskReading"))}</div>`;
+    if (!talk.turns.length && !unseen.has(openKey)) return `<div class="desk-empty">${esc(t("deskNoText"))}</div>`;
+    const name = toolName(r?.tool ?? openKey.split(":")[0]);
+    const sent = unseen.get(openKey);
+    if (sent && talk.total > sent.total) unseen.delete(openKey);
+    const waiting = unseen.get(openKey);
+    return `${talk.from > 0 ? `<button class="btn small secondary desk-earlier" data-act="earlier">${esc(t("deskEarlier", { n: talk.from }))}</button>` : ""}${talk.turns.map((tn, i) => turnHtml(tn, talk.from + i, name)).join("")}${
+      waiting ? `<div class="turn person unseen"><span class="who">${esc(t("deskYou"))}</span><div class="turn-t">${esc(waiting.text)}</div><span class="small muted">${esc(terms.get(openKey)?.alive ? t("deskSending") : t("deskStarting", { tool: name }))}</span></div>` : ""
+    }${r?.state === "working" ? `<div class="turn assistant busy"><span class="who">${esc(name)}</span><span class="dots">${esc(t("working"))}<i>.</i><i>.</i><i>.</i></span></div>` : ""}`;
+  }
+
+  /** Open in another window. It cannot be written to from here as well: two writers would mix the conversation up. */
+  function blocked(r: DeskRow | undefined): boolean {
+    return !!r && !!r.live && !r.here && !terms.get(r.key)?.alive;
+  }
+
+  function footHtml(r: DeskRow | undefined): string {
+    if (!openKey || !r) return "";
+    const tool = toolName(r.tool);
+    if (blocked(r)) {
+      return `<span class="small grow">${esc(t("deskElsewhere"))}</span>
+        <button class="btn small" data-act="resume">${esc(t("deskGoThere"))}</button>`;
+    }
+    const here = !!terms.get(r.key)?.alive;
+    if (showsTerm(r.key)) {
+      return `<span class="small muted grow">${esc(t("deskTermHint", { tool }))}</span>
+        ${here ? `<button class="btn small secondary" data-act="stop" title="${esc(t("deskStopHint"))}">${esc(t("deskStop"))}</button>` : ""}`;
+    }
+    return `<textarea id="deskInput" rows="2" spellcheck="false" placeholder="${esc(t("deskWrite", { tool }))}"></textarea>
+      <span class="col">${here ? `<span class="small"><span class="dot working"></span>${esc(t("deskHere"))}</span>` : `<button class="link" data-act="resume" title="${esc(t("deskResumeHint", { tool }))}">${esc(t("deskResume"))}</button>`}
+      <span class="row">${here ? "" : `<button class="btn secondary" data-act="mode" data-mode="term" title="${esc(t("deskContinueHint", { tool }))}">&gt;_ ${esc(t("continue"))}</button>`}<button class="btn" data-act="send">${esc(t("deskSend"))}</button></span></span>`;
+  }
+
+  function renderMain(): void {
+    const r = rowOf(openKey);
+    const head = headHtml(r);
+    if (head !== last.head) {
+      last.head = head;
+      headEl.innerHTML = head;
+      headEl.hidden = !head;
+      paint(headEl);
+    }
+    const foot = footHtml(r);
+    if (foot !== last.foot) {
+      last.foot = foot;
+      // What was being typed survives the bar being drawn again.
+      const typing = document.activeElement?.id === "deskInput";
+      footEl.innerHTML = foot;
+      footEl.hidden = !foot;
+      const input = document.getElementById("deskInput") as HTMLTextAreaElement | null;
+      if (input) {
+        input.value = drafts.get(openKey ?? "") ?? "";
+        if (typing) input.focus();
+      }
+    }
+    const term = !!openKey && showsTerm(openKey) && !blocked(r);
+    bodyEl.hidden = term;
+    termEl.hidden = !term;
+    if (term) showTerm(openKey!);
+    const body = bodyHtml(r);
+    if (body !== last.body) {
+      last.body = body;
+      // New messages scroll into view only for someone already reading the end.
+      const atEnd = bodyEl.scrollHeight - bodyEl.scrollTop - bodyEl.clientHeight < 60;
+      const scroll = bodyEl.scrollTop;
+      bodyEl.innerHTML = body;
+      bodyEl.scrollTop = jump || atEnd ? bodyEl.scrollHeight : scroll;
+      if (openKey && talks.has(openKey)) jump = false;
+    }
+  }
+
+  function render(): void {
+    renderList();
+    renderMain();
+  }
+
+  // ---------- terminals ----------
+
+  function makeTerm(key: string): Tm {
+    const x = new Terminal({
+      fontFamily: '"Cascadia Mono", Consolas, ui-monospace, monospace',
+      fontSize: 13,
+      cursorBlink: true,
+      scrollback: 5000,
+      theme: { background: "#17141b", foreground: "#efe6d4", cursor: "#ffcc33", cursorAccent: "#17141b", selectionBackground: "#5a4f66" },
+    });
+    const fit = new FitAddon();
+    x.loadAddon(fit);
+    const el = document.createElement("div");
+    el.className = "term-host";
+    const tm: Tm = { key, x, fit, el, mounted: false, alive: false, seen: 0, queue: [], lastOut: 0 };
+    // Keys go to the tool as typed. The terminal also answers the tool's questions about the screen this way.
+    x.onData((data) => void d.term.write(tm.key, data).catch(() => undefined));
+    x.onResize(({ cols, rows }) => void d.term.resize(tm.key, cols, rows).catch(() => undefined));
+    x.attachCustomKeyEventHandler((e) => {
+      if (e.type !== "keydown") return true;
+      // The desk's own keys are not typed into the tool.
+      if (e.ctrlKey && (e.code === "Backquote" || e.code === "Period")) return false;
+      if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) return false;
+      if (e.ctrlKey && e.shiftKey && e.code === "KeyC") {
+        const picked = x.getSelection();
+        if (picked) void navigator.clipboard.writeText(picked).catch(() => undefined);
+        return false;
+      }
+      // Ctrl+V is left to the page, whose paste the terminal then types in.
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === "KeyV") return false;
+      return true;
+    });
+    terms.set(key, tm);
+    return tm;
+  }
+
+  function draw(tm: Tm, e: TermData): void {
+    if (e.end <= tm.seen) return;
+    tm.seen = e.end;
+    tm.lastOut = Date.now();
+    tm.x.write(e.data);
+  }
+
+  /** Makes sure the conversation's tool runs in a terminal here. Resolves true when it was started just now. */
+  function join(key: string): Promise<boolean> {
+    const tm = terms.get(key) ?? makeTerm(key);
+    if (tm.alive) return Promise.resolve(false);
+    tm.joining ??= (async () => {
+      try {
+        const size = tm.mounted ? tm.fit.proposeDimensions() : undefined;
+        const r = await d.term.open(key, size?.cols || 120, size?.rows || 32);
+        if (r.fresh) tm.x.reset();
+        tm.seen = 0;
+        draw(tm, { key, data: r.replay, end: r.end });
+        tm.seen = r.end;
+        tm.alive = true;
+        for (const e of tm.queue.splice(0)) draw(tm, e);
+        if (tm.mounted) tm.fit.fit();
+        return r.fresh;
+      } finally {
+        tm.queue = [];
+        tm.joining = undefined;
+      }
+    })();
+    return tm.joining;
+  }
+
+  /** Puts the conversation's terminal on screen, starting its tool when it is not running here yet. */
+  function showTerm(key: string): void {
+    const tm = terms.get(key) ?? makeTerm(key);
+    for (const [k, other] of terms) other.el.hidden = k !== key;
+    if (!tm.mounted) {
+      termEl.appendChild(tm.el);
+      tm.x.open(tm.el);
+      tm.mounted = true;
+    }
+    tm.fit.fit();
+    if (!document.activeElement?.closest("#deskRail")) tm.x.focus();
+    if (tm.alive || tm.joining) return;
+    void join(key).then(
+      () => renderMain(),
+      (e) => {
+        wantStart.delete(key);
+        // A tool that cannot be carried on from a terminal is opened the way it can be: its own app.
+        if (/zcode-only|cannot-resume/.test(e instanceof Error ? e.message : String(e))) d.resume(key);
+        else d.toast(d.explain(e));
+        renderMain();
+      },
+    );
+  }
+
+  d.term.onData((e) => {
+    const tm = terms.get(e.key);
+    if (!tm) return;
+    if (tm.alive) draw(tm, e);
+    else if (tm.joining) tm.queue.push(e);
+  });
+
+  // A new conversation's terminal is listed under a stand-in key until its tool has written the
+  // conversation; everything the window keeps by key then follows it to the real one.
+  d.term.onMoved(({ from, to }) => {
+    const tm = terms.get(from);
+    if (tm) {
+      terms.delete(from);
+      tm.key = to;
+      terms.set(to, tm);
+    }
+    if (wantStart.delete(from)) wantStart.add(to);
+    for (const map of [modeOf, drafts] as Map<string, unknown>[]) {
+      if (!map.has(from)) continue;
+      map.set(to, map.get(from));
+      map.delete(from);
+    }
+    if (openKey === from) openKey = to;
+    render();
+    void refresh();
+  });
+
+  d.term.onExit(({ key }) => {
+    const tm = terms.get(key);
+    if (!tm) return;
+    tm.alive = false;
+    wantStart.delete(key);
+    tm.x.write(`\r\n\x1b[2m[${t("deskEnded")}]\x1b[0m\r\n`);
+    if (key === openKey) renderMain();
+    void refresh();
+  });
+
+  new ResizeObserver(() => {
+    const tm = openKey ? terms.get(openKey) : undefined;
+    if (on && tm?.mounted && !termEl.hidden) tm.fit.fit();
+  }).observe(termEl);
+
+  /** Waits until a tool that was just started has stopped printing, which is when it takes input. */
+  async function settled(tm: Tm): Promise<void> {
+    const from = Date.now();
+    while (Date.now() - from < START_MS) {
+      await sleep(250);
+      if (!tm.alive) throw new Error("term-closed");
+      if (tm.lastOut && Date.now() - tm.lastOut > SETTLED_MS) return;
+    }
+  }
+
+  /** Types the message into the conversation's tool, starting it here first when needed. */
+  async function send(key: string): Promise<void> {
+    const text = (drafts.get(key) ?? "").trim();
+    if (!text || unseen.has(key)) return;
+    drafts.set(key, "");
+    const input = document.getElementById("deskInput") as HTMLTextAreaElement | null;
+    if (input && key === openKey) input.value = "";
+    unseen.set(key, { text, total: talks.get(key)?.total ?? 0, at: Date.now() });
+    // A message written in the chat is answered in the chat: the view stays, though the tool now runs here.
+    if (!modeOf.has(key)) modeOf.set(key, false);
+    jump = true;
+    renderMain();
+    try {
+      const fresh = await join(key);
+      if (fresh) await settled(terms.get(key)!);
+      renderMain();
+      // Pasted as one piece, so line breaks stay inside the message; Enter then sends it.
+      await d.term.write(key, `\x1b[200~${text.replace(/\r?\n/g, "\r")}\x1b[201~`);
+      await sleep(250);
+      await d.term.write(key, "\r");
+    } catch (e) {
+      unseen.delete(key);
+      drafts.set(key, text);
+      d.toast(d.explain(e));
+      last.foot = "";
+      renderMain();
+    }
+  }
+
+  function setMode(key: string, term: boolean): void {
+    // A conversation that has no history yet can only be seen as its terminal.
+    if (!term && rowOf(key)?.isNew) return;
+    modeOf.set(key, term);
+    // The view chosen last is the one other conversations open in.
+    preferTerm = term;
+    try {
+      localStorage.setItem(PREF, term ? "term" : "chat");
+    } catch {
+      /* the choice then lasts until Crewroom closes */
+    }
+    // Asking for the terminal by hand also starts the tool in it.
+    if (term) wantStart.add(key);
+    jump = !term;
+    renderMain();
+    if (!term) (document.getElementById("deskInput") as HTMLTextAreaElement | null)?.focus();
+  }
+
+  // While a conversation's tool runs here, its chat is read again every little while: the answer is
+  // being written right now, and waiting for the next scan of every tool would feel slow.
+  setInterval(() => {
+    for (const [key, u] of unseen) {
+      if (Date.now() - u.at < UNSEEN_MS) continue;
+      unseen.delete(key);
+      d.toast(t("deskUnsure"));
+      if (key === openKey) renderMain();
+    }
+    if (on && openKey && !showsTerm(openKey) && terms.get(openKey)?.alive) void load(openKey);
+  }, FOLLOW_MS);
+
+  // ---------- data ----------
+
+  async function load(key: string): Promise<void> {
+    if (reading.has(key)) return;
+    reading.add(key);
+    try {
+      const talk = await d.read(key, wantAll.has(key));
+      errors.delete(key);
+      talks.delete(key);
+      talks.set(key, talk);
+      for (const k of [...talks.keys()]) {
+        if (talks.size <= KEEP_TALKS) break;
+        if (k !== openKey) talks.delete(k);
+      }
+    } catch (e) {
+      // A conversation that could be read a moment ago stays on screen through one failed read.
+      if (!talks.has(key)) errors.set(key, d.explain(e));
+    } finally {
+      reading.delete(key);
+    }
+    if (key === openKey) renderMain();
+  }
+
+  /** Reads the open conversation again when it changed since it was last read. */
+  function follow(): void {
+    if (!openKey) return;
+    const r = rowOf(openKey);
+    const have = talks.get(openKey);
+    if (!have || (r && r.stamp !== have.stamp)) void load(openKey);
+  }
+
+  async function refresh(): Promise<void> {
+    if (!on || listing) return;
+    listing = true;
+    try {
+      rows = await d.list();
+      listed = true;
+    } catch {
+      /* the list on screen stays; the next update tries again */
+    } finally {
+      listing = false;
+    }
+    if (!on) return;
+    // The open conversation was removed, or its new terminal ended before a conversation came of it.
+    if (openKey && listed && !rowOf(openKey) && !runsHere(openKey)) {
+      terms.get(openKey)?.el.remove();
+      terms.delete(openKey);
+      errors.delete(openKey);
+      openKey = undefined;
+    }
+    // The desk opens on the latest conversation of the crew rather than on nothing.
+    if (!openKey) openKey = (rows.find((r) => memberOf(r)) ?? rows[0])?.key;
+    // The numbers in the top bar follow the list.
+    d.onToggle(on);
+    render();
+    follow();
+  }
+
+  function select(key: string): void {
+    if (key !== openKey) {
+      openKey = key;
+      jump = true;
+      moveFor = undefined;
+    }
+    const r = rowOf(key);
+    closed.delete(r?.memberId && memberOf(r) ? r.memberId : NOBODY);
+    render();
+    follow();
+  }
+
+  function show(open: boolean): void {
+    if (on === open) return;
+    on = open;
+    root.hidden = !open;
+    document.body.classList.toggle("desk", open);
+    d.onToggle(open);
+    if (open) {
+      jump = true;
+      render();
+      void refresh();
+    }
+  }
+
+  // ---------- input ----------
+
+  search.addEventListener("input", () => {
+    query = search.value;
+    renderList();
+  });
+
+  toolsEl.addEventListener("change", () => {
+    onlyTool = toolsEl.value || undefined;
+    renderList();
+  });
+  // The list of tools for a new conversation floats over the list; a click anywhere else puts it away.
+  // The move chooser under a conversation's title behaves the same.
+  document.addEventListener("click", (e) => {
+    const tgt = e.target as HTMLElement;
+    if (newFor !== undefined && !tgt.closest("#deskNew, #deskNewMenu, .dg-new")) {
+      newFor = undefined;
+      renderNewMenu();
+    }
+    if (moveFor !== undefined && !tgt.closest('[data-act="move"], .desk-move')) {
+      moveFor = undefined;
+      renderMain();
+    }
+  });
+
+  newBtn.addEventListener("click", () => {
+    newFor = newFor === undefined ? null : undefined;
+    renderNewMenu();
+  });
+  newMenu.addEventListener("click", (e) => {
+    const tool = (e.target as HTMLElement).closest<HTMLElement>("[data-new-tool]")?.dataset.newTool;
+    if (tool) startNew(newFor ?? undefined, tool);
+  });
+
+  listEl.addEventListener("click", (e) => {
+    const el = (e.target as HTMLElement).closest<HTMLElement>("[data-key],[data-group],[data-more],[data-new],[data-sort]");
+    if (!el) return;
+    if (el.dataset.sort) return d.sort();
+    if (el.dataset.new) {
+      // One tool to start in (an agent's own): start at once. Otherwise the person picks.
+      const id = el.dataset.new;
+      const tools = d.tools(id);
+      if (tools.length === 1) return startNew(id, tools[0]!.id);
+      newFor = newFor === id ? undefined : id;
+      renderNewMenu();
+      return newBtn.scrollIntoView({ block: "nearest" });
+    }
+    if (el.dataset.key) return select(el.dataset.key);
+    if (el.dataset.more) fullGroups.add(el.dataset.more);
+    else if (el.dataset.group) {
+      const id = el.dataset.group;
+      if (closed.has(id)) closed.delete(id);
+      else closed.add(id);
+    }
+    renderList();
+  });
+
+  root.addEventListener("click", (e) => {
+    const el = (e.target as HTMLElement).closest<HTMLElement>("[data-act]");
+    if (!el || !openKey) return;
+    switch (el.dataset.act) {
+      case "earlier":
+        wantAll.add(openKey);
+        return void load(openKey);
+      case "unfold": {
+        const id = el.dataset.turn!;
+        if (unfolded.has(id)) unfolded.delete(id);
+        else unfolded.add(id);
+        return renderMain();
+      }
+      case "resume":
+        return d.resume(openKey);
+      case "move":
+        moveFor = moveFor === openKey ? undefined : openKey;
+        return renderMain();
+      case "move-to":
+        moveFor = undefined;
+        d.move(openKey, el.dataset.to!);
+        return renderMain();
+      case "remove":
+        return d.remove(openKey);
+      case "mode":
+        return setMode(openKey, el.dataset.mode === "term");
+      case "send":
+        return void send(openKey);
+      case "ack":
+        return d.ack(el.dataset.id!);
+      case "steps": {
+        const id = el.dataset.turn!;
+        if (openSteps.has(id)) openSteps.delete(id);
+        else openSteps.add(id);
+        return renderMain();
+      }
+      case "zoom": {
+        const id = el.dataset.pic!;
+        if (zoomed.has(id)) zoomed.delete(id);
+        else zoomed.add(id);
+        return renderMain();
+      }
+      case "reveal":
+        return d.reveal(el.dataset.path!);
+      case "stop": {
+        const key = openKey;
+        wantStart.delete(key);
+        void d.term.close(key).catch(() => undefined);
+        return renderMain();
+      }
+      case "person":
+        return d.openPerson(el.dataset.id!);
+    }
+  });
+
+  footEl.addEventListener("input", (e) => {
+    const el = e.target as HTMLTextAreaElement;
+    if (el.id === "deskInput" && openKey) drafts.set(openKey, el.value);
+  });
+  footEl.addEventListener("keydown", (e) => {
+    if ((e.target as HTMLElement).id !== "deskInput" || e.key !== "Enter" || e.shiftKey || e.isComposing || !openKey) return;
+    e.preventDefault();
+    void send(openKey);
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.ctrlKey && !e.altKey && !e.shiftKey && e.code === "Backquote") {
+      if (!d.ready()) return;
+      e.preventDefault();
+      return show(!on);
+    }
+    if (!on) return;
+    const inTerm = !!(e.target as HTMLElement | null)?.closest?.(".term-host");
+    if (e.ctrlKey && !e.altKey && !e.shiftKey && e.code === "Period") {
+      e.preventDefault();
+      const r = rowOf(openKey);
+      if (openKey && r && !blocked(r)) setMode(openKey, !showsTerm(openKey));
+      return;
+    }
+    if (e.key === "Escape") {
+      // In a terminal Escape belongs to the tool. Elsewhere it only clears the search: leaving the desk
+      // takes the Office tab or Ctrl+`, so a stray Escape while reading does not throw the person out.
+      if (inTerm || !query || document.querySelector(".askback")) return;
+      e.preventDefault();
+      search.value = query = "";
+      return renderList();
+    }
+    if (e.ctrlKey && !e.altKey && !inTerm && e.key.toLowerCase() === "f") {
+      e.preventDefault();
+      search.focus();
+      return search.select();
+    }
+    if (e.altKey && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      e.preventDefault();
+      if (!order.length) return;
+      const i = openKey ? order.indexOf(openKey) : -1;
+      const next = order[Math.max(0, Math.min(order.length - 1, i + (e.key === "ArrowDown" ? 1 : -1)))]!;
+      select(next);
+      listEl.querySelector(".dr.on")?.scrollIntoView({ block: "nearest" });
+    }
+  });
+
+  return {
+    open(key, start) {
+      show(true);
+      if (!key) return;
+      if (start) {
+        modeOf.set(key, true);
+        wantStart.add(key);
+      }
+      select(key);
+    },
+    counts() {
+      const n: Record<string, number> = { working: 0, waiting: 0, done: 0 };
+      for (const r of rows) {
+        const p = presenceOf(r);
+        if (p) n[p] = (n[p] ?? 0) + 1;
+      }
+      return n;
+    },
+    startNew,
+    openMember(id) {
+      show(true);
+      query = "";
+      search.value = "";
+      closed.delete(id);
+      fullGroups.add(id);
+      render();
+      void refresh();
+      const head = [...listEl.querySelectorAll<HTMLElement>("[data-group]")].find((x) => x.dataset.group === id);
+      head?.scrollIntoView({ block: "nearest" });
+    },
+    close: () => show(false),
+    toggle: () => show(!on),
+    isOpen: () => on,
+    update() {
+      if (!on) return;
+      render();
+      void refresh();
+    },
+    running: () => [...terms.values()].filter((tm) => tm.alive).length,
+  };
+}

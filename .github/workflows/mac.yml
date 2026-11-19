@@ -1,0 +1,29 @@
+name: macOS build
+
+# Builds the Mac app (Apple Silicon + Intel) on GitHub's Mac machines.
+# Run it by hand: Actions tab -> "macOS build" -> Run workflow. The .dmg appears under "Artifacts".
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  mac:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: bash scripts/build-mac.sh
+      - name: Pack the app next to the dmg
+        run: ditto -c -k --keepParent target/universal-apple-darwin/release/bundle/macos/Crewroom.app Crewroom-mac.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Crewroom-macOS
+          path: |
+            target/universal-apple-darwin/release/bundle/dmg/*.dmg
+            Crewroom-mac.zip

@@ -1,0 +1,98 @@
+import type { MemberView, OfficeState } from "@crewroom/core";
+import type { Api, View } from "./app.js";
+
+/** Sample data for opening the page outside the app (design work, screenshots). Nothing real. */
+export function demoApi(): Api {
+  const now = Date.now();
+  const iso = (d: number) => new Date(now - d * 86_400_000).toISOString();
+  const ref = (id: string, tool: "claude-code" | "codex", origin: string, label: string, d: number, n: number) => ({ tool, id, label, title: label, origin, startedAt: iso(d), userMessages: n });
+  const m = (id: string, name: string, role: string, summary: string, presence: MemberView["activity"]["presence"], sessions: ReturnType<typeof ref>[], tool?: string, origin?: string): MemberView => ({
+    id, name, role, summary, confidence: "high", reason: "The same kind of work keeps coming back.", sessions, helpers: 0,
+    createdAt: iso(10), updatedAt: iso(1), activity: { presence, tool, origin, label: presence === "off" ? undefined : sessions[0]?.label },
+  });
+  const members = [
+    m("alex", "Alex", "Game Programmer", "Builds menus, controls and the build pipeline for the game.", "working",
+      [ref("a1", "claude-code", "cli", "Character controller and network prep", 1, 40), ref("a2", "claude-code", "claude-vscode", "Main menu button sizes", 4, 22)], "claude-code", "cli"),
+    m("jamie", "Jamie", "3D Asset Artist", "Makes low-poly props and characters with Blender.", "waiting",
+      [ref("b1", "codex", "codex_work_desktop", "Wooden crates for the harbor level", 2, 31)], "codex", "codex_work_desktop"),
+    m("sam", "Sam", "App Developer", "Works on a voice dictation app and its website.", "off", [ref("c1", "claude-code", "claude-vscode", "Multi-language UI", 5, 50)]),
+    m("riley", "Riley", "Data Analyst", "Cleans exports and builds reports.", "done", [ref("d1", "codex", "codex_exec", "Quarterly numbers", 3, 12)], "codex", "codex_exec"),
+    m("morgan", "Morgan", "Web Designer", "Landing pages and brand work.", "off", [ref("e1", "claude-code", "cli", "Pricing page", 6, 9)]),
+    m("casey", "Casey", "Researcher", "Reads papers and writes summaries.", "off", [ref("f1", "claude-code", "cli", "Paper notes", 7, 9)]),
+    m("quinn", "Quinn", "DevOps", "Deploys and watches servers.", "off", [ref("g1", "claude-code", "cli", "Pipeline", 8, 9)]),
+    m("drew", "Drew", "Writer", "Drafts posts and docs.", "off", [ref("h1", "claude-code", "cli", "Blog draft", 9, 9)]),
+    m("avery", "Avery", "QA Tester", "Finds bugs and writes test plans.", "working", [ref("i1", "claude-code", "cli", "Regression run", 1, 9)], "claude-code", "cli"),
+    m("blake", "Blake", "Audio Designer", "Sound effects and music.", "off", [ref("j1", "claude-code", "cli", "Footsteps", 4, 9)]),
+  ];
+  members[0]!.profile = { rules: ["Never commit or push.", "Write the failing test first."], notes: "Menus done; networking next.", approvedAt: iso(1) };
+  members[1]!.profile = { rules: ["Keep polygon counts low."], notes: "", approvedAt: iso(1) };
+  members[5]!.profile = { rules: ["Report every bug with steps."], notes: "", approvedAt: iso(1) };
+  members[1]!.helpers = 1;
+  Object.assign(members[0]!, { usage: { conversations: 4, messages: 96, tokens: 1_840_000, tokensUnknown: 1, models: ["claude-opus-5-5", "claude-sonnet-5-5"] } });
+  Object.assign(members[4]!, { idleDays: 6, usage: { conversations: 0, messages: 0, tokensUnknown: 0, models: [] } });
+  Object.assign(members[5]!, { idleDays: 9, usage: { conversations: 0, messages: 0, tokensUnknown: 0, models: [] } });
+  members[2]!.limit = { tool: "claude-code", sessionId: "c1", at: iso(0), text: "You've hit your session limit · resets 4pm" };
+  const office: OfficeState = {
+    members,
+    visitors: [
+      { key: "codex:new", activity: { presence: "working", tool: "codex", origin: "codex_cli_rs", label: "Fix the exam results PDF" } },
+      { key: "codex:new2", activity: { presence: "working", tool: "codex", origin: "codex_cli_rs", label: "Another chat" } },
+    ],
+    pendingCount: 1,
+    updatedAt: new Date(now).toISOString(),
+  };
+  const view: View = {
+    version: "demo",
+    ready: !location.search.includes("loading"),
+    onboarded: true,
+    lang: navigator.language.startsWith("tr") ? "tr" : "en",
+    office,
+    found: [{ tool: "claude-code", conversations: 27, first: iso(25) }, { tool: "codex", conversations: 13, first: iso(20) }],
+    settings: { uiLanguage: "auto", aiSource: "subscription", aiTool: "", autoPlace: true, archive: true, vaultPath: "", companyName: /[#&]company=([^&]+)/.exec(decodeURIComponent(location.hash))?.[1] ?? "", notify: true, onboarded: true, connected: location.hash === "#connected", seen: {}, appearance: "system", theme: /[#&]theme=([a-z]+)/.exec(location.hash)?.[1] ?? "classic", themeCustom: {} },
+    tools: [{ id: "claude", label: "Claude Code", canStart: true, kind: "cli" as const }, { id: "codex", label: "Codex", canStart: true, kind: "cli" as const }],
+    missing: [],
+    toolNames: { claude: "Claude Code" },
+    traits: [],
+    maxTraits: 2,
+    agentTools: ["claude", "codex"],
+    agentCapable: ["claude", "codex", "kimi", "agy"],
+    installed: {},
+    ai: ["claude-code", "codex"],
+    aiFound: ["claude-code", "codex"],
+    leftOut: 2,
+    recent: [{ key: "codex:b1", label: "Wooden crates for the harbor level", tool: "codex", memberId: "jamie", memberName: "Jamie", placedBy: "ai", placedAt: iso(0) }],
+    health: { crewSkipped: 0, tools: location.hash === "#health" ? [{ tool: "Cursor", kind: "failed", detail: "database is locked" }, { tool: "Goose", kind: "vanished", count: 12 }] : [], mcp: location.hash === "#connected" ? { at: iso(0), server: { ok: true, tools: 4, members: 10, ms: 38 }, tools: [{ tool: "claude", registered: true, current: true }, { tool: "codex", registered: true, current: false }, { tool: "agy", registered: false, current: false }] } : null },
+  };
+  const rows = [
+    ...members.flatMap((mb) => mb.sessions.map((s) => ({ key: `${s.tool}:${s.id}`, tool: s.tool, memberId: mb.id, title: s.label, folder: "harbor-game", origin: s.origin, startedAt: s.startedAt, lastAt: s.startedAt, userMessages: s.userMessages, assistantMessages: s.userMessages * 3, tokens: s.tool === "claude-code" ? s.userMessages * 21_000 : null, models: s.tool === "claude-code" ? ["claude-opus-5-5"] : [], stamp: "1", state: mb.activity.presence }))),
+    { key: "codex:new", tool: "codex", memberId: null, title: "Fix the exam results PDF", folder: null, origin: "codex_cli_rs", startedAt: iso(0), lastAt: iso(0), userMessages: 2, assistantMessages: 5, tokens: null, models: [], stamp: "1" },
+  ].sort((a, b) => (b.lastAt ?? "").localeCompare(a.lastAt ?? ""));
+  members[0]!.activity.sessionId = "a1";
+  const talk = [
+    { role: "person", text: "The character slides after I let go of the stick. Can you make it stop faster?" },
+    { role: "assistant", text: "The slide comes from the friction value in `PlayerMotor`. I raised it and added a short stop curve:\n\n```csharp\nvelocity = Vector3.MoveTowards(velocity, Vector3.zero, stopRate * Time.deltaTime);\n```\n\n## What changed\n- **stopRate** is now 40 (was 12)\n- The curve only runs on the ground, so jumps feel the same" },
+    { role: "person", text: "Better. Now prepare the same thing for the network version." },
+    { role: "assistant", text: "", steps: [{ name: "Read", what: "~/harbor-game/PlayerMotor.cs", path: "C:/harbor-game/PlayerMotor.cs" }, { name: "Edit", what: "~/harbor-game/NetMotor.cs" }, { name: "Bash", what: "dotnet test" }] },
+    { role: "assistant", text: "Done. The server applies the same stop curve and the client predicts it, so both agree. Do you want me to run the play test?" },
+  ];
+  const no = async (): Promise<never> => {
+    throw new Error("Demo mode: open Crewroom as an app to do this.");
+  };
+  return {
+    get: async () => view,
+    onboardBuild: no, onboardFinish: no, sort: no, updateMember: no, mergeMember: no, removeMember: no, moveSession: no, openSite: no, hideSession: no, connect: no, connectTest: no, ack: no, peek: no, openSession: no,
+    open: no, start: no, startHandoff: no, rulesSave: no, rulesRemove: no, setTool: no, setPersona: no, setFolders: no, workFolders: async () => [], setWorkFolders: no, folders: async () => [], suggestTool: async () => "claude", setSettings: no, reset: no, openData: no, openArchive: no, openObsidian: no,
+    handoff: async () => ({ path: "demo.md", title: "Finish the character controller", note: "## Goal\nDemo note.", fromTool: "claude-code" }),
+    rulesDraft: async () => ({ rules: ["Never commit or push."], notes: "Demo." }),
+    deskList: async () => rows,
+    deskRead: async (key) => ({ key, stamp: "1", total: talk.length, from: 0, turns: talk }),
+    deskPicture: async () => null,
+    current: no,
+    deskReveal: no,
+    term: { open: no, write: no, resize: no, close: no, onData: () => undefined, onExit: () => undefined, onMoved: () => undefined },
+    termNew: no,
+    onClose: () => undefined,
+    onUpdate: () => undefined,
+    onSelect: () => undefined,
+  };
+}
