@@ -2,16 +2,30 @@ name: macOS build
 
 # Builds the Mac app (Apple Silicon + Intel) on GitHub's Mac machines.
 # Run it by hand: Actions tab -> "macOS build" -> Run workflow. The .dmg appears under "Artifacts".
+# Give it a release tag (for example v0.1.0) to build that version and add the .dmg to its release.
+# Pushing a version tag does the same by itself.
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach the .dmg to (empty: build this branch, keep it as an artifact)"
+        required: false
+        default: ""
   push:
     tags: ["v*"]
 
+permissions:
+  contents: write
+
 jobs:
   mac:
-    runs-on: macos-14
+    runs-on: macos-latest
+    env:
+      RELEASE_TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: actions/setup-node@v4
         with:
           node-version: 20
@@ -27,3 +41,14 @@ jobs:
           path: |
             target/universal-apple-darwin/release/bundle/dmg/*.dmg
             Crewroom-mac.zip
+      - name: Add the dmg to the release
+        if: env.RELEASE_TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The release workflow may still be drafting it; wait for it to exist.
+          for i in $(seq 1 40); do
+            gh release view "$RELEASE_TAG" >/dev/null 2>&1 && break
+            sleep 30
+          done
+          gh release upload "$RELEASE_TAG" target/universal-apple-darwin/release/bundle/dmg/*.dmg --clobber
