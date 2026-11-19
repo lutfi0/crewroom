@@ -1,17 +1,86 @@
+<p align="center">
+  <img src="docs/images/banner.png" alt="Crewroom: all your AI tools, one crew, one pixel-art office" width="100%" />
+</p>
+
 # Crewroom
 
-See every AI coding tool on your machine as one persistent crew in a pixel-art office.
+**See everything your AI tools are doing for you, as a small team working in a pixel-art office.**
 
-You keep working where you already work: the terminal, VS Code, or a desktop app. Crewroom
-reads what those tools already write to disk, groups your sessions into crew members with a
-role and a memory, and shows who is working, who is waiting for you and who is off shift.
+If you use AI assistants such as Claude Code, Codex, Cursor or Copilot, your conversations end up
+scattered: some in a terminal, some in an editor, some in a desktop app. It gets hard to remember
+which one was doing what, which one is waiting for your answer, and where you left off yesterday.
 
-Every crew member starts as a **freelancer**: one job, gathered from all your tools. You can turn
-one into an **agent**. An agent is a real agent of one AI of your choice (Claude Code, Codex,
-Antigravity or Kimi Code), with rules you approved and an optional character, and it stays in that
-AI. When a freelancer's tool runs out of quota, the job can be handed over to another tool.
+Crewroom gathers them in one place. Each recurring job you do with AI becomes a **crew member**
+with a name and a role ("Alex, Game Programmer"). You open the office and see at a glance who is
+working, who needs you and who is done.
 
-> Status: MVP. Windows desktop app with a live pixel office, crew staffing, agents, resume and shift handoff.
+![The office: crew members at their desks, with today's list on the right](docs/images/office.jpg)
+
+> Status: early version (MVP). Windows today; a macOS build is included but unsigned.
+> No installer has been published yet, so for now Crewroom is built from source
+> (see [Build it yourself](#build-it-yourself)).
+
+## What you see
+
+| In the office | What it means |
+|---|---|
+| Sitting at the desk, typing | The AI is working on this job right now |
+| Standing and waving, with a **!** | The AI asked you something and is waiting for your answer |
+| At the desk with a **✓** | The AI finished and reported back |
+| On the couch in the break room | Nothing is running for this job |
+
+## How to use it
+
+1. **Open Crewroom.** It looks for the AI tools on your computer and counts the conversations it
+   finds. Nothing is sent anywhere at this step.
+2. **Let it build your crew.** Crewroom asks one of your own AI tools to sort your conversations
+   into jobs, or groups them by project folder if you prefer. Each job becomes a crew member.
+3. **Check the crew.** Rename people, merge two that are really the same job, or remove one.
+4. **Watch the office.** When someone waves, click them and press **Continue** to go straight back
+   to that conversation, in the tool where it lives.
+
+That is all you need. Crewroom keeps the office up to date by itself while you work as usual.
+
+## What else it can do
+
+**Read and continue any conversation from one list.** The Desk shows every conversation grouped by
+person. Open one to read it as a chat, write an answer, or carry it on in its own terminal.
+
+![The desk: every conversation in one list, with one open as a chat](docs/images/desk.jpg)
+
+**Give a crew member standing rules.** Click a person to see their card. Crewroom can read their
+past conversations and draft the rules you kept repeating ("keep polygon counts low"). Approve
+them and the member becomes an **agent**: a real agent of the AI you pick, that follows those
+rules every time.
+
+![A crew member's card with role, current state, rules and character](docs/images/member.jpg)
+
+**And also:**
+
+- **Keeps going when a tool runs out of quota.** A job can be handed over to another AI tool with a
+  short note on where it stopped.
+- **Tells you when you are needed.** A notification appears when an AI is waiting for your answer.
+- **Keeps your history.** Some tools delete old conversations. Crewroom saves its own readable copy
+  as plain notes, one per conversation, that you can open in any notes app.
+- **Speaks English and Turkish**, and comes with many office themes.
+
+## Is it private?
+
+- Crewroom runs on your computer. It has no account, no server and no sign-in of its own.
+- It only **reads** what your AI tools already saved on your disk, and never opens files that may
+  hold passwords or keys.
+- The only time anything leaves Crewroom is when you ask it to sort conversations: a short,
+  cleaned-up summary goes to **your own** AI tool, on your own plan. You can also skip that and
+  group by folder, which sends nothing.
+
+The exact details are in [Privacy](#privacy) below.
+
+---
+
+# Technical details
+
+Everything below is the detailed reference: which files are read, how staffing and agents work,
+how to build the app and how to use the command line.
 
 ## What it reads today
 
@@ -165,6 +234,8 @@ Settings) and avoids developer words.
 - **Agents:** Crewroom reads a member's past conversations and drafts the rules you kept asking
   for. You check them, pick the AI and optionally a character (up to two traits). The member then
   becomes a real agent of that AI (see "Agents" above).
+
+### Build it yourself
 
 Crewroom is written in Rust. The desktop app is built with [Tauri 2](https://tauri.app) (a small
 native shell around the system WebView; the installer is a few MB). The pixel office itself is
