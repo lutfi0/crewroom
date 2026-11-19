@@ -1,6 +1,6 @@
 [package]
 name = "crewroom-app"
-version = "0.6.6"
+version = "0.1.0"
 description = "Crewroom desktop app: your AI tools as a crew in a pixel-art office."
 edition = "2021"
 license = "MIT"
