@@ -52,6 +52,7 @@ const api = {
   setSettings: call("settings_set", ["patch"]),
   reset: call("crew_reset"),
   openData: call("open_data"),
+  updateInstall: call("update_install"),
   openArchive: call("open_archive"),
   openObsidian: call("open_obsidian"),
   deskList: call("desk_list"),

@@ -72,6 +72,8 @@ rules every time.
 - The only time anything leaves Crewroom is when you ask it to sort conversations: a short,
   cleaned-up summary goes to **your own** AI tool, on your own plan. You can also skip that and
   group by folder, which sends nothing.
+- A few times a day it asks GitHub whether a newer Crewroom exists. Nothing about you or your
+  conversations is sent with that question, and you can turn it off in Settings.
 
 The exact details are in [Privacy](#privacy) below.
 
@@ -182,6 +184,11 @@ does it from the command line.
 - Prompt excerpts are redacted (keys, tokens, email addresses, your home folder) before they
   leave the reader.
 - `scan` sends nothing anywhere. `--files` lists every file a scan opened.
+- The desktop app looks for a newer version by fetching `latest.json` from this repository's latest
+  GitHub release, 30 seconds after it starts and every six hours after that (Settings, "Look for
+  new versions of Crewroom", on by default). The request carries nothing from your data. A newer
+  version is only offered; it is downloaded when you press "Update now", and installed only if its
+  signature matches the public key built into the app.
 - `staff` sends a short digest of your sessions (titles, redacted prompt excerpts, folder names
   without paths, tool counts, dates) to your own AI tool (Claude Code, Codex, Antigravity or Kimi Code), which runs
   on your own plan. Crewroom never reads or stores your sign-in. The model runs with no tools and no MCP
@@ -288,6 +295,23 @@ members, and names or roles you edited in `crew.json` are kept.
 | `crates/cli` | `crewroom-cli`: the command line |
 | `src-tauri` | `crewroom-app`: the desktop app (commands, scan loop, notifications) |
 | `ui` | The pixel-office interface (TypeScript, bundled with esbuild into `ui/dist`) |
+
+## Releases and updates
+
+Installed copies update themselves from GitHub Releases (Windows; the Mac build does not update
+itself yet). To publish a version:
+
+1. Set the same version number in `Cargo.toml`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`
+   and `ui/package.json`.
+2. Push a tag with that number, for example `git tag v0.7.0 && git push origin v0.7.0`.
+3. `.github/workflows/release.yml` builds the signed installer and drafts a release holding it and
+   `latest.json`. Publish the draft; from then on installed copies offer the update.
+
+The installer is signed with a key whose public half is in `src-tauri/tauri.conf.json`. The private
+half is not in this repository: the workflow reads it from the repository secret
+`TAURI_SIGNING_PRIVATE_KEY`. A fork that publishes its own builds needs its own key
+(`cargo tauri signer generate`), its own public key in `tauri.conf.json` and its own release address
+there. Building without the key works as before; only `tauri.release.conf.json` asks for it.
 
 ## Develop
 

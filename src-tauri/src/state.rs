@@ -37,6 +37,8 @@ pub struct Settings {
     pub auto_place: bool,
     pub archive: bool,
     pub notify: bool,
+    /// Look for a newer Crewroom on GitHub now and then.
+    pub updates: bool,
     /// "system" | "light" | "dark"
     pub appearance: String,
     pub theme: String,
@@ -59,6 +61,7 @@ impl Default for Settings {
             auto_place: true,
             archive: true,
             notify: true,
+            updates: true,
             appearance: "system".into(),
             theme: "classic".into(),
             theme_custom: BTreeMap::new(),
@@ -129,7 +132,7 @@ pub fn apply_settings_patch(s: &mut Settings, patch: &Value, runner_names: &[Str
     if let Some(v) = str_of("aiTool").filter(|v| v.is_empty() || runner_names.iter().any(|r| r == v)) {
         s.ai_tool = v.into();
     }
-    for (k, slot) in [("autoPlace", &mut s.auto_place), ("archive", &mut s.archive), ("notify", &mut s.notify)] {
+    for (k, slot) in [("autoPlace", &mut s.auto_place), ("archive", &mut s.archive), ("notify", &mut s.notify), ("updates", &mut s.updates)] {
         if let Some(b) = patch.get(k).and_then(Value::as_bool) {
             *slot = b;
         }
@@ -223,6 +226,8 @@ pub struct Inner {
     pub tool_peak: HashMap<String, usize>,
     /// The files each tool's conversations were last read from, to tell "cannot read it any more" from "it was removed".
     pub tool_files: HashMap<String, Vec<String>>,
+    /// The newer version found on GitHub, when there is one.
+    pub update: Option<String>,
 }
 
 pub struct AppState {
@@ -468,6 +473,9 @@ pub fn build_view(inner: &Inner, version: &str, home: &str, locale: Option<&str>
     if let Some(e) = &inner.last_error {
         v.insert("error".into(), json!(e));
     }
+    if let Some(u) = &inner.update {
+        v.insert("update".into(), json!(u));
+    }
     // Things that are quietly not working, so they are said out loud.
     v.insert(
         "health".into(),
@@ -599,6 +607,7 @@ mod tests {
         assert_eq!(v["uiLanguage"], "auto");
         assert_eq!(v["aiSource"], "subscription");
         assert_eq!(v["autoPlace"], true);
+        assert_eq!(v["updates"], true);
         assert_eq!(v["themeCustom"], json!({}));
         assert_eq!(v["seen"], json!({}));
         let tmp = tempfile::tempdir().unwrap();
@@ -759,8 +768,10 @@ mod tests {
             tool_issues: vec![],
             tool_peak: HashMap::new(),
             tool_files: HashMap::new(),
+            update: Some("0.6.0".into()),
         };
         let v = build_view(&inner, "0.5.0", "C:\\Users\\x", Some("tr-TR"), 0);
+        assert_eq!(v["update"], "0.6.0");
         assert_eq!(v["health"]["crewSkipped"], 0);
         assert_eq!(v["health"]["tools"], json!([]));
         assert_eq!(v["version"], "0.5.0");

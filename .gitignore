@@ -39,3 +39,6 @@ src-tauri/gen/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Signing keys never belong in the repository
+*.key

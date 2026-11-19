@@ -1,0 +1,68 @@
+name: Release
+
+# Builds the signed Windows installer and prepares a draft release with the file the app's
+# updater reads (latest.json). Push a tag like v0.7.0 whose number matches tauri.conf.json,
+# then publish the draft: installed copies offer the update the next time they look.
+#
+# Needs one repository secret: TAURI_SIGNING_PRIVATE_KEY (the private half of the key whose
+# public half is in src-tauri/tauri.conf.json). TAURI_SIGNING_PRIVATE_KEY_PASSWORD is only
+# needed when the key has a password.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the tag matches the app version
+        shell: pwsh
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if ("v$version" -ne "${{ github.ref_name }}") {
+            throw "Tag ${{ github.ref_name }} does not match version $version in tauri.conf.json"
+          }
+          "VERSION=$version" >> $env:GITHUB_ENV
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install the Tauri command line
+        run: cargo install tauri-cli --version "^2" --locked
+      - name: Build
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          npm --prefix ui ci
+          cargo build --release -p crewroom-mcp
+          cargo tauri build --config src-tauri/tauri.release.conf.json --bundles nsis
+      - name: Write latest.json
+        shell: pwsh
+        run: |
+          $installer = "Crewroom_${env:VERSION}_x64-setup.exe"
+          $dir = "target/release/bundle/nsis"
+          $latest = [ordered]@{
+            version   = $env:VERSION
+            pub_date  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            platforms = [ordered]@{
+              "windows-x86_64" = [ordered]@{
+                signature = (Get-Content "$dir/$installer.sig" -Raw).Trim()
+                url       = "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/$installer"
+              }
+            }
+          }
+          [IO.File]::WriteAllText("$dir/latest.json", ($latest | ConvertTo-Json -Depth 5))
+      - name: Draft the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $dir = "target/release/bundle/nsis"
+          gh release create "${{ github.ref_name }}" --draft --generate-notes --title "Crewroom ${env:VERSION}" "$dir/Crewroom_${env:VERSION}_x64-setup.exe" "$dir/latest.json"

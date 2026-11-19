@@ -15,6 +15,7 @@ export interface Settings {
   vaultPath: string;
   companyName?: string;
   notify: boolean;
+  updates: boolean;
   onboarded: boolean;
   connected: boolean;
   seen: Record<string, string>;
@@ -67,6 +68,8 @@ export interface View {
   recent: Recent[];
   busy?: string;
   error?: string;
+  /** A newer version that can be installed. */
+  update?: string;
   health?: Health;
 }
 
@@ -125,6 +128,7 @@ export interface Api {
   setSettings: Fn<[Partial<Settings>]>;
   reset: Fn<[]>;
   openData: Fn<[]>;
+  updateInstall: Fn<[]>;
   openArchive: Fn<[]>;
   openObsidian: Fn<[]>;
   deskList: Fn<[], DeskRow[]>;
@@ -610,6 +614,17 @@ function connBroken(): boolean {
 }
 
 /** Everything that is quietly not working, said out loud. Empty when all is well. */
+let updating = false;
+
+/** The offer to install a newer version, when one was found. */
+function updateHtml(): string {
+  const v = view?.update;
+  if (!v) return "";
+  return `<div class="card intro"><b>${esc(t("updateTitle", { version: v }))}</b>
+    <p class="small">${esc(updating ? t("updateBusy") : t("updateWhy"))}</p>
+    <button class="btn small" data-act="updateInstall" ${updating ? "disabled" : ""}>${esc(t("updateDo"))}</button></div>`;
+}
+
 function healthHtml(): string {
   const h = view?.health;
   if (!h) return "";
@@ -805,7 +820,7 @@ function homeHtml(): string {
   const waiting = members().filter((m) => m.activity.presence === "waiting" && !m.limit);
   const working = members().filter((m) => m.activity.presence === "working");
   const done = members().filter((m) => m.activity.presence === "done" && !m.limit);
-  const parts: string[] = [`<h2>${esc(t("homeTitle"))}</h2>`, healthHtml()];
+  const parts: string[] = [`<h2>${esc(t("homeTitle"))}</h2>`, updateHtml(), healthHtml()];
   if (!introSeen()) {
     parts.push(`<div class="card intro"><b>${esc(t("introTitle"))}</b>
       <ul class="legend">
@@ -1166,6 +1181,7 @@ function settingsHtml(): string {
     ${check("autoPlace", t("setAuto"))}
     ${check("notify", t("setNotify"))}
     ${check("archive", t("setArchive"))}
+    ${check("updates", t("setUpdates"))}
     <h3>${esc(t("setCompanyTitle"))}</h3>
     <p class="small">${esc(t("setCompanyWhy"))}</p>
     <label class="small muted">${esc(t("obCompany"))}
@@ -1609,6 +1625,13 @@ function panelClick(e: MouseEvent): void {
       return void act(() => api.openObsidian());
     case "openData":
       return void act(() => api.openData());
+    case "updateInstall":
+      updating = true;
+      render(true);
+      return void act(() => api.updateInstall()).then(() => {
+        updating = false;
+        render(true);
+      });
     case "reset":
       void ask(t("setResetConfirm"), t("setReset")).then((ok) => {
         if (!ok) return;

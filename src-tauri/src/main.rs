@@ -6,6 +6,7 @@ mod connect;
 mod engine;
 mod state;
 mod term;
+mod update;
 
 use state::{load_settings, AppState, Inner, Settings};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -95,6 +96,7 @@ fn build_state(app: &tauri::AppHandle) -> AppState {
             tool_issues: vec![],
             tool_peak: HashMap::new(),
             tool_files: HashMap::new(),
+            update: None,
         }),
         cache: Mutex::new(Default::default()),
         dir,
@@ -120,7 +122,8 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .setup(|app| {
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .setup(move |app| {
             let handle = app.handle().clone();
             app.manage(build_state(&handle));
             // The window is created here (not from tauri.conf.json alone) so navigation can be locked:
@@ -137,6 +140,9 @@ fn main() {
             });
             engine::apply_appearance(&handle);
             let _ = WebviewUrl::default();
+            if !test_run {
+                update::start(handle.clone());
+            }
             engine::start_background(handle);
             Ok(())
         })
@@ -186,6 +192,7 @@ fn main() {
             commands::open_archive,
             commands::open_obsidian,
             commands::debug_log,
+            update::update_install,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Crewroom");

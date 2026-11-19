@@ -48,7 +48,7 @@ export function demoApi(): Api {
     lang: navigator.language.startsWith("tr") ? "tr" : "en",
     office,
     found: [{ tool: "claude-code", conversations: 27, first: iso(25) }, { tool: "codex", conversations: 13, first: iso(20) }],
-    settings: { uiLanguage: "auto", aiSource: "subscription", aiTool: "", autoPlace: true, archive: true, vaultPath: "", companyName: /[#&]company=([^&]+)/.exec(decodeURIComponent(location.hash))?.[1] ?? "", notify: true, onboarded: true, connected: location.hash === "#connected", seen: {}, appearance: "system", theme: /[#&]theme=([a-z]+)/.exec(location.hash)?.[1] ?? "classic", themeCustom: {} },
+    settings: { uiLanguage: "auto", aiSource: "subscription", aiTool: "", autoPlace: true, archive: true, vaultPath: "", companyName: /[#&]company=([^&]+)/.exec(decodeURIComponent(location.hash))?.[1] ?? "", notify: true, updates: true, onboarded: true, connected: location.hash === "#connected", seen: {}, appearance: "system", theme: /[#&]theme=([a-z]+)/.exec(location.hash)?.[1] ?? "classic", themeCustom: {} },
     tools: [{ id: "claude", label: "Claude Code", canStart: true, kind: "cli" as const }, { id: "codex", label: "Codex", canStart: true, kind: "cli" as const }],
     missing: [],
     toolNames: { claude: "Claude Code" },
@@ -81,7 +81,7 @@ export function demoApi(): Api {
   return {
     get: async () => view,
     onboardBuild: no, onboardFinish: no, sort: no, updateMember: no, mergeMember: no, removeMember: no, moveSession: no, openSite: no, hideSession: no, connect: no, connectTest: no, ack: no, peek: no, openSession: no,
-    open: no, start: no, startHandoff: no, rulesSave: no, rulesRemove: no, setTool: no, setPersona: no, setFolders: no, workFolders: async () => [], setWorkFolders: no, folders: async () => [], suggestTool: async () => "claude", setSettings: no, reset: no, openData: no, openArchive: no, openObsidian: no,
+    open: no, start: no, startHandoff: no, rulesSave: no, rulesRemove: no, setTool: no, setPersona: no, setFolders: no, workFolders: async () => [], setWorkFolders: no, folders: async () => [], suggestTool: async () => "claude", setSettings: no, reset: no, openData: no, updateInstall: no, openArchive: no, openObsidian: no,
     handoff: async () => ({ path: "demo.md", title: "Finish the character controller", note: "## Goal\nDemo note.", fromTool: "claude-code" }),
     rulesDraft: async () => ({ rules: ["Never commit or push."], notes: "Demo." }),
     deskList: async () => rows,
