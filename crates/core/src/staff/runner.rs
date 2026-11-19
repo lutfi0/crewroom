@@ -44,17 +44,31 @@ pub fn default_work_dir(data_dir: &Path) -> PathBuf {
 // Process helpers
 // ---------------------------------------------------------------------------------------------
 
+/// The file endings Windows can start as a program.
+const WINDOWS_PROGRAMS: [&str; 4] = [".exe", ".cmd", ".bat", ".com"];
+
+/// The endings to try for a command: on Windows only the ones that can be started. A tool installed
+/// with npm has a file with no ending next to its `.cmd` (a script for Unix shells); starting that
+/// one fails with "not a valid Win32 application" (os error 193), so it is never picked.
+fn command_endings(command: &str, windows: bool) -> Vec<String> {
+    if !windows {
+        return vec![String::new()];
+    }
+    let lower = command.to_lowercase();
+    if WINDOWS_PROGRAMS.iter().any(|e| lower.ends_with(e)) {
+        return vec![String::new()];
+    }
+    WINDOWS_PROGRAMS.iter().map(|e| e.to_string()).collect()
+}
+
 /// Finds an executable on PATH (trying .exe/.cmd/.bat/.com on Windows). A path with a separator is
 /// checked as is.
 pub fn resolve_command(command: &str) -> Option<PathBuf> {
-    let exts: Vec<String> = if cfg!(windows) {
-        let pe = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
-        let mut v: Vec<String> = vec![String::new()];
-        v.extend(pe.split(';').filter(|e| !e.is_empty()).map(|e| e.to_lowercase()));
-        v
-    } else {
-        vec![String::new()]
-    };
+    resolve_in(command, std::env::var_os("PATH").as_deref(), cfg!(windows))
+}
+
+fn resolve_in(command: &str, path: Option<&std::ffi::OsStr>, windows: bool) -> Option<PathBuf> {
+    let exts = command_endings(command, windows);
     let try_dir = |dir: &Path| -> Option<PathBuf> {
         for e in &exts {
             let p = dir.join(format!("{command}{e}"));
@@ -66,10 +80,49 @@ pub fn resolve_command(command: &str) -> Option<PathBuf> {
     };
     if command.contains('/') || command.contains('\\') {
         let p = Path::new(command);
-        return exts.iter().map(|e| PathBuf::from(format!("{command}{e}"))).find(|p| p.is_file()).or_else(|| p.is_file().then(|| p.to_path_buf()));
+        return exts.iter().map(|e| PathBuf::from(format!("{command}{e}"))).find(|p| p.is_file()).or_else(|| (!windows && p.is_file()).then(|| p.to_path_buf()));
     }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).find_map(|d| try_dir(&d))
+    std::env::split_paths(path?).find_map(|d| try_dir(&d))
+}
+
+static SHIM_TARGET: Lazy<Regex> = Lazy::new(|| Regex::new(r#""%dp0%\\([^"]+)"\s+%\*"#).unwrap());
+
+/// What an npm launcher (`tool.cmd`) really starts: the program, and the script it is given first.
+/// Starting that directly keeps cmd.exe out of it, which cannot take an argument of several lines
+/// (a system prompt is one). None when the file is not such a launcher.
+fn npm_shim_target(shim: &Path) -> Option<(PathBuf, Vec<String>)> {
+    let ext = shim.extension()?.to_string_lossy().to_lowercase();
+    if ext != "cmd" && ext != "bat" {
+        return None;
+    }
+    let text = fs::read_to_string(shim).ok()?;
+    let rel = SHIM_TARGET.captures_iter(&text).last()?.get(1)?.as_str().to_string();
+    let dir = shim.parent()?;
+    let target = dir.join(rel);
+    if !target.is_file() {
+        return None;
+    }
+    let kind = target.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    match kind.as_str() {
+        "exe" => Some((target, vec![])),
+        "js" | "mjs" | "cjs" => {
+            let own = dir.join("node.exe");
+            let node = if own.is_file() { own } else { resolve_command("node")? };
+            Some((node, vec![target.to_string_lossy().into_owned()]))
+        }
+        _ => None,
+    }
+}
+
+/// The program to start for a command, and the arguments that go before the caller's own.
+fn launch_plan(command: &str) -> (PathBuf, Vec<String>) {
+    let program = resolve_command(command).unwrap_or_else(|| PathBuf::from(command));
+    if cfg!(windows) {
+        if let Some(plan) = npm_shim_target(&program) {
+            return plan;
+        }
+    }
+    (program, vec![])
 }
 
 /// True when the command can be found on PATH.
@@ -90,9 +143,9 @@ fn secs(ms: u64) -> u64 {
 /// Runs a command, feeds it stdin, collects stdout and stderr, kills it after the timeout.
 /// `label` is how the command is named in errors.
 fn run_cli(command: &str, label: &str, args: &[String], cwd: &Path, stdin: &str, timeout_ms: u64) -> Result<CliOutput, RunnerError> {
-    let program = resolve_command(command).unwrap_or_else(|| PathBuf::from(command));
+    let (program, first) = launch_plan(command);
     let mut cmd = Command::new(&program);
-    cmd.args(args).current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(&first).args(args).current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -101,6 +154,8 @@ fn run_cli(command: &str, label: &str, args: &[String], cwd: &Path, stdin: &str,
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             RunnerError::new(format!("{label} was not found on PATH."))
+        } else if e.raw_os_error() == Some(193) {
+            RunnerError::new(format!("{label} could not be started: {} is not a program Windows can run.", program.display()))
         } else {
             RunnerError::new(e.to_string())
         }
@@ -579,6 +634,44 @@ mod tests {
         let r = available_runners(&|c| c == "codex" || c == "kimi", Path::new("w"));
         assert_eq!(r.iter().map(|x| x.name()).collect::<Vec<_>>(), vec!["codex", "kimi"]);
         assert_eq!(default_work_dir(Path::new("d")), Path::new("d").join("llm-workdir"));
+    }
+
+    #[test]
+    fn on_windows_never_picks_the_file_without_an_ending() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        // npm leaves a Unix script with no ending next to the .cmd; a real program sits later on PATH.
+        fs::write(a.join("tool"), "#!/bin/sh\n").unwrap();
+        fs::write(a.join("tool.cmd"), "@echo off\n").unwrap();
+        fs::write(b.join("tool.exe"), "").unwrap();
+        fs::write(b.join("only"), "#!/bin/sh\n").unwrap();
+        let path = std::env::join_paths([&a, &b]).unwrap();
+        assert_eq!(resolve_in("tool", Some(path.as_os_str()), true), Some(a.join("tool.cmd")));
+        assert_eq!(resolve_in("tool.exe", Some(path.as_os_str()), true), Some(b.join("tool.exe")));
+        assert_eq!(resolve_in("only", Some(path.as_os_str()), true), None);
+        // Elsewhere the plain name is the program.
+        assert_eq!(resolve_in("tool", Some(path.as_os_str()), false), Some(a.join("tool")));
+    }
+
+    #[test]
+    fn reads_what_an_npm_launcher_starts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let script = dir.join("node_modules").join("@x").join("tool").join("bin").join("tool.js");
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&script, "").unwrap();
+        fs::write(dir.join("node.exe"), "").unwrap();
+        let shim = dir.join("tool.cmd");
+        fs::write(&shim, "@ECHO off\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n)\r\nendLocal & \"%_prog%\"  \"%dp0%\\node_modules\\@x\\tool\\bin\\tool.js\" %*\r\n").unwrap();
+        let (program, first) = npm_shim_target(&shim).unwrap();
+        assert_eq!(program, dir.join("node.exe"));
+        assert_eq!(first, vec![dir.join("node_modules\\@x\\tool\\bin\\tool.js").to_string_lossy().into_owned()]);
+        // Another kind of batch file, or a program, is started as it is.
+        fs::write(dir.join("other.cmd"), "@echo hello %*\r\n").unwrap();
+        assert_eq!(npm_shim_target(&dir.join("other.cmd")), None);
+        assert_eq!(npm_shim_target(&dir.join("node.exe")), None);
     }
 
     #[test]
