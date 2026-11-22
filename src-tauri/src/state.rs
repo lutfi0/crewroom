@@ -465,6 +465,7 @@ pub fn build_view(inner: &Inner, version: &str, home: &str, locale: Option<&str>
     );
     v.insert("ai".into(), json!(ai_order(&inner.settings, &inner.runner_names)));
     v.insert("aiFound".into(), json!(inner.runner_names));
+    v.insert("rooms".into(), json!(inner.crew.rooms));
     v.insert("leftOut".into(), json!(inner.crew.unplaced.len()));
     v.insert("recent".into(), Value::Array(recent(&inner.crew, now)));
     if let Some(b) = &inner.busy {

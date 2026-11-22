@@ -12,6 +12,7 @@ pub mod model;
 pub mod paths;
 pub mod readers;
 pub mod redact;
+pub mod rooms;
 pub mod safe_fs;
 pub mod scan;
 

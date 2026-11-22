@@ -96,6 +96,18 @@ impl CrewMember {
         self.extra.get("workFolders").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default()
     }
 
+    /// The room this member is seated in. A room that no longer exists counts as none: see `rooms::room_of`.
+    pub fn room_id(&self) -> Option<&str> {
+        self.extra.get("room").and_then(Value::as_str).filter(|r| !r.is_empty())
+    }
+
+    pub fn set_room(&mut self, room: Option<&str>) {
+        match room.filter(|r| !r.is_empty()) {
+            Some(r) => self.extra.insert("room".into(), Value::String(r.to_string())),
+            None => self.extra.remove("room"),
+        };
+    }
+
     pub fn set_work_folders(&mut self, folders: &[String]) {
         if folders.is_empty() {
             self.extra.remove("workFolders");
@@ -189,6 +201,9 @@ pub struct Crew {
     /// Sessions looked at and deliberately left out (one-off questions, setup chores).
     #[serde(default)]
     pub unplaced: Vec<Unplaced>,
+    /// Rooms members share their work in. A member in none of them is in the common area.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rooms: Vec<crate::rooms::Room>,
     #[serde(default)]
     pub updated_at: String,
     #[serde(flatten)]
@@ -201,6 +216,7 @@ pub fn empty_crew(now: Option<&str>) -> Crew {
         version: 1,
         members: vec![],
         unplaced: vec![],
+        rooms: vec![],
         updated_at: now.map(str::to_string).unwrap_or_else(now_iso),
         extra: Map::new(),
     }

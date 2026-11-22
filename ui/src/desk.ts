@@ -32,6 +32,8 @@ export interface DeskRow {
   here?: boolean;
   /** How it stands right now: working, waiting (it asked something), done (it reported back) or off. */
   state?: string;
+  /** At rest, but it moved within the last day and the person has not said they are done with it. */
+  recent?: boolean;
   /** Started here a moment ago: its tool has not written a history yet, so there is only its terminal. */
   isNew?: boolean;
 }
@@ -41,15 +43,16 @@ export interface DeskTool { id: string; label: string }
 export interface DeskStep { name: string; what?: string; path?: string }
 /** A picture in the conversation: a file on this computer, or the picture itself as a data address. */
 export interface DeskPicture { path?: string; data?: string }
-export interface TermJoin { replay: string; end: number; fresh: boolean }
-export interface TermData { key: string; data: string; end: number }
+/** `id` tells one terminal of a conversation from an earlier one of the same conversation. */
+export interface TermJoin { replay: string; end: number; fresh: boolean; id?: number }
+export interface TermData { key: string; data: string; end: number; id?: number }
 export interface TermApi {
   open(key: string, cols: number, rows: number): Promise<TermJoin>;
   write(key: string, data: string): Promise<unknown>;
   resize(key: string, cols: number, rows: number): Promise<unknown>;
   close(key: string): Promise<unknown>;
   onData(fn: (e: TermData) => void): void;
-  onExit(fn: (e: { key: string }) => void): void;
+  onExit(fn: (e: { key: string; id?: number }) => void): void;
   /** A new conversation's terminal got its real key. */
   onMoved(fn: (e: { from: string; to: string }) => void): void;
 }
@@ -69,8 +72,8 @@ export interface DeskDeps {
   picture(path: string): Promise<string | null | undefined>;
   /** Shows a file in the file manager. */
   reveal(path: string): void;
-  /** Says the person has dealt with what this member's conversations asked or reported. */
-  ack(memberId: string): void;
+  /** Says the person has dealt with what these conversations asked or reported. */
+  ack(keys: string[]): Promise<unknown>;
   /** Continues the conversation in a window of its own, outside Crewroom. */
   resume(key: string): void;
   /** The terminal tools a new conversation can be started in: for this member, or for nobody yet. */
@@ -126,6 +129,20 @@ interface Tm {
   /** Output that arrived while joining. */
   queue: TermData[];
   lastOut: number;
+  /** Which terminal of the conversation this is, as the app numbers them. */
+  id?: number;
+  /** When its tool closed. */
+  endedAt?: number;
+}
+
+/** A message typed in the chat that the tool's history does not show yet. */
+interface Unseen {
+  text: string;
+  /** How many messages the history had when it was sent. */
+  total: number;
+  at: number;
+  /** How many the history had when the message was typed into the tool; unset until then. */
+  typedTotal?: number;
 }
 
 /** Conversations shown per person before "more" is asked for. */
@@ -134,8 +151,14 @@ const PER_GROUP = 8;
 const LONG_TURN = 2500;
 /** Conversations whose text is kept in memory. */
 const KEEP_TALKS = 8;
-/** A tool that has printed nothing for this long after starting is taken to be waiting for input. */
-const SETTLED_MS = 2000;
+/** A tool that has turned its input box on is given this long to finish drawing it. */
+const READY_MS = 1000;
+/** A tool that never says its input box is on is taken to be waiting for input after printing nothing for this long. */
+const QUIET_MS = 6000;
+/** A reading of a conversation that takes longer than this is given up, so the next one can start. */
+const READ_MS = 15_000;
+/** After a tool closed, the app's list may still call its terminal open for this long. */
+const ENDED_MS = 5000;
 /** How long a tool gets to start before a message is typed into it anyway. */
 const START_MS = 25_000;
 /** A sent message that has not shown up in the history after this long is reported. */
@@ -144,7 +167,8 @@ const UNSEEN_MS = 90_000;
 const FOLLOW_MS = 2000;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const NOBODY = "-";
-const NOW = "now";
+/** Conversations listed as finished a while ago before "more" is asked for. */
+const PER_RECENT = 5;
 /** Steps listed when an answer's steps are opened. */
 const MAX_STEPS = 60;
 const PREF = "crewroom.deskView";
@@ -252,7 +276,9 @@ export function initDesk(d: DeskDeps): Desk {
   const pics = new Map<string, string | null>();
   const drafts = new Map<string, string>();
   /** Messages typed here that the tool's history does not show yet. */
-  const unseen = new Map<string, { text: string; total: number; at: number }>();
+  const unseen = new Map<string, Unseen>();
+  /** Terminals whose tool has closed, by the app's number for them. */
+  const gone = new Set<number>();
   const last = { list: "", head: "", body: "", foot: "" };
 
   const rowOf = (key?: string) => rows.find((r) => r.key === key);
@@ -278,13 +304,26 @@ export function initDesk(d: DeskDeps): Desk {
 
   const stateText = (p?: string) => (p === "working" ? t("working") : p === "waiting" ? t("waiting") : p === "done" ? t("doneTitle") : "");
 
-  /** One conversation in the list. `who` names its person, for the list of what is going on now. */
+  /** The person can say "done with this": it asked or reported something, or went quiet not long ago. */
+  const canAck = (r: DeskRow) => r.state === "waiting" || r.state === "done" || !!r.recent;
+
+  /** One conversation in the list. `who` names its person, for the lists at the top; those also carry the "done with this" button. */
   function rowHtml(r: DeskRow, who = false): string {
     const p = presenceOf(r);
-    const sub = who ? [memberOf(r)?.name ?? t("deskNobody"), stateText(p)] : [toolName(r.tool), ago(r.lastAt ?? undefined)];
-    return `<li><button class="dr ${r.key === openKey ? "on" : ""}" data-key="${esc(r.key)}" title="${esc(r.title)}">
+    const sub = who ? [memberOf(r)?.name ?? t("deskNobody"), stateText(p) || ago(r.lastAt ?? undefined)] : [toolName(r.tool), ago(r.lastAt ?? undefined)];
+    const ok = who && canAck(r) ? `<button class="dr-ok" data-ack="${esc(r.key)}" title="${esc(t("ack"))}" aria-label="${esc(t("ack"))}">✓</button>` : "";
+    return `<li class="${ok ? "has-ok" : ""}"><button class="dr ${r.key === openKey ? "on" : ""}" data-key="${esc(r.key)}" title="${esc(r.title)}">
       <span class="dr-t">${p ? `<span class="dot ${p}" title="${esc(stateText(p))}"></span>` : ""}${esc(r.isNew ? t("deskNew") : r.title || t("deskUntitled"))}${r.here ? ` <span class="here" title="${esc(t("deskHere"))}">&gt;_</span>` : ""}</span>
-      <span class="small muted">${esc(sub.filter(Boolean).join(" · "))}</span></button></li>`;
+      <span class="small muted">${esc(sub.filter(Boolean).join(" · "))}</span></button>${ok}</li>`;
+  }
+
+  /** A list at the top of the rail: its name, how many, and one button that says "done" for all of them. */
+  function topHtml(kind: string, head: string, hint: string, list: DeskRow[], more = 0): string {
+    if (!list.length) return "";
+    const clear = list.some(canAck) ? `<button class="now-clear" data-ack-all="${kind}" title="${esc(t("deskClearHint"))}">✓ ${esc(t("deskClear"))}</button>` : "";
+    return `<div class="now ${kind}"><div class="now-h" title="${esc(hint)}"><b>${esc(head)}</b><span class="now-n">${list.length + more}</span>${clear}</div><ul class="dg-l">${list.map((r) => rowHtml(r, true)).join("")}${
+      more ? `<li class="dg-more"><button class="link" data-more="${kind}">${esc(t("deskMore", { n: more }))}</button></li>` : ""
+    }</ul></div>`;
   }
 
   function groupHtml(id: string, head: string, own: DeskRow[], searching: boolean, tip = ""): string {
@@ -366,8 +405,11 @@ export function initDesk(d: DeskDeps): Desk {
     order = [];
     // What is going on right now, across everyone: who needs an answer, who is at work, who just finished.
     const now = shown.filter((r) => presenceOf(r)).sort((a, b) => STATE_ORDER[a.state!]! - STATE_ORDER[b.state!]!);
-    order.push(...now.map((r) => r.key));
-    const nowHtml = now.length ? `<div class="now"><div class="now-h">${esc(t("deskNow"))} · ${now.length}</div><ul class="dg-l">${now.map((r) => rowHtml(r, true)).join("")}</ul></div>` : "";
+    // What went quiet not long ago and was not looked at since: it waits here before it is only one of its person's conversations.
+    const recent = shown.filter((r) => r.recent && !presenceOf(r));
+    const recentCut = q || fullGroups.has("recent") ? recent : recent.filter((r, i) => i < PER_RECENT || r.key === openKey);
+    order.push(...now.map((r) => r.key), ...recentCut.map((r) => r.key));
+    const nowHtml = topHtml("live", t("deskNow"), t("deskNowHint"), now) + topHtml("recent", t("deskRecent"), t("deskRecentHint"), recentCut, recent.length - recentCut.length);
     const parts = people.map((m) =>
       groupHtml(
         m.id,
@@ -409,7 +451,7 @@ export function initDesk(d: DeskDeps): Desk {
     const p = presenceOf(r);
     const acts = [
       // An answer that asked or reported something can be marked as dealt with, here as in the office.
-      m && (p === "waiting" || p === "done") ? `<button class="btn small secondary" data-act="ack" data-id="${esc(m.id)}">${esc(t("ack"))}</button>` : "",
+      canAck(r) ? `<button class="btn small" data-act="ack" title="${esc(t("deskAckHint"))}">✓ ${esc(t("ack"))}</button>` : "",
       r.isNew ? "" : `<button class="link quiet" data-act="move" title="${esc(t("whose"))}">${esc(t("move"))}</button>`,
       r.isNew ? "" : `<button class="link quiet" data-act="remove" title="${esc(t("deleteHint"))}">${esc(t("delete"))}</button>`,
     ];
@@ -486,11 +528,25 @@ export function initDesk(d: DeskDeps): Desk {
     if (!talk.turns.length && !unseen.has(openKey)) return `<div class="desk-empty">${esc(t("deskNoText"))}</div>`;
     const name = toolName(r?.tool ?? openKey.split(":")[0]);
     const sent = unseen.get(openKey);
-    if (sent && talk.total > sent.total) unseen.delete(openKey);
+    if (sent && arrived(sent, talk)) unseen.delete(openKey);
     const waiting = unseen.get(openKey);
     return `${talk.from > 0 ? `<button class="btn small secondary desk-earlier" data-act="earlier">${esc(t("deskEarlier", { n: talk.from }))}</button>` : ""}${talk.turns.map((tn, i) => turnHtml(tn, talk.from + i, name)).join("")}${
       waiting ? `<div class="turn person unseen"><span class="who">${esc(t("deskYou"))}</span><div class="turn-t">${esc(waiting.text)}</div><span class="small muted">${esc(terms.get(openKey)?.alive ? t("deskSending") : t("deskStarting", { tool: name }))}</span></div>` : ""
     }${r?.state === "working" ? `<div class="turn assistant busy"><span class="who">${esc(name)}</span><span class="dots">${esc(t("working"))}<i>.</i><i>.</i><i>.</i></span></div>` : ""}`;
+  }
+
+  /** Whether the history now holds the message that was sent: a message of the person's with that
+   *  text, or any message of theirs written after it was typed into the tool. Other new messages
+   *  (a brief the tool was started with, its answer to that) do not count. */
+  function arrived(u: Unseen, talk: DeskTalk): boolean {
+    if (talk.total <= u.total) return false;
+    const squash = (s: string) => s.replace(/\s+/g, " ").trim();
+    const want = squash(u.text).slice(0, 60);
+    return talk.turns.some((tn, i) => {
+      const at = talk.from + i;
+      if (at < u.total || tn.role !== "person") return false;
+      return squash(tn.text).includes(want) || (u.typedTotal !== undefined && at >= u.typedTotal);
+    });
   }
 
   /** Open in another window. It cannot be written to from here as well: two writers would mix the conversation up. */
@@ -610,12 +666,17 @@ export function initDesk(d: DeskDeps): Desk {
         const size = tm.mounted ? tm.fit.proposeDimensions() : undefined;
         const r = await d.term.open(key, size?.cols || 120, size?.rows || 32);
         if (r.fresh) tm.x.reset();
+        if (r.id !== undefined && gone.has(r.id)) throw new Error("term-closed");
+        tm.id = r.id;
+        tm.endedAt = undefined;
         tm.seen = 0;
         draw(tm, { key, data: r.replay, end: r.end });
         tm.seen = r.end;
         tm.alive = true;
-        for (const e of tm.queue.splice(0)) draw(tm, e);
+        for (const e of tm.queue.splice(0)) if (e.id === undefined || e.id === tm.id) draw(tm, e);
         if (tm.mounted) tm.fit.fit();
+        // What the chat says about the tool ("starting here") follows at once.
+        if (tm.key === openKey) setTimeout(renderMain);
         return r.fresh;
       } finally {
         tm.queue = [];
@@ -652,8 +713,10 @@ export function initDesk(d: DeskDeps): Desk {
   d.term.onData((e) => {
     const tm = terms.get(e.key);
     if (!tm) return;
-    if (tm.alive) draw(tm, e);
-    else if (tm.joining) tm.queue.push(e);
+    if (tm.alive) {
+      // Late output of an earlier terminal of this conversation is not this one's.
+      if (e.id === undefined || tm.id === undefined || e.id === tm.id) draw(tm, e);
+    } else if (tm.joining) tm.queue.push(e);
   });
 
   // A new conversation's terminal is listed under a stand-in key until its tool has written the
@@ -676,10 +739,16 @@ export function initDesk(d: DeskDeps): Desk {
     void refresh();
   });
 
-  d.term.onExit(({ key }) => {
+  d.term.onExit(({ key, id }) => {
     const tm = terms.get(key);
     if (!tm) return;
+    // The goodbye of an earlier terminal of this conversation: the one running now is another.
+    if (id !== undefined && tm.id !== undefined && id !== tm.id) return;
+    if (id !== undefined) gone.add(id);
+    // Still joining: whether that goodbye was this terminal's is known once the app has said which one it is.
+    if (tm.joining && !tm.alive) return;
     tm.alive = false;
+    tm.endedAt = Date.now();
     wantStart.delete(key);
     tm.x.write(`\r\n\x1b[2m[${t("deskEnded")}]\x1b[0m\r\n`);
     if (key === openKey) renderMain();
@@ -691,13 +760,23 @@ export function initDesk(d: DeskDeps): Desk {
     if (on && tm?.mounted && !termEl.hidden) tm.fit.fit();
   }).observe(termEl);
 
-  /** Waits until a tool that was just started has stopped printing, which is when it takes input. */
+  /** Waits until a tool that was just started takes input. A tool says so itself when it turns on
+   *  pasting for its input box (every terminal is told that); one that never does is taken to be
+   *  ready once it has printed something and then stayed quiet for a while. */
   async function settled(tm: Tm): Promise<void> {
     const from = Date.now();
+    let boxAt = 0;
     while (Date.now() - from < START_MS) {
       await sleep(250);
       if (!tm.alive) throw new Error("term-closed");
-      if (tm.lastOut && Date.now() - tm.lastOut > SETTLED_MS) return;
+      const now = Date.now();
+      if (tm.x.modes.bracketedPasteMode) {
+        boxAt ||= now;
+        if (now - boxAt >= READY_MS) return;
+      } else {
+        boxAt = 0;
+        if (tm.lastOut && now - tm.lastOut > QUIET_MS) return;
+      }
     }
   }
 
@@ -715,12 +794,16 @@ export function initDesk(d: DeskDeps): Desk {
     renderMain();
     try {
       const fresh = await join(key);
-      if (fresh) await settled(terms.get(key)!);
+      const tm = terms.get(key)!;
+      if (fresh) await settled(tm);
       renderMain();
-      // Pasted as one piece, so line breaks stay inside the message; Enter then sends it.
-      await d.term.write(key, `\x1b[200~${text.replace(/\r?\n/g, "\r")}\x1b[201~`);
+      // Pasted as one piece, so line breaks stay inside the message; Enter then sends it. A tool that
+      // does not take pastes gets the text as typed, on one line.
+      await d.term.write(tm.key, tm.x.modes.bracketedPasteMode ? `\x1b[200~${text.replace(/\r?\n/g, "\r")}\x1b[201~` : text.replace(/\s*\r?\n\s*/g, " "));
+      const u = unseen.get(key);
+      if (u) u.typedTotal = talks.get(key)?.total ?? u.total;
       await sleep(250);
-      await d.term.write(key, "\r");
+      await d.term.write(tm.key, "\r");
     } catch (e) {
       unseen.delete(key);
       drafts.set(key, text);
@@ -766,7 +849,10 @@ export function initDesk(d: DeskDeps): Desk {
     if (reading.has(key)) return;
     reading.add(key);
     try {
-      const talk = await d.read(key, wantAll.has(key));
+      // A reading that never comes back must not keep every later one from starting.
+      let giveUp = 0;
+      const slow = new Promise<never>((_, no) => (giveUp = window.setTimeout(() => no(new Error("slow")), READ_MS)));
+      const talk = await Promise.race([d.read(key, wantAll.has(key)), slow]).finally(() => clearTimeout(giveUp));
       errors.delete(key);
       talks.delete(key);
       talks.set(key, talk);
@@ -810,12 +896,31 @@ export function initDesk(d: DeskDeps): Desk {
       errors.delete(openKey);
       openKey = undefined;
     }
+    // The app says the open conversation's tool runs here, but this window is not connected to its
+    // terminal (a goodbye that was not its own, a missed start): it joins again, so the chat keeps following.
+    const tm = openKey ? terms.get(openKey) : undefined;
+    if (openKey && rowOf(openKey)?.here && !tm?.alive && !tm?.joining && !(tm?.endedAt && Date.now() - tm.endedAt < ENDED_MS)) {
+      void join(openKey).then(() => renderMain(), () => undefined);
+    }
     // The desk opens on the latest conversation of the crew rather than on nothing.
     if (!openKey) openKey = (rows.find((r) => memberOf(r)) ?? rows[0])?.key;
     // The numbers in the top bar follow the list.
     d.onToggle(on);
     render();
     follow();
+  }
+
+  /** "Done with these": they leave the lists at the top at once, and the app is told. */
+  function ack(keys: string[]): void {
+    if (!keys.length) return;
+    for (const r of rows) {
+      if (!keys.includes(r.key)) continue;
+      r.recent = false;
+      if (r.state === "waiting" || r.state === "done") r.state = "off";
+    }
+    render();
+    d.onToggle(on);
+    void d.ack(keys).then(() => refresh(), (e) => d.toast(d.explain(e)));
   }
 
   function select(key: string): void {
@@ -878,8 +983,15 @@ export function initDesk(d: DeskDeps): Desk {
   });
 
   listEl.addEventListener("click", (e) => {
-    const el = (e.target as HTMLElement).closest<HTMLElement>("[data-key],[data-group],[data-more],[data-new],[data-sort]");
+    const el = (e.target as HTMLElement).closest<HTMLElement>("[data-key],[data-group],[data-more],[data-new],[data-sort],[data-ack],[data-ack-all]");
     if (!el) return;
+    if (el.dataset.ack) return ack([el.dataset.ack]);
+    if (el.dataset.ackAll) {
+      const live = el.dataset.ackAll === "live";
+      const q = fold(query.trim());
+      // Exactly what the list under the button holds: the search and the tool choice narrow it too.
+      return ack(rows.filter((r) => (!onlyTool || r.tool === onlyTool) && (!q || matches(r, q)) && canAck(r) && !!presenceOf(r) === live).map((r) => r.key));
+    }
     if (el.dataset.sort) return d.sort();
     if (el.dataset.new) {
       // One tool to start in (an agent's own): start at once. Otherwise the person picks.
@@ -929,7 +1041,7 @@ export function initDesk(d: DeskDeps): Desk {
       case "send":
         return void send(openKey);
       case "ack":
-        return d.ack(el.dataset.id!);
+        return ack([openKey]);
       case "steps": {
         const id = el.dataset.turn!;
         if (openSteps.has(id)) openSteps.delete(id);

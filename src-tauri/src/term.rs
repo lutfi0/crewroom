@@ -23,6 +23,9 @@ const KEEP_BYTES: usize = 400_000;
 struct Back {
     text: String,
     end: u64,
+    /// Which terminal this is: a conversation can get a new one after its tool closed, and what the
+    /// earlier one still says must not be taken for the new one's.
+    id: u64,
 }
 
 /// A terminal started for a conversation that did not exist yet.
@@ -120,7 +123,7 @@ fn remember(back: &mut Back, text: &str) {
 /// What the window needs to draw a terminal it is joining: the output so far and where it ends.
 fn snapshot(back: &Mutex<Back>, fresh: bool) -> Value {
     let b = lock(back);
-    json!({ "replay": b.text, "end": b.end, "fresh": fresh })
+    json!({ "replay": b.text, "end": b.end, "fresh": fresh, "id": b.id })
 }
 
 /// Whether a terminal is open for this conversation.
@@ -199,7 +202,9 @@ pub fn open_as(app: &AppHandle, key: &str, command_line: &str, cwd: &Path, cols:
     let mut reader = master.try_clone_reader().map_err(|e| e.to_string())?;
     let writer = master.take_writer().map_err(|e| e.to_string())?;
     let killer = child.clone_killer();
-    let back = Arc::new(Mutex::new(Back::default()));
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let back = Arc::new(Mutex::new(Back { id, ..Default::default() }));
     let started = back.clone();
     let shared = Arc::new(Mutex::new(key.to_string()));
 
@@ -233,7 +238,7 @@ pub fn open_as(app: &AppHandle, key: &str, command_line: &str, cwd: &Path, cols:
                 b.end
             };
             let key = lock(&key_r).clone();
-            let _ = app_r.emit("term:data", json!({ "key": key, "data": text, "end": end }));
+            let _ = app_r.emit("term:data", json!({ "key": key, "data": text, "end": end, "id": id }));
         }
     });
 
@@ -247,7 +252,7 @@ pub fn open_as(app: &AppHandle, key: &str, command_line: &str, cwd: &Path, cols:
             all.remove(&key_w);
         }
         drop(all);
-        let _ = app_w.emit("term:exit", json!({ "key": key_w, "code": code }));
+        let _ = app_w.emit("term:exit", json!({ "key": key_w, "code": code, "id": id }));
     });
 
     Ok(snapshot(&started, true))

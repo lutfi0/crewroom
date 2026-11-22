@@ -442,6 +442,16 @@ fn write_crew_pages(dir: &Path, crew: &Crew, index: &ArchiveIndex) -> Result<()>
         ensure_notes_file(dir, m)?;
         readme.push(format!("- [{}](crew/{}.md) \u{b7} {} \u{b7} {} conversations", m.name, m.id, m.role, m.sessions.len()));
     }
+    if !crew.rooms.is_empty() {
+        readme.push(String::new());
+        readme.push("## Rooms".into());
+        readme.push(String::new());
+        for room in &crew.rooms {
+            ensure_room_notes(dir, room)?;
+            let who: Vec<&str> = crate::rooms::mates(crew, &room.id).into_iter().map(|m| m.name.as_str()).collect();
+            readme.push(format!("- {} \u{b7} {} \u{b7} [room notes](notes/rooms/{}.md)", room.name, if who.is_empty() { "empty".to_string() } else { who.join(", ") }, room.id));
+        }
+    }
     let left: Vec<&SessionRef> = crew.unplaced.iter().filter(|u| u.hidden != Some(true)).map(|u| &u.session).collect();
     if !left.is_empty() {
         readme.push(String::new());
@@ -503,12 +513,31 @@ fn ensure_notes_file(dir: &Path, m: &crate::staff::crew::CrewMember) -> Result<(
     save(&file, &text)
 }
 
-/// The notes a person wrote for a member, or None while the file is missing or still the template.
-pub fn read_member_notes(data_dir: &Path, member_id: &str) -> Option<String> {
-    if !safe_id(member_id) {
-        return None;
+/// Text the room notes template starts with.
+const ROOM_NOTES_HINT: &str = "Write what everyone in this room should know. Crewroom never overwrites this file; the room's members read it through crew_context, and a visitor from another room finds it when searching.";
+
+/// Creates `notes/rooms/<room>.md` once. Like a member's notes, it belongs to the person.
+fn ensure_room_notes(dir: &Path, room: &crate::rooms::Room) -> Result<()> {
+    if !safe_id(&room.id) {
+        return Ok(());
     }
-    let text = fs::read_to_string(archive_dir(data_dir).join("notes").join(format!("{member_id}.md"))).ok()?;
+    let file = dir.join("notes").join("rooms").join(format!("{}.md", room.id));
+    if file.exists() {
+        return Ok(());
+    }
+    save(&file, &format!("---\nroom: {}\nkind: room-notes\n---\n\n# {} \u{b7} room notes\n\n{ROOM_NOTES_HINT}\n\n## Shared decisions\n\n## Conventions\n", yaml(&room.name), room.name))
+}
+
+/// The room's notes file, created from the template when it is not there yet.
+pub fn room_notes_file(data_dir: &Path, room: &crate::rooms::Room) -> Result<PathBuf> {
+    let dir = archive_dir(data_dir);
+    ensure_room_notes(&dir, room)?;
+    Ok(dir.join("notes").join("rooms").join(format!("{}.md", room.id)))
+}
+
+/// What a person wrote in a notes file, or None while it is missing or still the template.
+fn read_notes(file: &Path) -> Option<String> {
+    let text = fs::read_to_string(file).ok()?;
     let text = text.trim_start_matches('\u{feff}');
     let body = match text.strip_prefix("---") {
         Some(rest) => rest.split_once("\n---").map(|(_, b)| b).unwrap_or(rest),
@@ -516,12 +545,28 @@ pub fn read_member_notes(data_dir: &Path, member_id: &str) -> Option<String> {
     };
     let real = body.lines().any(|l| {
         let t = l.trim();
-        !t.is_empty() && !t.starts_with('#') && t != NOTES_HINT && !t.starts_with("Back to [[")
+        !t.is_empty() && !t.starts_with('#') && t != NOTES_HINT && t != ROOM_NOTES_HINT && !t.starts_with("Back to [[")
     });
     if !real {
         return None;
     }
     Some(body.trim().chars().take(4000).collect())
+}
+
+/// The notes a person wrote for a member, or None while the file is missing or still the template.
+pub fn read_member_notes(data_dir: &Path, member_id: &str) -> Option<String> {
+    if !safe_id(member_id) {
+        return None;
+    }
+    read_notes(&archive_dir(data_dir).join("notes").join(format!("{member_id}.md")))
+}
+
+/// The notes a person wrote for a room, or None while the file is missing or still the template.
+pub fn read_room_notes(data_dir: &Path, room_id: &str) -> Option<String> {
+    if !safe_id(room_id) {
+        return None;
+    }
+    read_notes(&archive_dir(data_dir).join("notes").join("rooms").join(format!("{room_id}.md")))
 }
 
 fn wiki_label(s: &str) -> String {

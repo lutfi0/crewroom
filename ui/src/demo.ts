@@ -41,7 +41,13 @@ export function demoApi(): Api {
     pendingCount: 1,
     updatedAt: new Date(now).toISOString(),
   };
+  // Open the page with #rooms to see the office with rooms, and #rooms&visit to watch a visit happen.
+  const withRooms = location.hash.includes("rooms");
+  if (withRooms) for (const [id, room] of [["alex", "game"], ["jamie", "game"], ["avery", "game"], ["drew", "writing"], ["casey", "research"], ["quinn", "research"], ["morgan", "research"]] as const) Object.assign(members.find((x) => x.id === id)!, { room });
+  const visit = (d: number, from: string, room: string, more: object) => ({ at: iso(d), from, room, ...more });
   const view: View = {
+    rooms: withRooms ? [{ id: "game", name: "Game Studio" }, { id: "writing", name: "Writing" }, { id: "research", name: "Research" }] : [],
+    visits: withRooms ? [visit(0.2, "drew", "game", { fromRoom: "writing", query: "harbor level story", found: ["claude-code:a1"], why: "The blog post needs the level's name." }), visit(0.1, "riley", "game", { read: "codex:b1" })] : [],
     version: "demo",
     ready: !location.search.includes("loading"),
     onboarded: true,
@@ -64,8 +70,8 @@ export function demoApi(): Api {
     health: { crewSkipped: 0, tools: location.hash === "#health" ? [{ tool: "Cursor", kind: "failed", detail: "database is locked" }, { tool: "Goose", kind: "vanished", count: 12 }] : [], mcp: location.hash === "#connected" ? { at: iso(0), server: { ok: true, tools: 4, members: 10, ms: 38 }, tools: [{ tool: "claude", registered: true, current: true }, { tool: "codex", registered: true, current: false }, { tool: "agy", registered: false, current: false }] } : null },
   };
   const rows = [
-    ...members.flatMap((mb) => mb.sessions.map((s) => ({ key: `${s.tool}:${s.id}`, tool: s.tool, memberId: mb.id, title: s.label, folder: "harbor-game", origin: s.origin, startedAt: s.startedAt, lastAt: s.startedAt, userMessages: s.userMessages, assistantMessages: s.userMessages * 3, tokens: s.tool === "claude-code" ? s.userMessages * 21_000 : null, models: s.tool === "claude-code" ? ["claude-opus-5-5"] : [], stamp: "1", state: mb.activity.presence }))),
-    { key: "codex:new", tool: "codex", memberId: null, title: "Fix the exam results PDF", folder: null, origin: "codex_cli_rs", startedAt: iso(0), lastAt: iso(0), userMessages: 2, assistantMessages: 5, tokens: null, models: [], stamp: "1" },
+    ...members.flatMap((mb) => mb.sessions.map((s) => ({ key: `${s.tool}:${s.id}`, tool: s.tool, memberId: mb.id, title: s.label, folder: "harbor-game", origin: s.origin, startedAt: s.startedAt, lastAt: s.startedAt, userMessages: s.userMessages, assistantMessages: s.userMessages * 3, tokens: s.tool === "claude-code" ? s.userMessages * 21_000 : null, models: s.tool === "claude-code" ? ["claude-opus-5-5"] : [], stamp: "1", state: mb.activity.presence as string, recent: mb.activity.presence === "off" && s.startedAt > iso(4.5) }))),
+    { key: "codex:new", tool: "codex", memberId: null, title: "Fix the exam results PDF", folder: null, origin: "codex_cli_rs", startedAt: iso(0), lastAt: iso(0), userMessages: 2, assistantMessages: 5, tokens: null, models: [], stamp: "1", recent: true },
   ].sort((a, b) => (b.lastAt ?? "").localeCompare(a.lastAt ?? ""));
   members[0]!.activity.sessionId = "a1";
   const talk = [
@@ -80,8 +86,8 @@ export function demoApi(): Api {
   };
   return {
     get: async () => view,
-    onboardBuild: no, onboardFinish: no, sort: no, updateMember: no, mergeMember: no, removeMember: no, moveSession: no, openSite: no, hideSession: no, connect: no, connectTest: no, ack: no, peek: no, openSession: no,
-    open: no, start: no, startHandoff: no, rulesSave: no, rulesRemove: no, setTool: no, setPersona: no, setFolders: no, workFolders: async () => [], setWorkFolders: no, folders: async () => [], suggestTool: async () => "claude", setSettings: no, reset: no, openData: no, updateInstall: no, openArchive: no, openObsidian: no,
+    onboardBuild: no, onboardFinish: no, sort: no, updateMember: no, mergeMember: no, removeMember: no, moveSession: no, openSite: no, hideSession: no, connect: no, connectTest: no, ack: no, deskAck: async (keys: string[]) => { for (const r of rows as { key: string; state?: string; recent?: boolean }[]) if (keys.includes(r.key)) { r.recent = false; if (r.state !== "working") r.state = "off"; } }, peek: no, openSession: no,
+    open: no, start: no, startHandoff: no, rulesSave: no, rulesRemove: no, setTool: no, setPersona: no, setFolders: no, workFolders: async () => [], setWorkFolders: no, addRoom: no, renameRoom: no, removeRoom: no, seatMember: no, roomNotes: no, folders: async () => [], suggestTool: async () => "claude", setSettings: no, reset: no, openData: no, updateInstall: no, openArchive: no, openObsidian: no,
     handoff: async () => ({ path: "demo.md", title: "Finish the character controller", note: "## Goal\nDemo note.", fromTool: "claude-code" }),
     rulesDraft: async () => ({ rules: ["Never commit or push."], notes: "Demo." }),
     deskList: async () => rows,
@@ -92,7 +98,15 @@ export function demoApi(): Api {
     term: { open: no, write: no, resize: no, close: no, onData: () => undefined, onExit: () => undefined, onMoved: () => undefined },
     termNew: no,
     onClose: () => undefined,
-    onUpdate: () => undefined,
+    onUpdate: (fn) => {
+      if (!location.hash.includes("visit")) return;
+      const go = (from: string | undefined, room: string, more: object) => {
+        view.visits = [...(view.visits ?? []), { at: new Date().toISOString(), from, room, ...more }];
+        fn({ ...view });
+      };
+      setTimeout(() => go("drew", "game", { fromRoom: "writing", query: "harbor crates" }), 2500);
+      setTimeout(() => go("sam", "writing", { read: "claude-code:h1" }), 4500);
+    },
     onSelect: () => undefined,
   };
 }

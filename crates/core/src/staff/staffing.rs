@@ -334,7 +334,7 @@ pub fn apply_proposal(crew: &Crew, raw: &Value, entries: &[DigestEntry], now: Op
         unplaced_count += 1;
     }
 
-    Ok(ApplyResult { crew: Crew { version: 1, members, unplaced, updated_at: now, extra: crew.extra.clone() }, new_members, assigned, unplaced: unplaced_count, warnings })
+    Ok(ApplyResult { crew: Crew { version: 1, members, unplaced, rooms: crew.rooms.clone(), updated_at: now, extra: crew.extra.clone() }, new_members, assigned, unplaced: unplaced_count, warnings })
 }
 
 #[derive(Default, Clone, Copy)]

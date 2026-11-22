@@ -1,0 +1,302 @@
+//! Rooms: crew members who share their work. Inside a room everyone reaches everyone's conversations;
+//! a member in no room stands in the common area, which is open to all. Another room is closed: going
+//! there is a visit, and every visit is written down so the person sees who went where and what they read.
+use crate::redact::{redact, RedactOpts};
+use crate::staff::crew::{now_iso, Crew, CrewMember};
+use crate::staff::staffing::slug;
+use anyhow::{anyhow, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Room {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// The room a member works in, when it still exists. None is the common area.
+pub fn room_of<'a>(crew: &'a Crew, m: &CrewMember) -> Option<&'a Room> {
+    let id = m.room_id()?;
+    crew.rooms.iter().find(|r| r.id == id)
+}
+
+/// Everyone working in a room.
+pub fn mates<'a>(crew: &'a Crew, room_id: &str) -> Vec<&'a CrewMember> {
+    crew.members.iter().filter(|m| room_of(crew, m).map_or(false, |r| r.id == room_id)).collect()
+}
+
+/// Everyone in the common area.
+pub fn common(crew: &Crew) -> Vec<&CrewMember> {
+    crew.members.iter().filter(|m| room_of(crew, m).is_none()).collect()
+}
+
+/// Whether `who` reaches `target`'s work without a visit: the common area is open to all, a room only
+/// to its own members. `who` is None for a conversation Crewroom could not place.
+pub fn can_reach(crew: &Crew, who: Option<&CrewMember>, target: &CrewMember) -> bool {
+    match room_of(crew, target) {
+        None => true,
+        Some(room) => who.and_then(|w| room_of(crew, w)).map_or(false, |mine| mine.id == room.id),
+    }
+}
+
+/// Everyone `who` reaches without a visit: their room first, then the common area.
+pub fn reach<'a>(crew: &'a Crew, who: Option<&CrewMember>) -> Vec<&'a CrewMember> {
+    let mine = who.and_then(|w| room_of(crew, w)).map(|r| r.id.as_str());
+    let mut out: Vec<&CrewMember> = crew.members.iter().filter(|m| mine.is_some() && room_of(crew, m).map(|r| r.id.as_str()) == mine).collect();
+    out.extend(common(crew));
+    out
+}
+
+/// The rooms closed to `who`: every room but their own.
+pub fn closed_rooms<'a>(crew: &'a Crew, who: Option<&CrewMember>) -> Vec<&'a Room> {
+    let mine = who.and_then(|w| room_of(crew, w)).map(|r| r.id.as_str());
+    crew.rooms.iter().filter(|r| Some(r.id.as_str()) != mine).collect()
+}
+
+fn clean_name(name: &str) -> Result<String> {
+    let n: String = name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(40).collect();
+    if n.is_empty() {
+        return Err(anyhow!("A room needs a name."));
+    }
+    Ok(n)
+}
+
+/// Opens a new, empty room. Returns the crew and the room's id.
+pub fn add_room(crew: &Crew, name: &str, now: Option<&str>) -> Result<(Crew, String)> {
+    let name = clean_name(name)?;
+    let now = now.map(str::to_string).unwrap_or_else(now_iso);
+    let base = Some(slug(&name)).filter(|s| !s.is_empty()).unwrap_or_else(|| "room".into());
+    let mut id = base.clone();
+    let mut i = 2;
+    while crew.rooms.iter().any(|r| r.id == id) {
+        id = format!("{base}-{i}");
+        i += 1;
+    }
+    let mut next = crew.clone();
+    next.rooms.push(Room { id: id.clone(), name, created_at: now.clone(), extra: Map::new() });
+    next.updated_at = now;
+    Ok((next, id))
+}
+
+pub fn rename_room(crew: &Crew, id: &str, name: &str, now: Option<&str>) -> Result<Crew> {
+    let name = clean_name(name)?;
+    let mut next = crew.clone();
+    let room = next.rooms.iter_mut().find(|r| r.id == id).ok_or_else(|| anyhow!("Unknown room."))?;
+    room.name = name;
+    next.updated_at = now.map(str::to_string).unwrap_or_else(now_iso);
+    Ok(next)
+}
+
+/// Closes a room. Its members go back to the common area; the room's notes file is left where it is.
+pub fn remove_room(crew: &Crew, id: &str, now: Option<&str>) -> Result<Crew> {
+    if !crew.rooms.iter().any(|r| r.id == id) {
+        return Err(anyhow!("Unknown room."));
+    }
+    let mut next = crew.clone();
+    next.rooms.retain(|r| r.id != id);
+    for m in next.members.iter_mut().filter(|m| m.room_id() == Some(id)) {
+        m.set_room(None);
+    }
+    next.updated_at = now.map(str::to_string).unwrap_or_else(now_iso);
+    Ok(next)
+}
+
+/// Seats a member in a room, or in the common area (`room` None). A member has one seat.
+pub fn seat_member(crew: &Crew, member_id: &str, room: Option<&str>, now: Option<&str>) -> Result<Crew> {
+    if let Some(r) = room {
+        if !crew.rooms.iter().any(|x| x.id == r) {
+            return Err(anyhow!("Unknown room."));
+        }
+    }
+    let now = now.map(str::to_string).unwrap_or_else(now_iso);
+    let mut next = crew.clone();
+    let m = next.members.iter_mut().find(|m| m.id == member_id).ok_or_else(|| anyhow!("Unknown crew member."))?;
+    m.set_room(room);
+    m.updated_at = now.clone();
+    next.updated_at = now;
+    Ok(next)
+}
+
+/// One trip into a closed room, as it happened: who went, where, what they looked for and what they read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Visit {
+    pub at: String,
+    /// The visiting member; None when the conversation belongs to nobody Crewroom knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// The visitor's own room; None when they came from the common area.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_room: Option<String>,
+    /// The room that was visited.
+    pub room: String,
+    /// The visitor's conversation (`tool:id`), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// What was searched for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// The conversation that was read in full (`tool:id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<String>,
+    /// Conversations whose passages the search handed over (`tool:id`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub found: Vec<String>,
+    /// Whether the room's notes were handed over.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notes: bool,
+    /// Why the visitor went, in its own words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+pub fn visits_file(data_dir: &Path) -> PathBuf {
+    data_dir.join("visits.jsonl")
+}
+
+/// The log is trimmed to its newest lines once it grows past this.
+const MAX_LOG_BYTES: u64 = 512 * 1024;
+const KEEP_LINES: usize = 1000;
+
+/// Shortens and redacts words an AI wrote before they are kept.
+pub fn tidy(text: &str) -> Option<String> {
+    let t = redact(text.trim(), RedactOpts { home: None, max_length: Some(200), keep_lines: false });
+    Some(t).filter(|t| !t.is_empty())
+}
+
+/// Writes one visit down. A visit that cannot be written down must not happen, so the caller stops on an error.
+pub fn log_visit(data_dir: &Path, v: &Visit) -> Result<()> {
+    fs::create_dir_all(data_dir)?;
+    let file = visits_file(data_dir);
+    if fs::metadata(&file).map(|m| m.len() > MAX_LOG_BYTES).unwrap_or(false) {
+        let text = fs::read_to_string(&file).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        let kept = lines[lines.len().saturating_sub(KEEP_LINES)..].join("\n") + "\n";
+        let tmp = data_dir.join("visits.jsonl.tmp");
+        fs::write(&tmp, kept)?;
+        fs::rename(&tmp, &file)?;
+    }
+    let mut f = fs::OpenOptions::new().create(true).append(true).open(&file)?;
+    writeln!(f, "{}", serde_json::to_string(v)?)?;
+    Ok(())
+}
+
+/// The newest visits, oldest first, at most `limit`. Lines that cannot be read are skipped.
+pub fn recent_visits(data_dir: &Path, limit: usize) -> Vec<Visit> {
+    let Ok(text) = fs::read_to_string(visits_file(data_dir)) else { return vec![] };
+    let all: Vec<Visit> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let from = all.len().saturating_sub(limit);
+    all.into_iter().skip(from).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::staff::crew::empty_crew;
+    use crate::testutil::member;
+
+    fn crew() -> Crew {
+        let mut c = empty_crew(Some("t"));
+        c.members = vec![member("printer", &[]), member("blender", &[]), member("admin", &[]), member("writer", &[])];
+        let (c, three_d) = add_room(&c, "3D Atölye", Some("t")).unwrap();
+        let (c, video) = add_room(&c, "Video", Some("t")).unwrap();
+        assert_eq!((three_d.as_str(), video.as_str()), ("3d-atolye", "video"));
+        let c = seat_member(&c, "printer", Some("3d-atolye"), Some("t")).unwrap();
+        let c = seat_member(&c, "blender", Some("3d-atolye"), Some("t")).unwrap();
+        seat_member(&c, "writer", Some("video"), Some("t")).unwrap()
+    }
+    fn by<'a>(c: &'a Crew, id: &str) -> &'a CrewMember {
+        c.members.iter().find(|m| m.id == id).unwrap()
+    }
+    fn ids(list: Vec<&CrewMember>) -> Vec<&str> {
+        list.into_iter().map(|m| m.id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_room_is_open_to_its_members_and_the_common_area_to_everyone() {
+        let c = crew();
+        assert_eq!(ids(mates(&c, "3d-atolye")), vec!["printer", "blender"]);
+        assert_eq!(ids(common(&c)), vec!["admin"]);
+        assert_eq!(ids(reach(&c, Some(by(&c, "blender")))), vec!["printer", "blender", "admin"]);
+        assert_eq!(ids(reach(&c, Some(by(&c, "admin")))), vec!["admin"]);
+        assert_eq!(ids(reach(&c, None)), vec!["admin"]);
+        assert!(can_reach(&c, Some(by(&c, "blender")), by(&c, "printer")));
+        assert!(can_reach(&c, Some(by(&c, "writer")), by(&c, "admin")));
+        assert!(!can_reach(&c, Some(by(&c, "writer")), by(&c, "printer")));
+        assert!(!can_reach(&c, Some(by(&c, "admin")), by(&c, "printer")));
+        assert!(!can_reach(&c, None, by(&c, "printer")));
+        assert_eq!(closed_rooms(&c, Some(by(&c, "writer"))).iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["3d-atolye"]);
+        assert_eq!(closed_rooms(&c, None).len(), 2);
+    }
+
+    #[test]
+    fn rooms_are_named_once_renamed_and_closed_without_losing_anyone() {
+        let c = crew();
+        let (c, again) = add_room(&c, "video", None).unwrap();
+        assert_eq!(again, "video-2");
+        assert!(add_room(&c, "   ", None).is_err());
+        let c = rename_room(&c, "video", "Kurgu", None).unwrap();
+        assert_eq!(room_of(&c, by(&c, "writer")).unwrap().name, "Kurgu");
+        assert!(seat_member(&c, "admin", Some("nowhere"), None).is_err());
+        let c = remove_room(&c, "3d-atolye", None).unwrap();
+        assert_eq!(c.members.len(), 4);
+        assert_eq!(ids(common(&c)), vec!["printer", "blender", "admin"]);
+        assert!(by(&c, "printer").room_id().is_none());
+        let c = seat_member(&c, "writer", None, None).unwrap();
+        assert!(room_of(&c, by(&c, "writer")).is_none());
+    }
+
+    #[test]
+    fn a_seat_in_a_room_that_is_gone_counts_as_the_common_area() {
+        let mut c = crew();
+        c.rooms.retain(|r| r.id != "video");
+        assert!(room_of(&c, by(&c, "writer")).is_none());
+        assert!(can_reach(&c, None, by(&c, "writer")));
+    }
+
+    #[test]
+    fn rooms_survive_a_round_trip_and_an_old_file_has_none() {
+        let c = crew();
+        let v = serde_json::to_value(&c).unwrap();
+        assert_eq!(v["rooms"][0]["name"], "3D Atölye");
+        assert_eq!(v["members"][0]["room"], "3d-atolye");
+        assert_eq!(serde_json::from_value::<Crew>(v).unwrap(), c);
+        let old: Crew = serde_json::from_value(serde_json::json!({"version": 1, "members": [], "unplaced": [], "updatedAt": "t"})).unwrap();
+        assert!(old.rooms.is_empty());
+        assert!(serde_json::to_value(&old).unwrap().get("rooms").is_none());
+    }
+
+    #[test]
+    fn visits_are_written_down_and_read_back_newest_last() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(recent_visits(tmp.path(), 10).is_empty());
+        for i in 0..3 {
+            let v = Visit {
+                at: format!("2026-11-20T10:0{i}:00Z"),
+                from: Some("writer".into()),
+                from_room: Some("video".into()),
+                room: "3d-atolye".into(),
+                session: None,
+                query: tidy("  nozzle temperature  "),
+                read: None,
+                found: vec!["codex:a".into()],
+                notes: false,
+                why: None,
+            };
+            log_visit(tmp.path(), &v).unwrap();
+        }
+        fs::OpenOptions::new().append(true).open(visits_file(tmp.path())).unwrap().write_all(b"not json\n").unwrap();
+        let got = recent_visits(tmp.path(), 2);
+        assert_eq!(got.iter().map(|v| v.at.as_str()).collect::<Vec<_>>(), vec!["2026-11-20T10:01:00Z", "2026-11-20T10:02:00Z"]);
+        assert_eq!(got[0].query.as_deref(), Some("nozzle temperature"));
+        assert_eq!(tidy("   "), None);
+    }
+}

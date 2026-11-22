@@ -29,7 +29,10 @@ pub fn st(app: &AppHandle) -> &AppState {
 pub fn view_now(app: &AppHandle) -> Value {
     let s = st(app);
     let g = s.lock();
-    build_view(&g, &s.version, &s.home.to_string_lossy(), s.locale.as_deref(), now_ms())
+    let mut v = build_view(&g, &s.version, &s.home.to_string_lossy(), s.locale.as_deref(), now_ms());
+    // Trips into closed rooms, as the AI tools' own Crewroom connection wrote them down.
+    v["visits"] = serde_json::json!(crewroom_core::rooms::recent_visits(&s.dir, 40));
+    v
 }
 
 /// Sends the current View to the window (and to CREWROOM_DEBUG_VIEW, a test aid).

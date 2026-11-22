@@ -4,7 +4,8 @@
   "private": true,
   "description": "Crewroom pixel-office UI, served by the Tauri app.",
   "scripts": {
-    "build": "node build.mjs"
+    "build": "node build.mjs",
+    "test": "node test/run.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

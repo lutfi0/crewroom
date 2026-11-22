@@ -2,7 +2,7 @@ import type { MemberView, OfficeState, SessionRef } from "@crewroom/core";
 import { demoApi } from "./demo.js";
 import { type DeskRow, type DeskTalk, initDesk, type TermApi } from "./desk.js";
 import { ago, aiName, appName, busyText, day, setLang, t, time, toolName, where } from "./i18n.js";
-import { currentTheme, draw, drawLoading, type Hit, portrait, SCALE, sceneHeight, setAgentInfo, setCompanyName, setSceneLanguage, setTheme, signIcon, toolColor } from "./office.js";
+import { currentTheme, draw, drawLoading, type Hit, portrait, roomTint, SCALE, sceneHeight, setAgentInfo, setCompanyName, setRooms, setSceneLanguage, setTheme, setVisits, signIcon, toolColor } from "./office.js";
 import { shade } from "./pixel.js";
 import { CATEGORIES, THEMES, type ThemeCustom } from "./themes.js";
 
@@ -66,12 +66,19 @@ export interface View {
   aiFound: string[];
   leftOut: number;
   recent: Recent[];
+  rooms?: Room[];
+  visits?: Visit[];
   busy?: string;
   error?: string;
   /** A newer version that can be installed. */
   update?: string;
   health?: Health;
 }
+
+/** People in one room share their work; a member in none of them is in the common area. */
+export interface Room { id: string; name: string }
+/** One trip an AI made into a room that is not its own. */
+export interface Visit { at: string; from?: string; fromRoom?: string; room: string; session?: string; query?: string; read?: string; found?: string[]; notes?: boolean; why?: string }
 
 /** Things that are quietly not working: a tool that cannot be read, a crew file from a newer version, a dead connection. */
 export interface Health {
@@ -109,6 +116,7 @@ export interface Api {
   current: Fn<[string], { key: string; elsewhere: boolean }>;
   open: Fn<[string], { action: "focused" | "resumed" | "app"; app?: string; tab?: string; front?: boolean; tool: string; brief?: "sent" | "open" | "cannot" }>;
   ack: Fn<[string]>;
+  deskAck: Fn<[string[]]>;
   peek: Fn<[string], Peek | undefined>;
   openSession: Fn<[string], { action: "focused" | "resumed" | "app"; app?: string; tab?: string; front?: boolean; tool: string }>;
   start: Fn<[string, string], { withRules: boolean; pasted: boolean }>;
@@ -125,6 +133,11 @@ export interface Api {
   setFolders: Fn<[string, string[]]>;
   workFolders: Fn<[string], string[]>;
   setWorkFolders: Fn<[string, string[]]>;
+  addRoom: Fn<[string], { roomId: string }>;
+  renameRoom: Fn<[string, string]>;
+  removeRoom: Fn<[string]>;
+  seatMember: Fn<[string, string?]>;
+  roomNotes: Fn<[string]>;
   setSettings: Fn<[Partial<Settings>]>;
   reset: Fn<[]>;
   openData: Fn<[]>;
@@ -170,6 +183,8 @@ let chooser: string | undefined;
 let editing = false;
 let merging = false;
 let moreOpen = false;
+/** The room whose name is being changed on the office page. */
+let roomEditing: string | undefined;
 let startOpen = false;
 /** Project folders per agent, fetched when the person opens that part of the page. */
 const folderInfo = new Map<string, ProjectFolder[] | null>();
@@ -187,6 +202,15 @@ let lastOverPage = "";
 const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
 const members = () => view?.office?.members ?? [];
 const memberById = (id?: string) => members().find((m) => m.id === id);
+const roomsNow = () => view?.rooms ?? [];
+const roomIdOf = (m: MemberView) => {
+  const r = (m as unknown as { room?: string }).room;
+  return roomsNow().some((x) => x.id === r) ? r : undefined;
+};
+const chatTitle = (key: string) => {
+  for (const m of members()) for (const s of m.sessions) if (`${s.tool}:${s.id}` === key) return s.label ?? s.title;
+  return undefined;
+};
 
 function toast(text: string): void {
   const el = $("toast");
@@ -305,7 +329,7 @@ const desk = initDesk({
   toast,
   term: api.term,
   picture: (path) => api.deskPicture(path),
-  ack: (id) => void act(() => api.ack(id)),
+  ack: (keys) => api.deskAck(keys),
   reveal: (path) => void act(() => api.deskReveal(path)),
   resume: resumeSession,
   tools: (memberId) => {
@@ -359,20 +383,19 @@ function resize(): void {
     const wrap = $("officeWrap");
     const dpr = window.devicePixelRatio || 1;
     const all = view?.onboarded ? members() : [];
-    const staffN = all.filter((m) => m.profile).length, freeN = all.length - staffN;
     const width = wrap.clientWidth, height = wrap.clientHeight;
     if (width < 1 || height < 1) return;
     // Big windows get bigger pixels; small ones fall back to 2 and scroll if the desks still do not fit.
     scale = 2;
     for (const s of [SCALE + 3, SCALE + 2, SCALE + 1, SCALE]) {
-      if (width / s >= 240 && sceneHeight(Math.floor(width / s), staffN, freeN) <= Math.floor(height / s)) {
+      if (width / s >= 240 && sceneHeight(Math.floor(width / s), all) <= Math.floor(height / s)) {
         scale = s;
         break;
       }
     }
     ps = Math.max(1, Math.round(scale * dpr));
     const cw = Math.round(width * dpr);
-    const need = sceneHeight(Math.ceil(cw / ps), staffN, freeN) * ps;
+    const need = sceneHeight(Math.ceil(cw / ps), all) * ps;
     const ch = Math.max(Math.round(height * dpr), need);
     canvas.style.height = `${ch / dpr}px`;
     canvas.width = cw;
@@ -390,7 +413,7 @@ function frame(time_: number): void {
     setTimeout(() => requestAnimationFrame(frame), 400);
     return;
   }
-  const res = draw(lctx, low.width, low.height, view?.onboarded ? view.office : undefined, mode === "person" ? selected : undefined, time_);
+  const res = draw(lctx, low.width, low.height, view?.onboarded ? view.office : undefined, mode === "person" ? selected : undefined, time_, true);
   hits = res.hits;
   const sx = ps, sy = ps;
   ctx.imageSmoothingEnabled = false;
@@ -871,9 +894,48 @@ function homeHtml(): string {
     parts.push(`<div class="card"><b>${esc(t("connectTitle"))}</b><p class="small">${esc(t("connectWhy"))}</p>
       <button class="btn small" data-act="connect" ${v.busy ? "disabled" : ""}>${esc(t("connectOn"))}</button></div>`);
   }
+  parts.push(roomsHtml(), visitsHtml());
   const crew = [...members().filter((m) => m.profile), ...members().filter((m) => !m.profile)];
   if (crew.length) parts.push(`<h3>${esc(t("crewListTitle", { n: crew.length }))}</h3><p class="small muted">${esc(t("crewHint"))}</p><ul class="people">${crew.map((m) => personRow(m, false)).join("")}</ul>`);
   return parts.join("");
+}
+
+/** The rooms, who sits in each, and the box that opens a new one. */
+function roomsHtml(): string {
+  if (!members().length) return "";
+  const rows = roomsNow().map((r, i) => {
+    const who = members().filter((m) => roomIdOf(m) === r.id).map((m) => m.name);
+    if (roomEditing === r.id) {
+      return `<li><span class="grow"><input id="roomRename" type="text" maxlength="40" value="${esc(r.name)}"/></span>
+        <button class="btn small secondary" data-act="roomSave" data-room="${esc(r.id)}">${esc(t("save"))}</button><button class="link" data-act="roomCancel">${esc(t("roomCancel"))}</button></li>`;
+    }
+    return `<li><span class="room-chip" style="background:${roomTint(i)}"></span><span class="grow"><b>${esc(r.name)}</b><br/><span class="small muted">${esc(who.length ? who.join(", ") : t("roomEmpty"))}</span></span>
+      <span class="col"><button class="link" data-act="roomNotes" data-room="${esc(r.id)}" title="${esc(t("roomNotesHint"))}">${esc(t("roomNotes"))}</button>
+      <button class="link" data-act="roomEdit" data-room="${esc(r.id)}">${esc(t("roomRename"))}</button>
+      <button class="link danger" data-act="roomRemove" data-room="${esc(r.id)}">${esc(t("roomClose"))}</button></span></li>`;
+  });
+  return `<h3>${esc(t("roomsTitle"))}</h3><p class="small muted">${esc(t("roomsWhy"))}</p>
+    ${rows.length ? `<ul class="items">${rows.join("")}</ul>` : ""}
+    <div class="row"><input id="roomName" type="text" maxlength="40" placeholder="${esc(t("roomNamePh"))}"/><button class="btn small secondary" data-act="roomAdd">${esc(t("roomAdd"))}</button></div>`;
+}
+
+/** What one visit handed over, in a few words. */
+function visitWhat(x: Visit): string {
+  if (x.read) return t("visitRead", { title: chatTitle(x.read) ?? x.read });
+  const got = [x.found?.length ? t("visitFound", { n: x.found.length }) : "", x.notes ? t("visitNotes") : ""].filter(Boolean).join(", ");
+  return `${t("visitSearched", { q: x.query ?? "" })} · ${got || t("visitNothing")}`;
+}
+
+/** The latest trips into closed rooms, newest first. */
+function visitsHtml(): string {
+  const list = [...(view?.visits ?? [])].reverse().slice(0, 8);
+  if (!list.length) return "";
+  const room = (id: string) => roomsNow().find((r) => r.id === id)?.name ?? id;
+  return `<h3>${esc(t("visitsTitle"))}</h3><p class="small muted">${esc(t("visitsWhy"))}</p><ul class="items">${list.map((x) => {
+    const who = memberById(x.from);
+    return `<li><span class="grow">${who ? `<button class="link strong" data-person="${esc(who.id)}">${esc(who.name)}</button>` : `<b>${esc(t("visitStranger"))}</b>`} → ${esc(room(x.room))}<br/>
+      <span class="small muted">${esc(time(x.at))} · ${esc(visitWhat(x))}</span>${x.why ? `<br/><span class="small">${esc(x.why)}</span>` : ""}</span></li>`;
+  }).join("")}</ul>`;
 }
 
 function statusLine(m: MemberView): string {
@@ -1086,6 +1148,11 @@ function personHtml(m: MemberView): string {
       render(true);
     });
   }
+  const seat = roomIdOf(m);
+  parts.push(`<h3>${esc(t("seatTitle"))}</h3><p class="small muted">${esc(t("seatWhy", { name: m.name }))}</p>
+    ${roomsNow().length
+      ? `<select data-seat-of="${esc(m.id)}"><option value="">${esc(t("seatCommon"))}</option>${roomsNow().map((r) => `<option value="${esc(r.id)}" ${r.id === seat ? "selected" : ""}>${esc(r.name)}</option>`).join("")}</select>`
+      : `<p class="small muted">${esc(t("seatNone"))}</p>`}`);
   parts.push(`<h3>${esc(t("workTitle"))}</h3><p class="small muted">${esc(t("workWhy", { name: m.name }))}</p>
     ${wf ? (wf.length ? `<ul class="items">${wf.map((f, i) => `<li><span class="grow">${esc(f)}</span><button class="link danger" data-act="workRemove" data-i="${i}">${esc(t("workRemove"))}</button></li>`).join("")}</ul>` : `<p class="small muted">${esc(t("workNone"))}</p>`) : `<p class="small muted">${esc(t("loading"))}</p>`}
     <div class="row"><input id="workPath" type="text" placeholder="${esc(t("workPh"))}"/><button class="btn small secondary" data-act="workAdd">${esc(t("workAdd"))}</button></div>`);
@@ -1342,6 +1409,12 @@ function panelChange(e: Event): void {
     void act(() => api.setFolders(id, on)).then(() => toast(el.checked ? t("folderAdded", { folder: f?.label ?? "" }) : t("folderRemoved", { folder: f?.label ?? "" })));
     return;
   }
+  if (el.dataset.seatOf) {
+    const who = memberById(el.dataset.seatOf);
+    const room = roomsNow().find((r) => r.id === el.value);
+    void act(() => api.seatMember(el.dataset.seatOf!, room?.id)).then((r) => r !== undefined && who && toast(room ? t("seated", { name: who.name, room: room.name }) : t("seatedCommon", { name: who.name })));
+    return;
+  }
   if (el.dataset.toolOf && selected) {
     const m = memberById(selected);
     const id = el.value;
@@ -1542,6 +1615,34 @@ function panelClick(e: MouseEvent): void {
     case "rulesRemove":
       if (m) void ask(t("rulesRemoveConfirm", { name: m.name }), t("rulesRemove")).then((ok) => ok && act(() => api.rulesRemove(m.id)));
       return;
+    case "roomAdd": {
+      const name = (document.getElementById("roomName") as HTMLInputElement | null)?.value.trim();
+      if (!name) return;
+      void act(() => api.addRoom(name)).then((r) => r !== undefined && toast(t("roomOpened", { name })));
+      return;
+    }
+    case "roomEdit":
+      roomEditing = el.dataset.room;
+      return render(true);
+    case "roomCancel":
+      roomEditing = undefined;
+      return render(true);
+    case "roomSave": {
+      const name = (document.getElementById("roomRename") as HTMLInputElement | null)?.value.trim();
+      const id = el.dataset.room;
+      roomEditing = undefined;
+      if (!name || !id) return render(true);
+      void act(() => api.renameRoom(id, name));
+      return;
+    }
+    case "roomRemove": {
+      const room = roomsNow().find((r) => r.id === el.dataset.room);
+      if (room) void ask(t("roomCloseConfirm", { name: room.name }), t("roomClose")).then((ok) => ok && act(() => api.removeRoom(room.id)));
+      return;
+    }
+    case "roomNotes":
+      if (el.dataset.room) void act(() => api.roomNotes(el.dataset.room!));
+      return;
     case "workAdd": {
       if (!m) return;
       const input = document.getElementById("workPath") as HTMLInputElement | null;
@@ -1652,11 +1753,16 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && overPerson && !document.querySelector(".askback")) closeOver();
 });
 
+/** Who sits where: when it changes, the floor is laid out again. */
+const seating = (v?: View) => JSON.stringify([(v?.rooms ?? []).map((r) => r.id), (v?.office?.members ?? []).map((m) => (m as unknown as { room?: string }).room ?? "")]);
+
 function apply(v: View): void {
-  const before = view?.office?.members.length;
+  const before = seating(view);
   view = v;
   setAgentInfo(Object.fromEntries((v.traits ?? []).map((x) => [x.id, x.sign])), v.toolNames ?? {});
-  if (v.office?.members.length !== before) resize();
+  setRooms(v.rooms ?? []);
+  setVisits((v.visits ?? []).map((x) => ({ at: x.at, from: x.from, room: x.room, text: x.read ? (chatTitle(x.read) ?? "") : x.query ? `"${x.query}"` : "", reading: !!x.read })));
+  if (seating(v) !== before) resize();
   render();
   desk.update();
 }

@@ -1,9 +1,11 @@
 //! Crewroom's shared memory, offered to AI tools over MCP. A conversation asks which crew member it
-//! belongs to and reads that member's other conversations, in any tool. Read-only: nothing here
-//! writes to Crewroom or to the tools.
+//! belongs to and reads that member's other conversations, in any tool, and those of the member's room.
+//! Another room is closed: looking there is a visit, and the visit log is the only thing written here.
+//! Nothing else writes to Crewroom or to the tools.
 use crate::archive::{archive_dir, fold_text, tool_name, IndexEntry};
 use crate::paths::home_dir;
-use crate::staff::crew::{hidden_sessions, ref_key, Crew, CrewMember};
+use crate::rooms::{can_reach, closed_rooms, mates, reach, room_of, Room, Visit};
+use crate::staff::crew::{hidden_sessions, now_iso, ref_key, Crew, CrewMember};
 use crate::store::load_crew;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Map, Value};
@@ -12,14 +14,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const SERVER_NAME: &str = "crewroom";
-pub const SERVER_VERSION: &str = "0.2.0";
+pub const SERVER_VERSION: &str = "0.3.0";
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 /// How an AI tool should use Crewroom. Sent to every tool when the server starts, and written into the
 /// person's own instruction file (CLAUDE.md, AGENTS.md) when they connect, so it holds in every tool.
-pub const RULES: &str = "Crewroom keeps the person's AI conversations from all their tools, grouped by job (a crew member).
+pub const RULES: &str = "Crewroom keeps the person's AI conversations from all their tools, grouped by job (a crew member). Members who share their work sit in a room.
 - Before your first answer or action in a conversation, call crew_context. It says which job this conversation belongs to, that job's rules and its recent conversations. Answer from that scope. If a \"Crewroom context\" block was already given to you at the start, you have it: do not call crew_context again.
 - Stay in that scope. Do not volunteer unrelated things from other jobs, other tools or the person's global memory (other projects, accounts, unrelated agents). Do not mention connected apps, their sign-in state or the tools you have unless the person asks.
-- Look into other conversations only when needed: when the person refers to earlier work, another chat or a decision made before, use crew_search (this job by default; everyone only when they mean another job or this one has nothing), then crew_read. Never load other conversations on your own initiative.
+- Look into other conversations only when needed: when the person refers to earlier work, another chat or a decision made before, or when a room mate's earlier work would help with the task at hand, use crew_search (this job and its room by default; everyone only when they mean another job or this one has nothing), then crew_read. Do not load other conversations without such a reason.
+- Another room is closed. When the task needs something from one, call crew_visit: it looks there for you and the person sees the visit. Go only for what the task needs, and say in your answer which room you went to and what you took from it.
 - When you use something from another conversation, say which one in a few words.
 - Global memory may be used quietly when it helps, but never list or show it unprompted. If you save something to memory, tell the person in one line, and keep facts that belong to one job with that job, not in global memory.";
 
@@ -199,10 +202,16 @@ pub fn crew_context(ctx: &Ctx, caller: &Caller, member: Option<&str>) -> Result<
     if crew.members.is_empty() {
         return Ok("Crewroom has no crew yet. Open the Crewroom app and finish the welcome steps first.".into());
     }
-    let picked = find_member(&crew, member);
-    let found = match picked {
-        Some(m) => Detected { member: Some(m), how: "you asked for them".into() },
-        None => detect_member(&crew, caller, ctx.home.as_deref()),
+    let me = detect_member(&crew, caller, ctx.home.as_deref());
+    let found = match find_member(&crew, member) {
+        Some(m) => {
+            // Naming a member does not open their room: only a conversation Crewroom itself placed there is inside.
+            if let Some(room) = room_of(&crew, m).filter(|_| !can_reach(&crew, me.member, m)) {
+                return Ok(format!("{} If this conversation is {}'s own, the person can assign its folder to them in Crewroom.", closed_text(m, room), m.name));
+            }
+            Detected { member: Some(m), how: "you asked for them".into() }
+        }
+        None => me,
     };
     let Some(m) = found.member else {
         let mut lines = vec![
@@ -221,8 +230,24 @@ pub fn crew_context(ctx: &Ctx, caller: &Caller, member: Option<&str>) -> Result<
         lines.push("## Notes the person keeps for this job (decisions and conventions)".into());
         lines.push(notes);
     }
-    let home_for_session = ctx.home.clone().unwrap_or_else(home_dir);
-    let own = caller.session.clone().or_else(|| claude_session(caller.ppid, &home_for_session));
+    if let Some(room) = room_of(&crew, m) {
+        lines.push(String::new());
+        lines.push(format!("## Their room \u{b7} {}", room.name));
+        let others: Vec<&CrewMember> = mates(&crew, &room.id).into_iter().filter(|x| x.id != m.id).collect();
+        if others.is_empty() {
+            lines.push(format!("{} is alone in this room for now.", m.name));
+        } else {
+            lines.push(format!("{} shares this room, and everything in it, with:", m.name));
+            lines.extend(others.iter().map(|x| format!("- {} \u{b7} {} \u{b7} {} conversations: {}", x.name, x.role, x.sessions.len(), x.summary)));
+            lines.push("crew_search covers the whole room. Reach for a room mate's work when the task calls for it, not before.".into());
+        }
+        if let Some(notes) = crate::archive::read_room_notes(&ctx.data_dir, &room.id) {
+            lines.push(String::new());
+            lines.push("### Room notes (kept by the person for everyone in this room)".into());
+            lines.push(notes);
+        }
+    }
+    let own = own_session(ctx, caller);
     let recent = recent_activity(m, &index, &hidden, own.as_deref(), chrono::Utc::now().timestamp_millis() as f64);
     if !recent.is_empty() {
         lines.push(String::new());
@@ -234,7 +259,42 @@ pub fn crew_context(ctx: &Ctx, caller: &Caller, member: Option<&str>) -> Result<
     lines.push(format!("## Their other conversations, newest first ({})", m.sessions.len()));
     lines.push("Use crew_search to find something in them and crew_read with an id in [brackets] to read one.".into());
     lines.extend(list_conversations(m, &index, &hidden));
+    let closed = closed_rooms(&crew, Some(m));
+    if !closed.is_empty() {
+        lines.push(String::new());
+        lines.push("## Other rooms (closed)".into());
+        lines.extend(closed.iter().map(|r| room_line(&crew, r)));
+        lines.push("Their work is not in crew_search. When the task needs something from one, crew_visit looks there; the person sees every visit.".into());
+    }
     Ok(lines.join("\n"))
+}
+
+/// The conversation that is asking, when the tool tells.
+fn own_session(ctx: &Ctx, caller: &Caller) -> Option<String> {
+    let home = ctx.home.clone().unwrap_or_else(home_dir);
+    caller.session.clone().or_else(|| claude_session(caller.ppid, &home))
+}
+
+fn room_line(crew: &Crew, room: &Room) -> String {
+    let who: Vec<String> = mates(crew, &room.id).into_iter().map(|m| format!("{} ({})", m.name, m.role)).collect();
+    format!("- {}: {}", room.name, if who.is_empty() { "empty".to_string() } else { who.join(", ") })
+}
+
+/// What a conversation is told when it reaches for a member behind a closed door.
+fn closed_text(target: &CrewMember, room: &Room) -> String {
+    format!(
+        "{} works in the room \"{}\", which is closed to this conversation. To look something up there, call crew_visit with room \"{}\" and what you are looking for; the person sees the visit.",
+        target.name, room.name, room.name
+    )
+}
+
+/// One line naming the rooms a search did not look into, or nothing when there are none.
+fn closed_note(crew: &Crew, who: Option<&CrewMember>) -> String {
+    let closed = closed_rooms(crew, who);
+    if closed.is_empty() {
+        return String::new();
+    }
+    format!("\n\nNot searched, closed rooms: {}. crew_visit looks there.", closed.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", "))
 }
 
 /// What a tool's start-up hook puts in front of a new conversation: the same context `crew_context` gives,
@@ -269,17 +329,31 @@ pub fn hook_output(format: &str, text: &str) -> String {
     }
 }
 
-pub fn crew_members(ctx: &Ctx) -> Result<String> {
+fn member_line(m: &CrewMember) -> String {
+    format!("- {} \u{b7} {}{} \u{b7} {} conversations\n  {}", m.name, m.role, if m.profile.is_some() { " \u{b7} staff" } else { "" }, m.sessions.len(), m.summary)
+}
+
+pub fn crew_members(ctx: &Ctx, caller: &Caller) -> Result<String> {
     let crew = load_crew(&ctx.data_dir)?;
     if crew.members.is_empty() {
         return Ok("Crewroom has no crew yet.".into());
     }
-    Ok(crew
-        .members
-        .iter()
-        .map(|m| format!("- {} \u{b7} {}{} \u{b7} {} conversations\n  {}", m.name, m.role, if m.profile.is_some() { " \u{b7} staff" } else { "" }, m.sessions.len(), m.summary))
-        .collect::<Vec<_>>()
-        .join("\n"))
+    if crew.rooms.is_empty() {
+        return Ok(crew.members.iter().map(member_line).collect::<Vec<_>>().join("\n"));
+    }
+    let mine = detect_member(&crew, caller, ctx.home.as_deref()).member.and_then(|m| room_of(&crew, m)).map(|r| r.id.clone());
+    let mut out: Vec<String> = vec![];
+    for room in &crew.rooms {
+        let door = if mine.as_deref() == Some(room.id.as_str()) { "this conversation's room" } else { "closed: crew_visit" };
+        out.push(format!("## Room \u{b7} {} ({door})", room.name));
+        out.extend(mates(&crew, &room.id).into_iter().map(member_line));
+    }
+    let open = crate::rooms::common(&crew);
+    if !open.is_empty() {
+        out.push("## Common area (open to everyone)".into());
+        out.extend(open.into_iter().map(member_line));
+    }
+    Ok(out.join("\n"))
 }
 
 fn terms(q: &str) -> Vec<String> {
@@ -290,23 +364,15 @@ fn char_slice(s: &str, from: usize, len: usize) -> String {
     s.chars().skip(from).take(len).collect()
 }
 
-pub fn crew_search(ctx: &Ctx, caller: &Caller, query: &str, member: Option<&str>, everyone: bool) -> Result<String> {
-    let crew = load_crew(&ctx.data_dir)?;
-    let index = load_index(ctx);
-    let hidden = hidden_sessions(&crew);
-    let scope: Vec<&CrewMember> = if everyone {
-        crew.members.iter().collect()
-    } else {
-        find_member(&crew, member).or_else(|| detect_member(&crew, caller, ctx.home.as_deref()).member).into_iter().collect()
-    };
-    if scope.is_empty() {
-        return Ok("Crewroom could not tell whose conversations to search. Pass `member`, or set `everyone` to true.".into());
-    }
-    let words = terms(query);
-    if words.is_empty() {
-        return Ok("Give a few words to search for.".into());
-    }
-    let mut hits: Vec<(usize, String)> = vec![];
+struct Hit {
+    score: usize,
+    key: String,
+    text: String,
+}
+
+/// The best passages for `words` in these members' archived conversations, best first.
+fn search_members(ctx: &Ctx, scope: &[&CrewMember], index: &Index, hidden: &HashSet<String>, words: &[String]) -> Vec<Hit> {
+    let mut hits: Vec<Hit> = vec![];
     for m in scope {
         for r in &m.sessions {
             let key = ref_key(r);
@@ -325,35 +391,58 @@ pub fn crew_search(ctx: &Ctx, caller: &Caller, query: &str, member: Option<&str>
             let pos = low.find(first.as_str()).map(|b| low[..b].chars().count()).unwrap_or(0);
             let at = pos.saturating_sub(200);
             let snippet = char_slice(&body, at, 600).split_whitespace().collect::<Vec<_>>().join(" ");
-            hits.push((
-                score,
-                format!("## [{key}] {} \u{b7} {} \u{b7} {}\n\u{2026}{snippet}\u{2026}", date10(r.started_at.as_deref()), m.name, r.label.as_deref().or(r.title.as_deref()).unwrap_or("")),
-            ));
+            let text = format!("## [{key}] {} \u{b7} {} \u{b7} {}\n\u{2026}{snippet}\u{2026}", date10(r.started_at.as_deref()), m.name, r.label.as_deref().or(r.title.as_deref()).unwrap_or(""));
+            hits.push(Hit { score, key, text });
         }
     }
-    if hits.is_empty() {
-        return Ok(format!("Nothing found for \"{query}\"."));
-    }
-    hits.sort_by(|a, b| b.0.cmp(&a.0));
-    Ok(hits.into_iter().take(8).map(|h| h.1).collect::<Vec<_>>().join("\n\n"))
+    hits.sort_by(|a, b| b.score.cmp(&a.score));
+    hits.truncate(8);
+    hits
 }
 
-pub fn crew_read(ctx: &Ctx, id: &str, from: Option<&str>, max_chars: Option<f64>) -> Result<String> {
+pub fn crew_search(ctx: &Ctx, caller: &Caller, query: &str, member: Option<&str>, everyone: bool) -> Result<String> {
     let crew = load_crew(&ctx.data_dir)?;
     let index = load_index(ctx);
     let hidden = hidden_sessions(&crew);
-    let clean = id.strip_prefix('[').unwrap_or(id);
-    let clean = clean.strip_suffix(']').unwrap_or(clean);
-    let nid = norm(clean);
-    let key = if index.contains_key(clean) {
-        Some(clean.to_string())
+    let me = detect_member(&crew, caller, ctx.home.as_deref()).member;
+    // Without a visit a conversation reaches its own room and the common area, never another room.
+    let scope: Vec<&CrewMember> = if everyone {
+        reach(&crew, me)
+    } else if let Some(m) = find_member(&crew, member) {
+        if let Some(room) = room_of(&crew, m).filter(|_| !can_reach(&crew, me, m)) {
+            return Ok(closed_text(m, room));
+        }
+        vec![m]
     } else {
-        index.iter().find(|(k, e)| k.ends_with(&format!(":{clean}")) || norm(e.title.as_deref().unwrap_or("")).contains(&nid)).map(|(k, _)| k.clone())
+        match me {
+            Some(m) => room_of(&crew, m).map(|r| mates(&crew, &r.id)).unwrap_or_else(|| vec![m]),
+            None => vec![],
+        }
     };
-    let Some(key) = key.filter(|k| !hidden.contains(k)) else {
-        return Ok(format!("No archived conversation matches \"{id}\". Use crew_context to list ids."));
-    };
-    let body = fs::read_to_string(archive_dir(&ctx.data_dir).join(&index[&key].file))?;
+    if scope.is_empty() {
+        return Ok(format!("Crewroom could not tell whose conversations to search. Pass `member`, or set `everyone` to true.{}", closed_note(&crew, me)));
+    }
+    let words = terms(query);
+    if words.is_empty() {
+        return Ok("Give a few words to search for.".into());
+    }
+    let hits = search_members(ctx, &scope, &index, &hidden, &words);
+    let note = closed_note(&crew, me);
+    if hits.is_empty() {
+        return Ok(format!("Nothing found for \"{query}\".{note}"));
+    }
+    Ok(format!("{}{note}", hits.into_iter().map(|h| h.text).collect::<Vec<_>>().join("\n\n")))
+}
+
+fn bare_id(id: &str) -> &str {
+    let clean = id.trim();
+    let clean = clean.strip_prefix('[').unwrap_or(clean);
+    clean.strip_suffix(']').unwrap_or(clean)
+}
+
+/// An archived conversation's text, cut to `max_chars` from the asked end.
+fn read_archived(ctx: &Ctx, index: &Index, key: &str, from: Option<&str>, max_chars: Option<f64>) -> Result<String> {
+    let body = fs::read_to_string(archive_dir(&ctx.data_dir).join(&index[key].file))?;
     let max = max_chars.unwrap_or(16_000.0).max(2_000.0).min(60_000.0) as usize;
     let total = body.chars().count();
     if total <= max {
@@ -366,6 +455,113 @@ pub fn crew_read(ctx: &Ctx, id: &str, from: Option<&str>, max_chars: Option<f64>
     }
 }
 
+pub fn crew_read(ctx: &Ctx, caller: &Caller, id: &str, from: Option<&str>, max_chars: Option<f64>) -> Result<String> {
+    let crew = load_crew(&ctx.data_dir)?;
+    let index = load_index(ctx);
+    let hidden = hidden_sessions(&crew);
+    let clean = bare_id(id);
+    let nid = norm(clean);
+    let key = if index.contains_key(clean) {
+        Some(clean.to_string())
+    } else {
+        index.iter().find(|(k, e)| k.ends_with(&format!(":{clean}")) || norm(e.title.as_deref().unwrap_or("")).contains(&nid)).map(|(k, _)| k.clone())
+    };
+    let Some(key) = key.filter(|k| !hidden.contains(k)) else {
+        return Ok(format!("No archived conversation matches \"{id}\". Use crew_context to list ids."));
+    };
+    let me = detect_member(&crew, caller, ctx.home.as_deref()).member;
+    if let Some(owner) = crew.members.iter().find(|m| m.sessions.iter().any(|r| ref_key(r) == key)) {
+        if let Some(room) = room_of(&crew, owner).filter(|_| !can_reach(&crew, me, owner)) {
+            return Ok(format!("{} To read this one, pass `read` \"{key}\" to crew_visit.", closed_text(owner, room)));
+        }
+    }
+    read_archived(ctx, &index, &key, from, max_chars)
+}
+
+pub struct VisitAsk<'a> {
+    /// A room's name, or the name of someone who works in it.
+    pub room: &'a str,
+    pub query: Option<&'a str>,
+    /// A conversation in that room to read in full.
+    pub read: Option<&'a str>,
+    pub why: Option<&'a str>,
+    pub from: Option<&'a str>,
+    pub max_chars: Option<f64>,
+}
+
+/// Looks something up in a closed room and writes the visit down, so the person sees who went where
+/// and what they were handed. A visit that cannot be written down does not take place.
+pub fn crew_visit(ctx: &Ctx, caller: &Caller, ask: &VisitAsk) -> Result<String> {
+    let crew = load_crew(&ctx.data_dir)?;
+    if crew.rooms.is_empty() {
+        return Ok("There are no rooms: everyone is in the common area, and crew_search with `everyone` reaches them all.".into());
+    }
+    let listing = || crew.rooms.iter().map(|r| room_line(&crew, r)).collect::<Vec<_>>().join("\n");
+    let n = norm(ask.room);
+    if n.is_empty() {
+        return Ok(format!("Say which room to visit:\n{}", listing()));
+    }
+    let named = find_member(&crew, Some(ask.room));
+    let target = crew.rooms.iter().find(|r| norm(&r.id) == n || norm(&r.name) == n).or_else(|| named.and_then(|m| room_of(&crew, m))).or_else(|| crew.rooms.iter().find(|r| norm(&r.name).contains(&n)));
+    let Some(target) = target else {
+        if let Some(m) = named {
+            return Ok(format!("{} is in the common area, which is open: use crew_search with member \"{}\".", m.name, m.name));
+        }
+        return Ok(format!("No room is called \"{}\". The rooms:\n{}", ask.room, listing()));
+    };
+    let me = detect_member(&crew, caller, ctx.home.as_deref()).member;
+    let mine = me.and_then(|m| room_of(&crew, m));
+    if mine.map_or(false, |r| r.id == target.id) {
+        return Ok(format!("\"{}\" is this conversation's own room: crew_search already covers it.", target.name));
+    }
+    let index = load_index(ctx);
+    let hidden = hidden_sessions(&crew);
+    let hosts = mates(&crew, &target.id);
+    let words = terms(ask.query.unwrap_or(""));
+    let want = ask.read.map(bare_id).filter(|r| !r.is_empty());
+    let mut visit = Visit {
+        at: now_iso(),
+        from: me.map(|m| m.id.clone()),
+        from_room: mine.map(|r| r.id.clone()),
+        room: target.id.clone(),
+        session: own_session(ctx, caller).and_then(|sid| crew.members.iter().flat_map(|m| m.sessions.iter()).find(|r| r.id == sid).map(ref_key)),
+        query: None,
+        read: None,
+        found: vec![],
+        notes: false,
+        why: ask.why.and_then(crate::rooms::tidy),
+    };
+    let body = if let Some(want) = want {
+        let key = hosts.iter().flat_map(|m| m.sessions.iter()).map(ref_key).find(|k| (k == want || k.ends_with(&format!(":{want}"))) && !hidden.contains(k) && index.contains_key(k));
+        let Some(key) = key else {
+            return Ok(format!("No conversation \"{want}\" in the room \"{}\". Visit with `query` first to find one.", target.name));
+        };
+        let text = read_archived(ctx, &index, &key, ask.from, ask.max_chars)?;
+        visit.read = Some(key);
+        text
+    } else if !words.is_empty() {
+        let hits = search_members(ctx, &hosts, &index, &hidden, &words);
+        let mut parts: Vec<String> = vec![];
+        // The room's notes are handed over when they speak of what the visitor is after.
+        if let Some(notes) = crate::archive::read_room_notes(&ctx.data_dir, &target.id).filter(|t| words.iter().any(|w| norm(t).contains(w.as_str()))) {
+            visit.notes = true;
+            parts.push(format!("## Room notes of {}\n{notes}", target.name));
+        }
+        visit.query = ask.query.and_then(crate::rooms::tidy);
+        visit.found = hits.iter().map(|h| h.key.clone()).collect();
+        parts.extend(hits.into_iter().map(|h| h.text));
+        if parts.is_empty() {
+            format!("Nothing found for \"{}\" in this room.", ask.query.unwrap_or(""))
+        } else {
+            format!("{}\n\nTo read one of these in full, visit again with `read` set to its id.", parts.join("\n\n"))
+        }
+    } else {
+        return Ok("Say what you are looking for: `query` (a few words), or `read` (a conversation id an earlier visit gave).".into());
+    };
+    crate::rooms::log_visit(&ctx.data_dir, &visit).map_err(|e| anyhow!("The visit could not be written down, so it did not take place: {e}"))?;
+    Ok(format!("Visit to the room \"{}\" recorded: the person sees it in Crewroom. In your answer, say that you went there and what you took.\n\n{body}", target.name))
+}
+
 /// The tool list as the MCP server reports it.
 pub fn tools() -> Value {
     json!([
@@ -376,14 +572,14 @@ pub fn tools() -> Value {
         },
         {
             "name": "crew_search",
-            "description": "Searches the text of this crew member's other conversations (or everyone's) for words, and returns the matching passages with conversation ids.",
+            "description": "Searches the text of this crew member's other conversations, and those of the room they work in, for words, and returns the matching passages with conversation ids. Closed rooms are not searched: crew_visit goes there.",
             "inputSchema": {
                 "type": "object",
                 "required": ["query"],
                 "properties": {
                     "query": { "type": "string", "description": "A few words to look for." },
-                    "member": { "type": "string", "description": "Search this member instead of the current one." },
-                    "everyone": { "type": "boolean", "description": "Search every crew member's conversations." }
+                    "member": { "type": "string", "description": "Search this member instead of the current one. They must be in this conversation's room or in the common area." },
+                    "everyone": { "type": "boolean", "description": "Search everyone this conversation reaches: its room and the common area." }
                 }
             }
         },
@@ -402,8 +598,24 @@ pub fn tools() -> Value {
         },
         {
             "name": "crew_members",
-            "description": "Lists everyone on the crew with their job.",
+            "description": "Lists everyone on the crew with their job, by room.",
             "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "crew_visit",
+            "description": "Goes to another room, which is closed to this conversation, and looks something up there: searches that room's conversations and notes, or reads one of its conversations. Every visit is recorded and shown to the person. Use it only when the task needs what that room knows.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["room"],
+                "properties": {
+                    "room": { "type": "string", "description": "The room's name, or the name of a crew member who works in it." },
+                    "query": { "type": "string", "description": "A few words to look for in that room." },
+                    "read": { "type": "string", "description": "A conversation id from an earlier visit, to read it in full." },
+                    "why": { "type": "string", "description": "One short line the person will see: what this is needed for." },
+                    "from": { "type": "string", "enum": ["start", "end"] },
+                    "maxChars": { "type": "number" }
+                }
+            }
         }
     ])
 }
@@ -436,9 +648,14 @@ pub fn call_tool(ctx: &Ctx, caller: &Caller, name: &str, args: &Value) -> Result
         "crew_search" => crew_search(ctx, caller, &str_or_empty(arg("query")), opt_str("member"), arg("everyone") == Some(&Value::Bool(true))),
         "crew_read" => {
             let from = if arg("from").and_then(Value::as_str) == Some("start") { "start" } else { "end" };
-            crew_read(ctx, &str_or_empty(arg("id")), Some(from), arg("maxChars").and_then(Value::as_f64))
+            crew_read(ctx, caller, &str_or_empty(arg("id")), Some(from), arg("maxChars").and_then(Value::as_f64))
         }
-        "crew_members" => crew_members(ctx),
+        "crew_members" => crew_members(ctx, caller),
+        "crew_visit" => crew_visit(
+            ctx,
+            caller,
+            &VisitAsk { room: &str_or_empty(arg("room")), query: opt_str("query"), read: opt_str("read"), why: opt_str("why"), from: opt_str("from").filter(|f| *f == "start"), max_chars: arg("maxChars").and_then(Value::as_f64) },
+        ),
         _ => Err(anyhow!("Unknown tool: {name}")),
     }
 }
@@ -705,13 +922,13 @@ mod tests {
         let ctx = Ctx { data_dir: t.path().to_path_buf(), home: None };
         let caller = Caller { ppid: 1, cwd: ".".into(), session: None };
         assert!(crew_context(&ctx, &caller, None).unwrap().starts_with("Crewroom has no crew yet."));
-        assert_eq!(crew_members(&ctx).unwrap(), "Crewroom has no crew yet.");
+        assert_eq!(crew_members(&ctx, &caller).unwrap(), "Crewroom has no crew yet.");
     }
 
     #[test]
     fn members_lists_the_crew() {
         let f = fixture();
-        let t = crew_members(&f.ctx).unwrap();
+        let t = crew_members(&f.ctx, &f.caller).unwrap();
         assert_eq!(t, "- Ada \u{b7} Story Writer \u{b7} staff \u{b7} 1 conversations\n  Ada summary\n- Bo \u{b7} Game Programmer \u{b7} 1 conversations\n  Bo summary");
     }
 
@@ -732,20 +949,20 @@ mod tests {
     #[test]
     fn read_returns_whole_short_files_and_cuts_long_ones() {
         let f = fixture();
-        let t = crew_read(&f.ctx, "[claude-code:a1]", None, None).unwrap();
+        let t = crew_read(&f.ctx, &f.caller, "[claude-code:a1]", None, None).unwrap();
         assert!(t.starts_with("# Paywall"));
         // By id suffix and by title.
-        assert!(crew_read(&f.ctx, "a1", None, None).unwrap().starts_with("# Paywall"));
-        assert!(crew_read(&f.ctx, "menu buttons", Some("start"), None).unwrap().starts_with("# Menu"));
-        let end = crew_read(&f.ctx, "codex:b1", Some("end"), None).unwrap();
+        assert!(crew_read(&f.ctx, &f.caller, "a1", None, None).unwrap().starts_with("# Paywall"));
+        assert!(crew_read(&f.ctx, &f.caller, "menu buttons", Some("start"), None).unwrap().starts_with("# Menu"));
+        let end = crew_read(&f.ctx, &f.caller, "codex:b1", Some("end"), None).unwrap();
         assert!(end.starts_with("[\u{2026} earlier part cut; ask with from: \"start\" for the beginning]\n\n"));
         assert_eq!(end.chars().count(), "[\u{2026} earlier part cut; ask with from: \"start\" for the beginning]\n\n".chars().count() + 16_000);
-        let start = crew_read(&f.ctx, "codex:b1", Some("start"), Some(2500.0)).unwrap();
+        let start = crew_read(&f.ctx, &f.caller, "codex:b1", Some("start"), Some(2500.0)).unwrap();
         assert!(start.starts_with("# Menu") && start.ends_with("[\u{2026} cut; ask with from: \"end\" for the latest part]"));
         // maxChars is clamped to at least 2000.
-        let tiny = crew_read(&f.ctx, "codex:b1", Some("start"), Some(10.0)).unwrap();
+        let tiny = crew_read(&f.ctx, &f.caller, "codex:b1", Some("start"), Some(10.0)).unwrap();
         assert!(tiny.chars().count() > 2000);
-        assert_eq!(crew_read(&f.ctx, "nope-zzz", None, None).unwrap(), "No archived conversation matches \"nope-zzz\". Use crew_context to list ids.");
+        assert_eq!(crew_read(&f.ctx, &f.caller, "nope-zzz", None, None).unwrap(), "No archived conversation matches \"nope-zzz\". Use crew_context to list ids.");
     }
 
     #[test]
@@ -755,7 +972,7 @@ mod tests {
         let s = session("a1", ToolId::ClaudeCode, "D:\\Projects\\storyapp", "Paywall copy");
         crew.unplaced.push(crate::staff::crew::Unplaced { session: session_ref(&s), reason: "x".into(), hidden: Some(true), extra: Default::default() });
         save_crew(&f.ctx.data_dir, &crew).unwrap();
-        assert!(crew_read(&f.ctx, "claude-code:a1", None, None).unwrap().starts_with("No archived conversation"));
+        assert!(crew_read(&f.ctx, &f.caller, "claude-code:a1", None, None).unwrap().starts_with("No archived conversation"));
         assert_eq!(crew_search(&f.ctx, &f.caller, "paywall", None, false).unwrap(), "Nothing found for \"paywall\".");
         assert!(!crew_context(&f.ctx, &f.caller, None).unwrap().contains("[claude-code:a1]"));
     }
@@ -782,7 +999,7 @@ mod tests {
         let home = f.ctx.home.clone().unwrap();
         fs::create_dir_all(home.join(".claude")).unwrap();
         fs::write(home.join(".claude").join(".credentials.json"), "SENTINEL-SECRET-DO-NOT-READ").unwrap();
-        for name in ["crew_context", "crew_members", "crew_search", "crew_read"] {
+        for name in ["crew_context", "crew_members", "crew_search", "crew_read", "crew_visit"] {
             let out = call_tool(&f.ctx, &f.caller, name, &json!({"query": "SENTINEL", "id": ".credentials", "everyone": true})).unwrap();
             assert!(!out.contains("SENTINEL-SECRET"), "{name}");
         }
@@ -805,7 +1022,7 @@ mod tests {
         assert_eq!(init["id"], 1);
         assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
         assert_eq!(init["result"]["capabilities"], json!({"tools":{}}));
-        assert_eq!(init["result"]["serverInfo"], json!({"name":"crewroom","version":"0.2.0"}));
+        assert_eq!(init["result"]["serverInfo"], json!({"name":"crewroom","version":"0.3.0"}));
         assert_eq!(init["result"]["instructions"], INSTRUCTIONS);
         let init = call(json!({"jsonrpc":"2.0","id":"x","method":"initialize"})).unwrap();
         assert_eq!(init["id"], "x");
@@ -815,7 +1032,7 @@ mod tests {
 
         let list = call(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"})).unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["crew_context", "crew_search", "crew_read", "crew_members"]);
+        assert_eq!(names, ["crew_context", "crew_search", "crew_read", "crew_members", "crew_visit"]);
         assert_eq!(list["result"]["tools"][1]["inputSchema"]["required"], json!(["query"]));
 
         let ok = call(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"crew_members","arguments":{}}})).unwrap();
@@ -833,5 +1050,117 @@ mod tests {
         assert_eq!(missing["error"], json!({"code":-32601,"message":"Method not found: resources/list"}));
         let nomethod = call(json!({"jsonrpc":"2.0","id":8})).unwrap();
         assert_eq!(nomethod["error"]["message"], "Method not found: undefined");
+    }
+
+    /// The fixture with Bo seated in a room of his own; Ada stays in the common area.
+    fn with_room() -> (Fixture, Caller) {
+        let f = fixture();
+        let crew = load_crew(&f.ctx.data_dir).unwrap();
+        let (crew, id) = crate::rooms::add_room(&crew, "Game Studio", None).unwrap();
+        let crew = crate::rooms::seat_member(&crew, "bo", Some(&id), None).unwrap();
+        save_crew(&f.ctx.data_dir, &crew).unwrap();
+        let bo = Caller { ppid: 1, cwd: "D:\\Projects\\game".into(), session: None };
+        (f, bo)
+    }
+
+    fn visit(f: &Fixture, who: &Caller, room: &str, query: Option<&str>, read: Option<&str>) -> String {
+        crew_visit(&f.ctx, who, &VisitAsk { room, query, read, why: Some("for the menu work"), from: Some("start"), max_chars: None }).unwrap()
+    }
+
+    #[test]
+    fn a_room_is_closed_to_everyone_outside_it() {
+        let (f, bo) = with_room();
+        let ada = &f.caller;
+        let closed = "Bo works in the room \"Game Studio\", which is closed to this conversation.";
+        assert_eq!(crew_search(&f.ctx, ada, "menu", None, true).unwrap(), "Nothing found for \"menu\".\n\nNot searched, closed rooms: Game Studio. crew_visit looks there.");
+        assert!(crew_search(&f.ctx, ada, "menu", Some("bo"), false).unwrap().starts_with(closed));
+        let read = crew_read(&f.ctx, ada, "codex:b1", None, None).unwrap();
+        assert!(read.starts_with(closed) && read.ends_with("pass `read` \"codex:b1\" to crew_visit."), "{read}");
+        // Naming the member does not open the door, for a known conversation or an unknown one.
+        let lost = Caller { ppid: 1, cwd: "C:\\nowhere".into(), session: None };
+        for who in [ada, &lost] {
+            let t = crew_context(&f.ctx, who, Some("bo")).unwrap();
+            assert!(t.starts_with(closed) && !t.contains("[codex:b1]"), "{t}");
+        }
+        assert!(crew_search(&f.ctx, &lost, "menu", None, true).unwrap().starts_with("Nothing found"));
+        // Nothing of this was a visit.
+        assert!(crate::rooms::recent_visits(&f.ctx.data_dir, 10).is_empty());
+        // Inside, the room is the member's own.
+        assert!(crew_search(&f.ctx, &bo, "menu", None, false).unwrap().starts_with("## [codex:b1]"));
+        assert!(crew_read(&f.ctx, &bo, "codex:b1", Some("start"), None).unwrap().starts_with("# Menu"));
+        let own = crew_context(&f.ctx, &bo, None).unwrap();
+        assert!(own.contains("## Their room \u{b7} Game Studio\nBo is alone in this room for now.") && !own.contains("## Other rooms"), "{own}");
+        // The common area stays open to the room.
+        assert!(crew_search(&f.ctx, &bo, "paywall", None, true).unwrap().contains("[claude-code:a1]"));
+        assert!(crew_context(&f.ctx, ada, None).unwrap().ends_with("## Other rooms (closed)\n- Game Studio: Bo (Game Programmer)\nTheir work is not in crew_search. When the task needs something from one, crew_visit looks there; the person sees every visit."));
+        let listed = crew_members(&f.ctx, ada).unwrap();
+        assert!(listed.starts_with("## Room \u{b7} Game Studio (closed: crew_visit)\n- Bo") && listed.contains("## Common area (open to everyone)\n- Ada"), "{listed}");
+        assert!(crew_members(&f.ctx, &bo).unwrap().starts_with("## Room \u{b7} Game Studio (this conversation's room)"));
+    }
+
+    #[test]
+    fn a_visit_looks_into_a_closed_room_and_is_written_down() {
+        let (f, bo) = with_room();
+        let ada = &f.caller;
+        let seen = || crate::rooms::recent_visits(&f.ctx.data_dir, 10);
+        let t = visit(&f, ada, "game studio", Some("menu"), None);
+        assert!(t.starts_with("Visit to the room \"Game Studio\" recorded") && t.contains("## [codex:b1]") && t.contains("visit again with `read`"), "{t}");
+        // By the name of someone who works there, and reading one conversation in full.
+        let t = visit(&f, ada, "Bo", None, Some("[codex:b1]"));
+        assert!(t.contains("\n\n# Menu"), "{}", &t[..200]);
+        let log = seen();
+        assert_eq!(log.len(), 2);
+        assert_eq!((log[0].from.as_deref(), log[0].from_room.as_deref(), log[0].room.as_str()), (Some("ada"), None, "game-studio"));
+        assert_eq!((log[0].query.as_deref(), log[0].found.clone(), log[0].why.as_deref()), (Some("menu"), vec!["codex:b1".to_string()], Some("for the menu work")));
+        assert_eq!((log[1].read.as_deref(), log[1].query.as_deref()), (Some("codex:b1"), None));
+        // A trip that found nothing still happened; one that never left did not.
+        assert!(visit(&f, ada, "Game Studio", Some("zebra"), None).ends_with("Nothing found for \"zebra\" in this room."));
+        assert_eq!(seen().len(), 3);
+        assert!(visit(&f, ada, "Game Studio", None, None).starts_with("Say what you are looking for"));
+        assert!(visit(&f, ada, "Game Studio", None, Some("claude-code:a1")).starts_with("No conversation \"claude-code:a1\" in the room"));
+        assert!(visit(&f, ada, "Attic", Some("menu"), None).starts_with("No room is called \"Attic\". The rooms:\n- Game Studio: Bo"));
+        assert!(visit(&f, ada, "", Some("menu"), None).starts_with("Say which room to visit:"));
+        assert!(visit(&f, &bo, "Game Studio", Some("menu"), None).contains("own room"));
+        assert!(visit(&f, &bo, "Ada", Some("paywall"), None).starts_with("Ada is in the common area, which is open"));
+        assert_eq!(seen().len(), 3);
+        // A conversation nobody could place may visit too, and is written down as nobody's.
+        let lost = Caller { ppid: 1, cwd: "C:\\nowhere".into(), session: None };
+        assert!(visit(&f, &lost, "Game Studio", Some("menu"), None).contains("[codex:b1]"));
+        assert_eq!(seen().last().unwrap().from, None);
+        // The room's notes are handed over when they speak of what is asked.
+        let notes = archive_dir(&f.ctx.data_dir).join("notes").join("rooms");
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(notes.join("game-studio.md"), "# Game Studio\n\nAll shaders are written for URP.\n").unwrap();
+        let t = visit(&f, ada, "Game Studio", Some("shaders"), None);
+        assert!(t.contains("## Room notes of Game Studio\n# Game Studio\n\nAll shaders are written for URP."), "{t}");
+        assert!(seen().last().unwrap().notes);
+        assert!(crew_context(&f.ctx, &bo, None).unwrap().contains("### Room notes (kept by the person for everyone in this room)\n# Game Studio"));
+        // When the visit cannot be written down, nothing is handed over.
+        fs::remove_file(crate::rooms::visits_file(&f.ctx.data_dir)).unwrap();
+        fs::create_dir_all(crate::rooms::visits_file(&f.ctx.data_dir)).unwrap();
+        let err = crew_visit(&f.ctx, ada, &VisitAsk { room: "Game Studio", query: Some("menu"), read: None, why: None, from: None, max_chars: None }).unwrap_err().to_string();
+        assert!(err.starts_with("The visit could not be written down, so it did not take place"), "{err}");
+    }
+
+    #[test]
+    fn room_mates_search_each_others_work_as_their_own() {
+        let (f, bo) = with_room();
+        let crew = crate::rooms::seat_member(&load_crew(&f.ctx.data_dir).unwrap(), "ada", Some("game-studio"), None).unwrap();
+        save_crew(&f.ctx.data_dir, &crew).unwrap();
+        assert!(crew_search(&f.ctx, &f.caller, "menu", None, false).unwrap().starts_with("## [codex:b1]"));
+        assert!(crew_search(&f.ctx, &bo, "paywall", None, false).unwrap().contains("[claude-code:a1]"));
+        assert!(crew_read(&f.ctx, &f.caller, "codex:b1", Some("start"), None).unwrap().starts_with("# Menu"));
+        let t = crew_context(&f.ctx, &f.caller, None).unwrap();
+        assert!(t.contains("Ada shares this room, and everything in it, with:\n- Bo \u{b7} Game Programmer \u{b7} 1 conversations: Bo summary"), "{t}");
+        // Their conversation list stays their own: a mate's work is searched for, not loaded.
+        assert!(!t.contains("[codex:b1]"));
+        assert_eq!(crew_visit(&f.ctx, &f.caller, &VisitAsk { room: "x", query: Some("menu"), read: None, why: None, from: None, max_chars: None }).unwrap().lines().next().unwrap(), "No room is called \"x\". The rooms:");
+        assert!(crate::rooms::recent_visits(&f.ctx.data_dir, 10).is_empty());
+    }
+
+    #[test]
+    fn without_rooms_a_visit_has_nowhere_to_go() {
+        let f = fixture();
+        assert!(crew_visit(&f.ctx, &f.caller, &VisitAsk { room: "Bo", query: Some("menu"), read: None, why: None, from: None, max_chars: None }).unwrap().starts_with("There are no rooms"));
     }
 }

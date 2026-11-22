@@ -471,6 +471,17 @@ fn desk_stamp(s: &Session) -> String {
     format!("{}|{}|{}", s.modified_at.as_deref().or(s.ended_at.as_deref()).unwrap_or(""), s.user_messages, s.assistant_messages)
 }
 
+/// A conversation that went quiet stays listed as "finished a while ago" for this long, unless the
+/// person says they are done with it.
+const RECENT_MS: f64 = 24.0 * 3_600_000.0;
+
+/// When the person last dealt with a conversation: with it alone, or with everything of its member.
+fn seen_at<'a>(seen: &'a std::collections::BTreeMap<String, String>, key: &str, member: Option<&str>) -> Option<&'a str> {
+    let own = seen.get(key).map(String::as_str);
+    let theirs = member.and_then(|m| seen.get(m)).map(String::as_str);
+    own.max(theirs).filter(|x| !x.is_empty())
+}
+
 /// Every conversation a person had that is on this computer, newest first, with whose it is.
 fn desk_rows(crew: &Crew, all: &[Session], live: &[crewroom_core::LiveSession], now: f64, seen: &std::collections::BTreeMap<String, String>) -> Value {
     let here: HashSet<String> = crate::term::open_keys().into_iter().collect();
@@ -493,6 +504,12 @@ fn desk_rows(crew: &Crew, all: &[Session], live: &[crewroom_core::LiveSession], 
             let mut models: Vec<(&String, &u32)> = s.models.iter().collect();
             models.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
             let folder = crewroom_core::staff::digest::folder_label(s);
+            let seen = seen_at(seen, &key, own.map(|o| o.0));
+            let state = crewroom_core::office::session_presence(s, live, now, seen);
+            // At rest, but it moved within the last day and the person has not said they are done with it.
+            let moved = s.last_reply_at.as_deref().or(s.modified_at.as_deref()).or(s.ended_at.as_deref()).unwrap_or("");
+            let age = now - crewroom_core::office::parse_ms(moved);
+            let recent = state == crewroom_core::office::Presence::Off && age.is_finite() && age < RECENT_MS && seen.map_or(true, |sn| sn < moved);
             json!({
                 "key": key,
                 "tool": s.tool.as_str(),
@@ -508,7 +525,8 @@ fn desk_rows(crew: &Crew, all: &[Session], live: &[crewroom_core::LiveSession], 
                 "models": models.into_iter().map(|(m, _)| m).collect::<Vec<_>>(),
                 "stamp": desk_stamp(s),
                 // working, waiting (it asked something), done (it reported back) or off.
-                "state": crewroom_core::office::session_presence(s, live, now, own.and_then(|o| seen.get(o.0)).map(String::as_str)),
+                "state": state,
+                "recent": recent,
                 // Open in some window right now, as far as the tool says (only some tools do).
                 "live": open_elsewhere(s, live),
                 // Open in a terminal inside Crewroom.
@@ -876,6 +894,42 @@ pub async fn term_resize(app: AppHandle, key: String, cols: u16, rows: u16) -> C
 pub async fn term_close(app: AppHandle, key: String) -> CmdResult {
     run(app, move |_| {
         crate::term::close(&key);
+        Ok(Value::Null)
+    })
+    .await
+}
+
+/// "OK" on conversations in the desk: each one stops asking for attention. A member none of whose
+/// conversations asks for anything after that is dealt with as well, so the office agrees.
+#[tauri::command]
+pub async fn desk_ack(app: AppHandle, keys: Vec<String>) -> CmdResult {
+    run(app, move |app| {
+        let (crew, last, _) = snapshot(app);
+        let now = now_iso();
+        let seen: std::collections::BTreeMap<String, String> = {
+            let mut g = st(app).lock();
+            // Marks of conversations that left the list long ago are dropped; members' marks stay.
+            let old = chrono::DateTime::from_timestamp_millis(now_ms() as i64 - 3 * RECENT_MS as i64).map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)).unwrap_or_default();
+            g.settings.seen.retain(|k, at| crew.members.iter().any(|m| &m.id == k) || at.as_str() >= old.as_str());
+            for k in &keys {
+                g.settings.seen.insert(k.clone(), now.clone());
+            }
+            g.settings.seen.clone().into_iter().collect()
+        };
+        if let Some(l) = last {
+            let rows = desk_rows(&crew, &l.sessions, &l.live, now_ms() as f64, &seen);
+            let rows = rows.as_array().cloned().unwrap_or_default();
+            let asks = |r: &Value| matches!(r["state"].as_str(), Some("waiting" | "done"));
+            let mut g = st(app).lock();
+            for m in &crew.members {
+                let own = |r: &&Value| r["memberId"] == m.id.as_str();
+                if rows.iter().filter(own).any(|r| keys.iter().any(|k| r["key"] == k.as_str())) && !rows.iter().filter(own).any(asks) {
+                    g.settings.seen.insert(m.id.clone(), now.clone());
+                }
+            }
+        }
+        save_settings_now(app);
+        push(app);
         Ok(Value::Null)
     })
     .await
@@ -1374,6 +1428,64 @@ pub async fn crew_reset(app: AppHandle) -> CmdResult {
     .await
 }
 
+/// Opens a new, empty room. -> { roomId }
+#[tauri::command]
+pub async fn room_add(app: AppHandle, name: String) -> CmdResult {
+    run(app, move |app| {
+        let crew = st(app).lock().crew.clone();
+        let (next, id) = crewroom_core::rooms::add_room(&crew, &name, None).map_err(es)?;
+        set_crew(app, next)?;
+        Ok(json!({ "roomId": id }))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn room_rename(app: AppHandle, id: String, name: String) -> CmdResult {
+    run(app, move |app| {
+        let crew = st(app).lock().crew.clone();
+        set_crew(app, crewroom_core::rooms::rename_room(&crew, &id, &name, None).map_err(es)?)?;
+        Ok(Value::Null)
+    })
+    .await
+}
+
+/// Closes a room; its members go back to the common area.
+#[tauri::command]
+pub async fn room_remove(app: AppHandle, id: String) -> CmdResult {
+    run(app, move |app| {
+        let crew = st(app).lock().crew.clone();
+        set_crew(app, crewroom_core::rooms::remove_room(&crew, &id, None).map_err(es)?)?;
+        Ok(Value::Null)
+    })
+    .await
+}
+
+/// Seats a member in a room, or in the common area when `room` is missing.
+#[tauri::command]
+pub async fn member_seat(app: AppHandle, id: String, room: Option<String>) -> CmdResult {
+    run(app, move |app| {
+        let crew = st(app).lock().crew.clone();
+        let room = room.as_deref().filter(|r| !r.is_empty());
+        set_crew(app, crewroom_core::rooms::seat_member(&crew, &id, room, None).map_err(es)?)?;
+        Ok(Value::Null)
+    })
+    .await
+}
+
+/// Opens the room's notes file, which everyone in the room reads.
+#[tauri::command]
+pub async fn room_notes(app: AppHandle, id: String) -> CmdResult {
+    run(app, move |app| {
+        let crew = st(app).lock().crew.clone();
+        let room = crew.rooms.iter().find(|r| r.id == id).ok_or("Unknown room.")?;
+        let file = crewroom_core::archive::room_notes_file(&st(app).dir, room).map_err(es)?;
+        app.opener().open_path(path_str(&file), None::<&str>).map_err(es)?;
+        Ok(Value::Null)
+    })
+    .await
+}
+
 fn open_path(app: &AppHandle, dir: &Path) -> CmdResult {
     std::fs::create_dir_all(dir).map_err(es)?;
     app.opener().open_path(path_str(dir), None::<&str>).map_err(es)?;
@@ -1520,6 +1632,33 @@ mod tests {
         assert_eq!(rows[1]["models"], json!(["big", "small"]));
         assert_eq!(rows[1]["tokens"], 1200);
         assert_eq!(rows[1]["stamp"], desk_stamp(&a));
+    }
+
+    #[test]
+    fn a_conversation_that_went_quiet_stays_recent_for_a_day_or_until_it_is_dealt_with() {
+        let mut a = sess("a", "C:\\x");
+        a.modified_at = Some("2026-11-02T10:00:00Z".into());
+        a.last_reply_at = Some("2026-11-02T10:00:00Z".into());
+        let mut crew = empty_crew(None);
+        let mut m = crate::state::tests_member("ada");
+        m.sessions = vec![session_ref(&a)];
+        crew.members.push(m);
+        let all = [a];
+        let at = |iso: &str| crewroom_core::office::parse_ms(iso);
+        let row = |now: &str, seen: &[(&str, &str)]| {
+            let seen = seen.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            desk_rows(&crew, &all, &[], at(now), &seen)[0].clone()
+        };
+        // Two hours on it asks for nothing any more, but it is still among the recent ones.
+        let r = row("2026-11-02T12:00:00Z", &[]);
+        assert_eq!((r["state"].as_str(), r["recent"].as_bool()), (Some("off"), Some(true)));
+        // Dealt with: by itself, or through its member.
+        assert_eq!(row("2026-11-02T12:00:00Z", &[("codex:a", "2026-11-02T11:00:00Z")])["recent"], false);
+        assert_eq!(row("2026-11-02T12:00:00Z", &[("ada", "2026-11-02T11:00:00Z")])["recent"], false);
+        // A mark from before its last answer does not count.
+        assert_eq!(row("2026-11-02T12:00:00Z", &[("codex:a", "2026-11-02T09:00:00Z")])["recent"], true);
+        // After a day it is an ordinary conversation again.
+        assert_eq!(row("2026-11-03T11:00:00Z", &[])["recent"], false);
     }
 
     #[test]

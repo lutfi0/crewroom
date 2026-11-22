@@ -1167,23 +1167,104 @@ const WALL_H = 34;
 const HEAD_H = 26;
 const EMPTY_H = 24;
 
-/** Agents work in the closed office at the top, freelancers share the open space below it. */
-interface Layout {
-  w: number; h: number; officeW: number; cols: number; breakX: number;
-  officeHeadY: number; officeY: number; openHeadY: number; openY: number; end: number;
+/** A stretch of the office floor with its own sign: a room, or one of the open areas. */
+interface Zone {
+  key: string; label: string; star: boolean; walled: boolean; empty: string; members: MemberView[];
+  headY: number; y: number; end: number;
+  /** Left edge of the first desk, and how many desks stand side by side. */
+  x: number; cols: number;
+  /** A room the person opened: a box of its own with four walls, a door and a carpet in `tint`. */
+  room: boolean; tint: string;
+  /** Whether the room has a wall of its own behind it; the first row leans on the building's wall. */
+  back: boolean;
 }
 
-function layout(w: number, h: number, staffN = 0, freeN = 0): Layout {
+/** Carpet colours for rooms, in the order the rooms were opened. */
+const CARPETS = ["#4f7cff", "#3cc49a", "#e8b43a", "#e0605a", "#b45cd6", "#2fb5c9"];
+/** The carpet colour of the room at this place in the list; the side panel marks the room with it. */
+export function roomTint(index: number): string {
+  return CARPETS[index % CARPETS.length]!;
+}
+/** An empty room is still tall enough to stand in. */
+const ROOM_EMPTY_H = 44;
+/** Under a row of rooms: its front wall, then a strip of corridor. */
+const ROOM_GAP = 18;
+const DOOR_X = 18;
+const DOOR_W = 16;
+interface Layout { w: number; h: number; officeW: number; cols: number; breakX: number; zones: Zone[]; end: number }
+
+export interface RoomInfo { id: string; name: string }
+/** One trip into a closed room, ready to be shown: who went, where, and what they looked for. */
+export interface Trek { at: string; from?: string; room: string; text: string; reading: boolean }
+
+let rooms: RoomInfo[] = [];
+
+/** The rooms the person opened. Without any, the office keeps its two areas: agents and freelancers. */
+export function setRooms(list: RoomInfo[]): void {
+  rooms = list;
+}
+
+function roomIdOf(m: MemberView, known: RoomInfo[]): string | undefined {
+  const r = (m as unknown as { room?: string }).room;
+  return r && known.some((x) => x.id === r) ? r : undefined;
+}
+
+/** The areas of the floor, top to bottom. With rooms: one walled room each, then the common area. */
+function zoneList(members: MemberView[], known: RoomInfo[]): Zone[] {
+  const words = ZONE_WORDS[lang];
+  const staffFirst = (list: MemberView[]) => [...list.filter((m) => m.profile), ...list.filter((m) => !m.profile)];
+  const z = (key: string, label: string, star: boolean, walled: boolean, empty: string, list: MemberView[], tint = ""): Zone => ({ key, label, star, walled, empty, members: list, headY: 0, y: 0, end: 0, x: 6, cols: 1, room: !!tint, tint, back: false });
+  if (!known.length) {
+    return [z("office", words.office, true, true, words.noStaff, members.filter((m) => m.profile)), z("open", words.open, false, false, words.noFree, members.filter((m) => !m.profile))];
+  }
+  return [
+    ...known.map((r, i) => z(`room:${r.id}`, r.name.toLocaleUpperCase(lang).slice(0, 18), false, true, words.emptyRoom, staffFirst(members.filter((m) => roomIdOf(m, known) === r.id)), roomTint(i))),
+    z("common", words.common, false, false, words.nobody, staffFirst(members.filter((m) => !roomIdOf(m, known)))),
+  ];
+}
+
+function layout(w: number, h: number, zones: Zone[] = []): Layout {
   // Stepped, not proportional: the break room keeps its size while the window is dragged.
   const breakW = w < 380 ? 104 : w < 520 ? 136 : 170;
   const officeW = w - breakW;
   const cols = Math.max(1, Math.floor((officeW - 12) / CELL_W));
-  const body = (n: number) => (n > 0 ? Math.ceil(n / cols) * CELL_H : EMPTY_H);
-  const officeHeadY = WALL_H + 5;
-  const officeY = officeHeadY + HEAD_H;
-  const openHeadY = officeY + body(staffN) + 6;
-  const openY = openHeadY + HEAD_H;
-  return { w, h, officeW, breakX: officeW, cols, officeHeadY, officeY, openHeadY, openY, end: openY + body(freeN) };
+  let at = WALL_H + 5;
+  for (let i = 0; i < zones.length; ) {
+    const zn = zones[i]!;
+    if (!zn.room) {
+      zn.x = 6;
+      zn.cols = cols;
+      zn.headY = at;
+      zn.y = at + HEAD_H;
+      zn.end = zn.y + (zn.members.length ? Math.ceil(zn.members.length / cols) * CELL_H : EMPTY_H);
+      at = zn.end + 6;
+      i++;
+      continue;
+    }
+    // Rooms stand side by side for as long as they fit, each as wide as its people need.
+    const row: Zone[] = [];
+    let used = 0;
+    while (i < zones.length && zones[i]!.room) {
+      const r = zones[i]!;
+      // One desk more than its people, so a room never looks cramped and a guest has a place to stand.
+      const want = Math.min(cols, Math.max(r.members.length + 1, 2, Math.ceil((textWidth(r.label) + 24) / CELL_W)));
+      if (row.length && used + want > cols) break;
+      r.cols = want;
+      r.x = 6 + used * CELL_W;
+      used += want;
+      row.push(r);
+      i++;
+    }
+    const tall = Math.max(...row.map((r) => (r.members.length ? Math.ceil(r.members.length / r.cols) * CELL_H : ROOM_EMPTY_H)));
+    for (const r of row) {
+      r.back = at > WALL_H + 5;
+      r.headY = at;
+      r.y = at + HEAD_H;
+      r.end = r.y + tall;
+    }
+    at = row[0]!.end + ROOM_GAP;
+  }
+  return { w, h, officeW, breakX: officeW, cols, zones, end: zones.length ? zones[zones.length - 1]!.end : at };
 }
 
 let lang: "tr" | "en" = "en";
@@ -1624,8 +1705,9 @@ function helper(c: Ctx, x: number, y: number, t: number): void {
   sprite(c, [".ooo.", "osSso", ".ooo.", "oCCCo", "oCCCo", ".o.o."], x, y - b, { o: INK, s: "#f6d5b8", S: "#e8c4a4", C: "#9fd6c9" });
 }
 
-function deskCell(c: Ctx, x: number, y: number, m: MemberView, look: Look, selected: boolean, t: number): void {
-  const pres = m.activity.presence;
+function deskCell(c: Ctx, x: number, y: number, m: MemberView, look: Look, selected: boolean, t: number, away = false): void {
+  // Someone who walked off to another room has left the chair empty until they are back.
+  const pres = away ? "off" : m.activity.presence;
   if (selected) {
     const col = Math.floor(t / 400) % 2 ? STATE.select : shade(STATE.select, -0.2);
     px(c, col, x + 1, y, CELL_W - 2, 2);
@@ -1679,7 +1761,7 @@ function deskCell(c: Ctx, x: number, y: number, m: MemberView, look: Look, selec
     const s = traitSigns[id];
     if (s) sign(c, s, x + 52 - i * 9, y + 6 + (Math.floor((t + i * 500) / 700) % 2));
   });
-  plate(c, x + 32, y + 50, m.name, pres, staff);
+  plate(c, x + 32, y + 50, m.name, m.activity.presence, staff);
 }
 
 // ---------- loading scene ----------
@@ -1751,59 +1833,228 @@ export function drawLoading(c: Ctx, t: number): void {
   }
 }
 
-/** Scene height needed to show `members` desks at scene width `w`. */
-export function sceneHeight(w: number, staff: number, freelancers: number): number {
+/** Scene height needed to show these members' desks at scene width `w`. */
+export function sceneHeight(w: number, members: MemberView[]): number {
   // 46 = the lobby row (visitors and the HI sign) under the last desk's name tags.
-  return layout(w, 0, staff, freelancers).end + 46;
+  return layout(w, 0, zoneList(members, rooms)).end + 46;
 }
 
 const ZONE_WORDS = {
-  en: { office: "OFFICE", open: "OPEN SPACE", noStaff: "NO AGENTS YET", noFree: "NO FREELANCERS" },
-  tr: { office: "OFİS", open: "AÇIK OFİS", noStaff: "HENÜZ AJAN YOK", noFree: "SERBEST ÇALIŞAN YOK" },
+  en: { office: "OFFICE", open: "OPEN SPACE", noStaff: "NO AGENTS YET", noFree: "NO FREELANCERS", common: "COMMON AREA", emptyRoom: "EMPTY ROOM", nobody: "NOBODY HERE" },
+  tr: { office: "OFİS", open: "AÇIK OFİS", noStaff: "HENÜZ AJAN YOK", noFree: "SERBEST ÇALIŞAN YOK", common: "ORTAK ALAN", emptyRoom: "BOŞ ODA", nobody: "KİMSE YOK" },
 };
 
-/** The two work areas: a walled office with a door, and an open floor with its own carpet. */
-function zones(c: Ctx, L: Layout, staffN: number, freeN: number): void {
-  const words = ZONE_WORDS[lang];
-  const zoneW = L.officeW - 2;
-  // Open space: a different, slightly darker floor so it reads as another area.
-  c.globalAlpha = 0.14;
-  px(c, INK, 0, L.openHeadY, L.officeW, L.h - L.openHeadY);
+/** One room: its carpet, four walls with a face to them, an open door at the front and the sign with its name. */
+function roomBox(c: Ctx, z: Zone): void {
+  const x0 = z.x - 2, x1 = z.x + z.cols * CELL_W + 2;
+  const top = z.back ? z.headY : WALL_H;
+  const wy = z.end + 3;
+  const cap = shade(P.wall, 0.12);
+  // Carpet in the room's own colour, over the building's floor so the theme still shows through.
+  const pile = mix(P.floorA, z.tint, 0.5), weave = mix(P.floorA, shade(z.tint, -0.3), 0.5);
+  px(c, pile, x0, top, x1 - x0, wy - top);
+  for (let y = top + 1; y < wy; y += 2) {
+    for (let x = x0 + ((y >> 1) % 2) * 2; x < x1; x += 4) px(c, weave, x, y, 1, 1);
+  }
+  let inside = top;
+  if (z.back) {
+    // Back wall, seen from the front.
+    px(c, INK, x0, top, x1 - x0, 16);
+    px(c, cap, x0 + 1, top + 1, x1 - x0 - 2, 2);
+    px(c, P.wall, x0 + 1, top + 3, x1 - x0 - 2, 11);
+    px(c, P.wallDark, x0 + 1, top + 12, x1 - x0 - 2, 2);
+    inside = top + 16;
+  }
+  // The wall above throws a little shade on the carpet.
+  c.globalAlpha = 0.16;
+  px(c, INK, x0, inside, x1 - x0, 3);
   c.globalAlpha = 1;
-  // Office walls: left edge, and a partition with a door gap between the two areas.
-  px(c, INK, 0, L.officeHeadY, 2, L.openHeadY - L.officeHeadY);
-  const wy = L.openHeadY - 3;
-  px(c, INK, 0, wy, 26, 3);
-  px(c, INK, 40, wy, zoneW - 38, 3);
-  px(c, shade(P.wall, 0.1), 0, wy, 26, 1);
-  px(c, shade(P.wall, 0.1), 40, wy, zoneW - 38, 1);
-  px(c, shade(P.floorA, -0.2), 26, wy, 14, 3);
-  // Signs.
-  const sign = (label: string, y: number, star: boolean, color: string) => {
-    const w = textWidth(label) + (star ? 16 : 8);
-    obox(c, 6, y + 2, w, 12, color, { glint: false });
-    text(c, label, 10, y + 6, P.signText);
-    if (star) sprite(c, [".#.", "###", ".#."], 6 + w - 8, y + 6, { "#": "#ffcc33" });
-  };
-  sign(words.office, L.officeHeadY, true, P.sign);
-  sign(words.open, L.openHeadY, false, P.sign);
-  const empty = (label: string, y: number) => {
-    const w = textWidth(label) + 8;
-    obox(c, 10, y + 6, w, 12, CREAM, { glint: false });
-    text(c, label, 14, y + 10, INK);
-  };
-  if (staffN === 0) empty(words.noStaff, L.officeY);
-  if (freeN === 0) empty(words.noFree, L.openY);
+  // Side walls.
+  for (const sx of [x0, x1 - 4]) {
+    px(c, INK, sx, top, 4, wy + 5 - top);
+    px(c, cap, sx + 1, top + 1, 1, wy + 3 - top);
+    px(c, P.wall, sx + 2, top + 1, 1, wy + 3 - top);
+  }
+  // Front wall with the doorway in it.
+  const dx = z.x + DOOR_X;
+  for (const [fx, fw] of [[x0, dx - x0], [dx + DOOR_W, x1 - dx - DOOR_W]] as const) {
+    px(c, INK, fx, wy, fw, 5);
+    px(c, cap, fx + 1, wy + 1, fw - 2, 2);
+    px(c, P.wallDark, fx + 1, wy + 3, fw - 2, 1);
+  }
+  // Doormat, and the door standing open into the corridor.
+  px(c, shade(z.tint, -0.25), dx, wy, DOOR_W, 5);
+  px(c, shade(z.tint, 0.2), dx + 2, wy + 1, DOOR_W - 4, 3);
+  obox(c, dx - 2, wy + 3, 5, 11, shade(P.shelf, 0.1), { glint: false });
+  px(c, "#f0c75e", dx + 1, wy + 9, 1, 2);
+  // Name sign, with a tab in the carpet's colour.
+  const w = textWidth(z.label) + 13;
+  const sy = z.back ? top + 2 : z.headY + 2;
+  obox(c, z.x + 4, sy, w, 12, P.sign, { glint: false });
+  px(c, z.tint, z.x + 6, sy + 2, 3, 8);
+  text(c, z.label, z.x + 12, sy + 4, P.signText);
+  const n = z.members.length;
+  if (!n) {
+    const ew = textWidth(z.empty) + 8;
+    obox(c, z.x + 8, z.y + 8, ew, 12, CREAM, { glint: false });
+    text(c, z.empty, z.x + 12, z.y + 12, INK);
+    return;
+  }
+  // The free place gets a rug and a plant: this is where a guest from another room stands.
+  if (n % z.cols !== 0) {
+    const fx = z.x + (n % z.cols) * CELL_W, fy = z.y + Math.floor(n / z.cols) * CELL_H;
+    const rug = shade(z.tint, -0.2), trim = shade(z.tint, 0.35);
+    px(c, rug, fx + 12, fy + 30, 40, 16);
+    px(c, rug, fx + 10, fy + 32, 44, 12);
+    px(c, trim, fx + 14, fy + 33, 36, 1);
+    px(c, trim, fx + 14, fy + 42, 36, 1);
+    px(c, trim, fx + 13, fy + 34, 1, 8);
+    px(c, trim, fx + 50, fy + 34, 1, 8);
+    plant(c, fx + 44, fy + 6);
+  }
 }
 
-export function draw(c: Ctx, w: number, h: number, state: OfficeState | undefined, selected: string | undefined, t: number): DrawResult {
-  const staffList = state ? state.members.filter((m) => m.profile) : [];
-  const freeList = state ? state.members.filter((m) => !m.profile) : [];
-  const L = layout(w, h, staffList.length, freeList.length);
+/** The work areas: walled rooms with a door each, and the open floor with its own carpet. */
+function zones(c: Ctx, L: Layout): void {
+  const zoneW = L.officeW - 2;
+  for (const z of L.zones) {
+    if (z.room) {
+      roomBox(c, z);
+      continue;
+    }
+    // Beside rooms the open floor needs no shade: the rooms are the ones that stand out.
+    const plain = L.zones.some((o) => o.room);
+    if (z.walled) {
+      // Left edge, and a partition with a door gap under the room.
+      px(c, INK, 0, z.headY, 2, z.end + 6 - z.headY);
+      const wy = z.end + 3;
+      px(c, INK, 0, wy, 26, 3);
+      px(c, INK, 40, wy, zoneW - 38, 3);
+      px(c, shade(P.wall, 0.1), 0, wy, 26, 1);
+      px(c, shade(P.wall, 0.1), 40, wy, zoneW - 38, 1);
+      px(c, shade(P.floorA, -0.2), 26, wy, 14, 3);
+    } else if (!plain) {
+      // Open floor: slightly darker, so it reads as another area.
+      c.globalAlpha = 0.14;
+      px(c, INK, 0, z.headY, L.officeW, L.h - z.headY);
+      c.globalAlpha = 1;
+    }
+    const w = textWidth(z.label) + (z.star ? 16 : 8);
+    obox(c, 6, z.headY + 2, w, 12, P.sign, { glint: false });
+    text(c, z.label, 10, z.headY + 6, P.signText);
+    if (z.star) sprite(c, [".#.", "###", ".#."], 6 + w - 8, z.headY + 6, { "#": "#ffcc33" });
+    if (!z.members.length) {
+      const ew = textWidth(z.empty) + 8;
+      obox(c, 10, z.y + 6, ew, 12, CREAM, { glint: false });
+      text(c, z.empty, 14, z.y + 10, INK);
+    }
+  }
+}
+
+// ---------- visits ----------
+
+interface Trip { from?: string; room: string; start: number; stayUntil: number; text: string; reading: boolean }
+const trips: Trip[] = [];
+/** The newest visit already handled; undefined until the first list arrives, whose history is not replayed. */
+let visitsSeen: string | undefined;
+const WALK_MS = 2600;
+const STAY_MS = 3600;
+
+/** Visits as the app reports them. Each new one sends its visitor walking to that room and back. */
+export function setVisits(list: Trek[]): void {
+  const newest = list.reduce((a, v) => (v.at > a ? v.at : a), "");
+  if (visitsSeen === undefined) {
+    visitsSeen = newest;
+    return;
+  }
+  const now = performance.now();
+  for (const v of list) {
+    if (v.at <= visitsSeen) continue;
+    // Still in that room: the same trip, they just stay a little longer.
+    const same = trips.find((x) => x.from === v.from && x.room === v.room && now < x.stayUntil);
+    if (same) {
+      same.stayUntil = Math.max(same.stayUntil, Math.max(now, same.start + WALK_MS) + STAY_MS);
+      same.text = v.text;
+      same.reading = v.reading;
+      continue;
+    }
+    const free = trips.filter((x) => x.from === v.from).reduce((a, x) => Math.max(a, x.stayUntil + WALK_MS), now);
+    trips.push({ from: v.from, room: v.room, start: free, stayUntil: free + WALK_MS + STAY_MS, text: v.text, reading: v.reading });
+  }
+  if (newest > visitsSeen) visitsSeen = newest;
+}
+
+/** Members who are out on a visit right now. */
+function awayNow(t: number): Set<string> {
+  const out = new Set<string>();
+  for (const tr of trips) if (tr.from && t >= tr.start && t < tr.stayUntil + WALK_MS) out.add(tr.from);
+  return out;
+}
+
+/** Draws everyone who is on a visit: out of their own door, into the other room, a look around, and back. */
+function walkers(c: Ctx, L: Layout, deskAt: Map<string, [number, number]>, t: number, labels: Label[]): void {
+  for (let i = trips.length - 1; i >= 0; i--) {
+    const tr = trips[i]!;
+    if (t >= tr.stayUntil + WALK_MS) {
+      trips.splice(i, 1);
+      continue;
+    }
+    if (t < tr.start) continue;
+    const target = L.zones.find((z) => z.key === `room:${tr.room}`);
+    if (!target) continue;
+    const who = tr.from ? L.zones.flatMap((z) => z.members).find((m) => m.id === tr.from) : undefined;
+    const desk = who ? deskAt.get(who.id) : undefined;
+    // Someone Crewroom could not place comes in from the lobby.
+    const home: [number, number] = desk ? [desk[0] + 25, desk[1] + 5] : [20, L.h - 26];
+    const homeZone = who ? L.zones.find((z) => z.members.includes(who)) : undefined;
+    // Just outside the doorway, in the corridor.
+    const door = (z: Zone): [number, number] => [z.x + DOOR_X + 1, z.end - 12];
+    const n = target.members.length;
+    // They stand on the rug at the free desk place; in a full room, just inside the door.
+    const spot: [number, number] =
+      n === 0 ? [target.x + 25, target.y + 14]
+      : n % target.cols !== 0 ? [target.x + (n % target.cols) * CELL_W + 25, target.y + Math.floor(n / target.cols) * CELL_H + 16]
+      : [target.x + DOOR_X + 1, target.end - 30];
+    const pts: [number, number][] = [home];
+    if (homeZone?.room) pts.push(door(homeZone));
+    // Along the corridor first, then across to the other door.
+    const d0 = pts[pts.length - 1]!, d1 = door(target);
+    if (homeZone?.room && d0[1] !== d1[1]) pts.push([d1[0], d0[1]]);
+    pts.push(d1, spot);
+    const lens = pts.slice(1).map((p, j) => Math.hypot(p[0] - pts[j]![0], p[1] - pts[j]![1]));
+    const total = lens.reduce((a, b) => a + b, 0) || 1;
+    const along = (k: number): [number, number] => {
+      const e = Math.min(1, Math.max(0, k));
+      let d = e * e * (3 - 2 * e) * total;
+      for (let j = 0; j < lens.length; j++) {
+        if (d <= lens[j]! || j === lens.length - 1) {
+          const f = lens[j]! ? Math.min(1, d / lens[j]!) : 1;
+          return [pts[j]![0] + (pts[j + 1]![0] - pts[j]![0]) * f, pts[j]![1] + (pts[j + 1]![1] - pts[j]![1]) * f];
+        }
+        d -= lens[j]!;
+      }
+      return spot;
+    };
+    const going = t < tr.start + WALK_MS;
+    const there = !going && t < tr.stayUntil;
+    const [fx, fy] = going ? along((t - tr.start) / WALK_MS) : there ? spot : along(1 - (t - tr.stayUntil) / WALK_MS);
+    const x = Math.round(fx), y = Math.round(fy);
+    person(c, x, y, who ? lookFor(who.id, !!who.profile) : visitorLook(), { bob: there ? 0 : Math.floor(t / 130) % 2 });
+    if (who?.profile) badge(c, x, y);
+    if (there) sign(c, tr.reading ? "book" : "magnifier", x + 3, y - 11 - (Math.floor(t / 500) % 2));
+    const name = rooms.find((r) => r.id === tr.room)?.name ?? "";
+    if (going) labels.push({ text: `→ ${name}`, x: x + 7, y: y + 24, maxW: 96 });
+    else if (there && tr.text) labels.push({ text: tr.text, x: x + 7, y: y + 24, maxW: 110 });
+  }
+}
+
+/** `live` is the real office: it shows the rooms and the visits. Without it (a theme preview) the plain two areas are drawn. */
+export function draw(c: Ctx, w: number, h: number, state: OfficeState | undefined, selected: string | undefined, t: number, live = false): DrawResult {
+  const L = layout(w, h, state ? zoneList(state.members, live ? rooms : []) : []);
   const hits: Hit[] = [];
   const labels: Label[] = [];
   room(c, L, t);
-  if (state) zones(c, L, staffList.length, freeList.length);
+  if (state) zones(c, L);
   const seats = breakRoom(c, L);
   const spots = lobby(c, L);
   // The sign sits where the plant stood, so the plant moves out of the corner once the zones are drawn.
@@ -1815,17 +2066,19 @@ export function draw(c: Ctx, w: number, h: number, state: OfficeState | undefine
 
   const sleepers: (() => void)[] = [];
   let seat = 0;
-  // Agents sit in the office, freelancers in the open space.
-  const placed = [...staffList.map((m, i) => ({ m, i, y0: L.officeY })), ...freeList.map((m, i) => ({ m, i, y0: L.openY }))];
-  placed.forEach(({ m, i, y0 }) => {
-    const col = i % L.cols, row = Math.floor(i / L.cols);
-    const x = 6 + col * CELL_W, y = y0 + row * CELL_H;
+  const away = live ? awayNow(t) : new Set<string>();
+  const deskAt = new Map<string, [number, number]>();
+  const placed = L.zones.flatMap((z) => z.members.map((m, i) => ({ m, i, z })));
+  placed.forEach(({ m, i, z }) => {
+    const col = i % z.cols, row = Math.floor(i / z.cols);
+    const x = z.x + col * CELL_W, y = z.y + row * CELL_H;
     const look = lookFor(m.id, !!m.profile);
-    deskCell(c, x, y, m, look, m.id === selected, t);
+    deskAt.set(m.id, [x, y]);
+    deskCell(c, x, y, m, look, m.id === selected, t, away.has(m.id));
     hits.push({ id: m.id, kind: "member", x, y, w: CELL_W, h: 64 });
     const tool = m.profile?.tool;
     labels.push({ text: m.role, x: x + 32, y: y + 62, maxW: CELL_W - 4, ...(tool ? { sub: { text: toolName(tool), color: toolColor(tool) } } : {}) });
-    if (m.activity.presence === "off") {
+    if (m.activity.presence === "off" && !away.has(m.id)) {
       const s = seats[seat++];
       if (!s) return;
       const [sx, sy] = s;
@@ -1869,5 +2122,6 @@ export function draw(c: Ctx, w: number, h: number, state: OfficeState | undefine
     }
     person(c, l.x, l.y + Math.round(p * 34), vlook, { bob: Math.floor(t / 130) % 2 });
   }
+  if (live) walkers(c, L, deskAt, t, labels);
   return { hits, labels };
 }

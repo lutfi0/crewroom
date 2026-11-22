@@ -42,3 +42,6 @@ Thumbs.db
 
 # Signing keys never belong in the repository
 *.key
+
+# Built by the desk scenarios (ui: npm test)
+ui/test/out/
