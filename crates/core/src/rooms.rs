@@ -125,19 +125,37 @@ pub fn seat_member(crew: &Crew, member_id: &str, room: Option<&str>, now: Option
     Ok(next)
 }
 
-/// One trip into a closed room, as it happened: who went, where, what they looked for and what they read.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// One trip, as it happened. Either a look into a closed room (who went, where, what they looked for and
+/// what they read), or a question put to a colleague at their desk (`to`, `ask`), which is written down
+/// twice under one `id`: when the visitor arrives, and when the colleague has answered or could not.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Visit {
     pub at: String,
+    /// Ties the two lines of one question together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// The visiting member; None when the conversation belongs to nobody Crewroom knows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
     /// The visitor's own room; None when they came from the common area.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_room: Option<String>,
-    /// The room that was visited.
+    /// The room that was visited; empty when a colleague in the common area was asked.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub room: String,
+    /// The member who was asked a question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// The question, in the visitor's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<String>,
+    /// How the colleague's answer begins; set on the second line of a question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    /// Why there was no answer; set on the second line of a question that failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
     /// The visitor's conversation (`tool:id`), when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
@@ -284,12 +302,9 @@ mod tests {
                 from: Some("writer".into()),
                 from_room: Some("video".into()),
                 room: "3d-atolye".into(),
-                session: None,
                 query: tidy("  nozzle temperature  "),
-                read: None,
                 found: vec!["codex:a".into()],
-                notes: false,
-                why: None,
+                ..Default::default()
             };
             log_visit(tmp.path(), &v).unwrap();
         }
@@ -298,5 +313,12 @@ mod tests {
         assert_eq!(got.iter().map(|v| v.at.as_str()).collect::<Vec<_>>(), vec!["2026-11-20T10:01:00Z", "2026-11-20T10:02:00Z"]);
         assert_eq!(got[0].query.as_deref(), Some("nozzle temperature"));
         assert_eq!(tidy("   "), None);
+        // A line from a version that knew only looks reads back, and a question keeps its own fields.
+        let old: Visit = serde_json::from_str(r#"{"at":"t","room":"video","query":"x"}"#).unwrap();
+        assert_eq!((old.room.as_str(), old.to, old.id), ("video", None, None));
+        let asked = Visit { at: "t".into(), id: Some("q1".into()), to: Some("admin".into()), ask: tidy("which printer?"), ..Default::default() };
+        let line = serde_json::to_string(&asked).unwrap();
+        assert_eq!(line, r#"{"at":"t","id":"q1","to":"admin","ask":"which printer?"}"#);
+        assert_eq!(serde_json::from_str::<Visit>(&line).unwrap(), asked);
     }
 }

@@ -558,21 +558,38 @@ impl LlmRunner for KimiRunner {
 
 /// Every runner Crewroom knows, in order of preference, limited to the CLIs that are installed.
 pub fn available_runners(installed: &dyn Fn(&str) -> bool, work_dir: &Path) -> Vec<Box<dyn LlmRunner>> {
+    available_runners_within(installed, work_dir, None)
+}
+
+/// Like [`available_runners`], with each tool given at most `timeout_ms` to answer (None: the long default).
+pub fn available_runners_within(installed: &dyn Fn(&str) -> bool, work_dir: &Path, timeout_ms: Option<u64>) -> Vec<Box<dyn LlmRunner>> {
     let mut list: Vec<Box<dyn LlmRunner>> = vec![];
     let wd = work_dir.to_path_buf();
     if installed("claude") {
-        list.push(Box::new(ClaudeCliRunner::new(ClaudeCliOptions { work_dir: wd.clone(), ..Default::default() })));
+        list.push(Box::new(ClaudeCliRunner::new(ClaudeCliOptions { work_dir: wd.clone(), timeout_ms, ..Default::default() })));
     }
     if installed("codex") {
-        list.push(Box::new(CodexExecRunner::new(CodexExecOptions { work_dir: wd.clone(), ..Default::default() })));
+        list.push(Box::new(CodexExecRunner::new(CodexExecOptions { work_dir: wd.clone(), timeout_ms, ..Default::default() })));
     }
     if installed("agy") {
-        list.push(Box::new(AgyRunner::new(CliOptions { work_dir: wd.clone(), ..Default::default() })));
+        list.push(Box::new(AgyRunner::new(CliOptions { work_dir: wd.clone(), timeout_ms, ..Default::default() })));
     }
     if installed("kimi") {
-        list.push(Box::new(KimiRunner::new(CliOptions { work_dir: wd, ..Default::default() })));
+        list.push(Box::new(KimiRunner::new(CliOptions { work_dir: wd, timeout_ms, ..Default::default() })));
     }
     list
+}
+
+/// The runner name (`claude-code`, `codex`, `antigravity`, `kimi`) behind a tool id as the app's "works in"
+/// list or its settings write it, when that tool can answer a prompt without a window.
+pub fn runner_name_of(tool: &str) -> Option<&'static str> {
+    match tool {
+        "claude" | "claude-app" | "claude-code" => Some("claude-code"),
+        "codex" | "chatgpt-app" => Some("codex"),
+        "agy" | "antigravity-app" | "antigravity" => Some("antigravity"),
+        "kimi" | "kimi-app" => Some("kimi"),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

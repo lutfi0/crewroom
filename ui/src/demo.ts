@@ -106,6 +106,10 @@ export function demoApi(): Api {
       };
       setTimeout(() => go("drew", "game", { fromRoom: "writing", query: "harbor crates" }), 2500);
       setTimeout(() => go("sam", "writing", { read: "claude-code:h1" }), 4500);
+      // A question: Riley walks to Jamie's desk, Jamie works on it, and the answer comes half a minute later.
+      const ask = { id: "demo-ask", to: "jamie", ask: "How many crates does the harbor level need?", why: "For the quarterly numbers." };
+      setTimeout(() => go("riley", "game", ask), 6500);
+      setTimeout(() => go("riley", "game", { ...ask, answer: "Twelve wooden crates, in three sizes.", found: ["codex:b1"] }), 22_000);
     },
     onSelect: () => undefined,
   };

@@ -1167,9 +1167,9 @@ const WALL_H = 34;
 const HEAD_H = 26;
 const EMPTY_H = 24;
 
-/** A stretch of the office floor with its own sign: a room, or one of the open areas. */
+/** A stretch of the office floor with its own sign: a room, or the common area. */
 interface Zone {
-  key: string; label: string; star: boolean; walled: boolean; empty: string; members: MemberView[];
+  key: string; label: string; empty: string; members: MemberView[];
   headY: number; y: number; end: number;
   /** Left edge of the first desk, and how many desks stand side by side. */
   x: number; cols: number;
@@ -1195,11 +1195,15 @@ interface Layout { w: number; h: number; officeW: number; cols: number; breakX: 
 
 export interface RoomInfo { id: string; name: string }
 /** One trip into a closed room, ready to be shown: who went, where, and what they looked for. */
-export interface Trek { at: string; from?: string; room: string; text: string; reading: boolean }
+export interface Trek {
+  at: string; from?: string; room: string; text: string; reading: boolean;
+  /** A question put to the colleague `to`. `id` ties its two lines; the second one is `done` and carries the answer. */
+  ask?: boolean; to?: string; id?: string; done?: boolean; failed?: boolean;
+}
 
 let rooms: RoomInfo[] = [];
 
-/** The rooms the person opened. Without any, the office keeps its two areas: agents and freelancers. */
+/** The rooms the person opened. Without any, everyone works on the one open floor. */
 export function setRooms(list: RoomInfo[]): void {
   rooms = list;
 }
@@ -1209,17 +1213,17 @@ function roomIdOf(m: MemberView, known: RoomInfo[]): string | undefined {
   return r && known.some((x) => x.id === r) ? r : undefined;
 }
 
-/** The areas of the floor, top to bottom. With rooms: one walled room each, then the common area. */
+/**
+ * The areas of the floor, top to bottom: one walled room for each room the person opened, then the common
+ * area, the open floor for everyone who sits in no room. Only a room the person opened ever gets walls.
+ */
 function zoneList(members: MemberView[], known: RoomInfo[]): Zone[] {
   const words = ZONE_WORDS[lang];
   const staffFirst = (list: MemberView[]) => [...list.filter((m) => m.profile), ...list.filter((m) => !m.profile)];
-  const z = (key: string, label: string, star: boolean, walled: boolean, empty: string, list: MemberView[], tint = ""): Zone => ({ key, label, star, walled, empty, members: list, headY: 0, y: 0, end: 0, x: 6, cols: 1, room: !!tint, tint, back: false });
-  if (!known.length) {
-    return [z("office", words.office, true, true, words.noStaff, members.filter((m) => m.profile)), z("open", words.open, false, false, words.noFree, members.filter((m) => !m.profile))];
-  }
+  const z = (key: string, label: string, empty: string, list: MemberView[], tint = ""): Zone => ({ key, label, empty, members: list, headY: 0, y: 0, end: 0, x: 6, cols: 1, room: !!tint, tint, back: false });
   return [
-    ...known.map((r, i) => z(`room:${r.id}`, r.name.toLocaleUpperCase(lang).slice(0, 18), false, true, words.emptyRoom, staffFirst(members.filter((m) => roomIdOf(m, known) === r.id)), roomTint(i))),
-    z("common", words.common, false, false, words.nobody, staffFirst(members.filter((m) => !roomIdOf(m, known)))),
+    ...known.map((r, i) => z(`room:${r.id}`, r.name.toLocaleUpperCase(lang).slice(0, 18), words.emptyRoom, staffFirst(members.filter((m) => roomIdOf(m, known) === r.id)), roomTint(i))),
+    z("common", words.common, words.nobody, staffFirst(members.filter((m) => !roomIdOf(m, known)))),
   ];
 }
 
@@ -1705,9 +1709,10 @@ function helper(c: Ctx, x: number, y: number, t: number): void {
   sprite(c, [".ooo.", "osSso", ".ooo.", "oCCCo", "oCCCo", ".o.o."], x, y - b, { o: INK, s: "#f6d5b8", S: "#e8c4a4", C: "#9fd6c9" });
 }
 
-function deskCell(c: Ctx, x: number, y: number, m: MemberView, look: Look, selected: boolean, t: number, away = false): void {
-  // Someone who walked off to another room has left the chair empty until they are back.
-  const pres = away ? "off" : m.activity.presence;
+function deskCell(c: Ctx, x: number, y: number, m: MemberView, look: Look, selected: boolean, t: number, away = false, asked?: "working" | "done"): void {
+  // Someone who walked off to another room has left the chair empty until they are back. Someone a colleague
+  // came to with a question is at the desk working on it, whatever they were doing before.
+  const pres = away ? "off" : (asked ?? m.activity.presence);
   if (selected) {
     const col = Math.floor(t / 400) % 2 ? STATE.select : shade(STATE.select, -0.2);
     px(c, col, x + 1, y, CELL_W - 2, 2);
@@ -1761,7 +1766,7 @@ function deskCell(c: Ctx, x: number, y: number, m: MemberView, look: Look, selec
     const s = traitSigns[id];
     if (s) sign(c, s, x + 52 - i * 9, y + 6 + (Math.floor((t + i * 500) / 700) % 2));
   });
-  plate(c, x + 32, y + 50, m.name, m.activity.presence, staff);
+  plate(c, x + 32, y + 50, m.name, asked ?? m.activity.presence, staff);
 }
 
 // ---------- loading scene ----------
@@ -1840,8 +1845,8 @@ export function sceneHeight(w: number, members: MemberView[]): number {
 }
 
 const ZONE_WORDS = {
-  en: { office: "OFFICE", open: "OPEN SPACE", noStaff: "NO AGENTS YET", noFree: "NO FREELANCERS", common: "COMMON AREA", emptyRoom: "EMPTY ROOM", nobody: "NOBODY HERE" },
-  tr: { office: "OFİS", open: "AÇIK OFİS", noStaff: "HENÜZ AJAN YOK", noFree: "SERBEST ÇALIŞAN YOK", common: "ORTAK ALAN", emptyRoom: "BOŞ ODA", nobody: "KİMSE YOK" },
+  en: { common: "COMMON AREA", emptyRoom: "EMPTY ROOM", nobody: "NOBODY HERE" },
+  tr: { common: "ORTAK ALAN", emptyRoom: "BOŞ ODA", nobody: "KİMSE YOK" },
 };
 
 /** One room: its carpet, four walls with a face to them, an open door at the front and the sign with its name. */
@@ -1914,35 +1919,16 @@ function roomBox(c: Ctx, z: Zone): void {
   }
 }
 
-/** The work areas: walled rooms with a door each, and the open floor with its own carpet. */
+/** The work areas: walled rooms with a door each, and the common area, which is plain open floor with a sign. */
 function zones(c: Ctx, L: Layout): void {
-  const zoneW = L.officeW - 2;
   for (const z of L.zones) {
     if (z.room) {
       roomBox(c, z);
       continue;
     }
-    // Beside rooms the open floor needs no shade: the rooms are the ones that stand out.
-    const plain = L.zones.some((o) => o.room);
-    if (z.walled) {
-      // Left edge, and a partition with a door gap under the room.
-      px(c, INK, 0, z.headY, 2, z.end + 6 - z.headY);
-      const wy = z.end + 3;
-      px(c, INK, 0, wy, 26, 3);
-      px(c, INK, 40, wy, zoneW - 38, 3);
-      px(c, shade(P.wall, 0.1), 0, wy, 26, 1);
-      px(c, shade(P.wall, 0.1), 40, wy, zoneW - 38, 1);
-      px(c, shade(P.floorA, -0.2), 26, wy, 14, 3);
-    } else if (!plain) {
-      // Open floor: slightly darker, so it reads as another area.
-      c.globalAlpha = 0.14;
-      px(c, INK, 0, z.headY, L.officeW, L.h - z.headY);
-      c.globalAlpha = 1;
-    }
-    const w = textWidth(z.label) + (z.star ? 16 : 8);
+    const w = textWidth(z.label) + 8;
     obox(c, 6, z.headY + 2, w, 12, P.sign, { glint: false });
     text(c, z.label, 10, z.headY + 6, P.signText);
-    if (z.star) sprite(c, [".#.", "###", ".#."], 6 + w - 8, z.headY + 6, { "#": "#ffcc33" });
     if (!z.members.length) {
       const ew = textWidth(z.empty) + 8;
       obox(c, 10, z.y + 6, ew, 12, CREAM, { glint: false });
@@ -1953,25 +1939,56 @@ function zones(c: Ctx, L: Layout): void {
 
 // ---------- visits ----------
 
-interface Trip { from?: string; room: string; start: number; stayUntil: number; text: string; reading: boolean }
+/**
+ * One walk across the office. A look goes to a room and stands on its rug; a question (`to`) goes to that
+ * colleague's desk and waits there until the answer is in.
+ */
+interface Trip { from?: string; room: string; start: number; stayUntil: number; text: string; reading: boolean; to?: string; id?: string; answered?: number; failed?: boolean }
 const trips: Trip[] = [];
 /** The newest visit already handled; undefined until the first list arrives, whose history is not replayed. */
 let visitsSeen: string | undefined;
 const WALK_MS = 2600;
 const STAY_MS = 3600;
+/** How long the answer stays on screen before the visitor walks back. */
+const ANSWER_MS = 5200;
+/** A question whose answer never arrives is given up after this long. */
+const ASK_MAX_MS = 5 * 60_000;
 
-/** Visits as the app reports them. Each new one sends its visitor walking to that room and back. */
+/** A question as the app reports it: its first line starts the walk, its second one brings the answer. */
+function setAsk(v: Trek, now: number): void {
+  let trip = trips.find((x) => x.id !== undefined && x.id === v.id);
+  if (!trip) {
+    const free = trips.filter((x) => x.from === v.from).reduce((a, x) => Math.max(a, x.stayUntil + WALK_MS), now);
+    trip = { from: v.from, room: v.room, to: v.to, id: v.id, start: free, stayUntil: free + WALK_MS + ASK_MAX_MS, text: v.text, reading: false };
+    trips.push(trip);
+  }
+  if (!v.done) return;
+  // The answer is shown once the visitor stands at the desk, however early it came.
+  trip.answered = Math.max(now, trip.start + WALK_MS);
+  trip.stayUntil = trip.answered + ANSWER_MS;
+  trip.text = v.text;
+  trip.failed = !!v.failed;
+}
+
+/** Visits as the app reports them. Each new one sends its visitor walking to that room, or that desk, and back. */
 export function setVisits(list: Trek[]): void {
   const newest = list.reduce((a, v) => (v.at > a ? v.at : a), "");
+  const now = performance.now();
   if (visitsSeen === undefined) {
     visitsSeen = newest;
+    // History is not replayed, but a question still waiting for its answer is happening now.
+    const closed = new Set(list.filter((v) => v.ask && v.done).map((v) => v.id));
+    for (const v of list) if (v.ask && !v.done && !closed.has(v.id) && Date.now() - Date.parse(v.at) < ASK_MAX_MS) setAsk(v, now);
     return;
   }
-  const now = performance.now();
   for (const v of list) {
     if (v.at <= visitsSeen) continue;
+    if (v.ask) {
+      setAsk(v, now);
+      continue;
+    }
     // Still in that room: the same trip, they just stay a little longer.
-    const same = trips.find((x) => x.from === v.from && x.room === v.room && now < x.stayUntil);
+    const same = trips.find((x) => !x.to && x.from === v.from && x.room === v.room && now < x.stayUntil);
     if (same) {
       same.stayUntil = Math.max(same.stayUntil, Math.max(now, same.start + WALK_MS) + STAY_MS);
       same.text = v.text;
@@ -1991,7 +2008,39 @@ function awayNow(t: number): Set<string> {
   return out;
 }
 
-/** Draws everyone who is on a visit: out of their own door, into the other room, a look around, and back. */
+/** Colleagues who have a visitor at their desk with a question: at work on it, or done answering. */
+function askedNow(t: number): Map<string, "working" | "done"> {
+  const out = new Map<string, "working" | "done">();
+  for (const tr of trips) {
+    if (!tr.to || t < tr.start + WALK_MS || t >= tr.stayUntil) continue;
+    // Someone asked twice at once keeps working until the last answer is out.
+    const state = tr.answered !== undefined && t >= tr.answered && !tr.failed ? "done" : "working";
+    if (out.get(tr.to) !== "working") out.set(tr.to, state);
+  }
+  return out;
+}
+
+/** What the last drawn frame showed, for tests: where everyone sits and who is walking. */
+export interface SceneProbe {
+  zones: { key: string; label: string; room: boolean; x: number; cols: number; members: string[] }[];
+  walkers: { from?: string; room: string; to?: string; phase: "going" | "there" | "back"; x: number; y: number; text: string; answered: boolean }[];
+  asked: Record<string, string>;
+  /** Scene width, and the top-left corner of each member's desk place, in scene pixels. */
+  w: number;
+  desks: Record<string, [number, number]>;
+  /** Members drawn asleep in the break room, and members whose chair is empty because they are out on a visit. */
+  resting: string[];
+  away: string[];
+}
+let probe: SceneProbe = { zones: [], walkers: [], asked: {}, w: 0, desks: {}, resting: [], away: [] };
+export function sceneProbe(): SceneProbe {
+  return probe;
+}
+
+/**
+ * Draws everyone who is on a visit. A look: out of their own door, into the other room, a look around on the
+ * rug, and back. A question: to the colleague's desk, where they stand beside the colleague until the answer.
+ */
 function walkers(c: Ctx, L: Layout, deskAt: Map<string, [number, number]>, t: number, labels: Label[]): void {
   for (let i = trips.length - 1; i >= 0; i--) {
     const tr = trips[i]!;
@@ -2000,9 +2049,12 @@ function walkers(c: Ctx, L: Layout, deskAt: Map<string, [number, number]>, t: nu
       continue;
     }
     if (t < tr.start) continue;
-    const target = L.zones.find((z) => z.key === `room:${tr.room}`);
-    if (!target) continue;
-    const who = tr.from ? L.zones.flatMap((z) => z.members).find((m) => m.id === tr.from) : undefined;
+    const everyone = L.zones.flatMap((z) => z.members);
+    const host = tr.to ? everyone.find((m) => m.id === tr.to) : undefined;
+    const hostDesk = host ? deskAt.get(host.id) : undefined;
+    const target = host ? L.zones.find((z) => z.members.includes(host)) : L.zones.find((z) => z.key === `room:${tr.room}`);
+    if (!target || (tr.to && !hostDesk)) continue;
+    const who = tr.from ? everyone.find((m) => m.id === tr.from) : undefined;
     const desk = who ? deskAt.get(who.id) : undefined;
     // Someone Crewroom could not place comes in from the lobby.
     const home: [number, number] = desk ? [desk[0] + 25, desk[1] + 5] : [20, L.h - 26];
@@ -2010,17 +2062,24 @@ function walkers(c: Ctx, L: Layout, deskAt: Map<string, [number, number]>, t: nu
     // Just outside the doorway, in the corridor.
     const door = (z: Zone): [number, number] => [z.x + DOOR_X + 1, z.end - 12];
     const n = target.members.length;
-    // They stand on the rug at the free desk place; in a full room, just inside the door.
+    // With a question they stand behind the desk, beside the colleague. For a look they stand on the rug at
+    // the free desk place; in a full room, just inside the door.
     const spot: [number, number] =
-      n === 0 ? [target.x + 25, target.y + 14]
+      hostDesk ? [hostDesk[0] + 42, hostDesk[1] + 5]
+      : n === 0 ? [target.x + 25, target.y + 14]
       : n % target.cols !== 0 ? [target.x + (n % target.cols) * CELL_W + 25, target.y + Math.floor(n / target.cols) * CELL_H + 16]
       : [target.x + DOOR_X + 1, target.end - 30];
     const pts: [number, number][] = [home];
-    if (homeZone?.room) pts.push(door(homeZone));
-    // Along the corridor first, then across to the other door.
-    const d0 = pts[pts.length - 1]!, d1 = door(target);
-    if (homeZone?.room && d0[1] !== d1[1]) pts.push([d1[0], d0[1]]);
-    pts.push(d1, spot);
+    if (homeZone !== target) {
+      if (homeZone?.room) pts.push(door(homeZone));
+      if (target.room) {
+        // Along the corridor first, then across to the other door.
+        const d0 = pts[pts.length - 1]!, d1 = door(target);
+        if (homeZone?.room && d0[1] !== d1[1]) pts.push([d1[0], d0[1]]);
+        pts.push(d1);
+      }
+    }
+    pts.push(spot);
     const lens = pts.slice(1).map((p, j) => Math.hypot(p[0] - pts[j]![0], p[1] - pts[j]![1]));
     const total = lens.reduce((a, b) => a + b, 0) || 1;
     const along = (k: number): [number, number] => {
@@ -2041,6 +2100,15 @@ function walkers(c: Ctx, L: Layout, deskAt: Map<string, [number, number]>, t: nu
     const x = Math.round(fx), y = Math.round(fy);
     person(c, x, y, who ? lookFor(who.id, !!who.profile) : visitorLook(), { bob: there ? 0 : Math.floor(t / 130) % 2 });
     if (who?.profile) badge(c, x, y);
+    const answered = tr.answered !== undefined && t >= tr.answered;
+    probe.walkers.push({ from: tr.from, room: tr.room, to: tr.to, phase: going ? "going" : there ? "there" : "back", x, y, text: tr.text, answered });
+    if (host) {
+      // A question: the visitor asks until the colleague has answered. The answer hangs under the colleague's desk.
+      if (there && !answered) bubble(c, x + 7, y - 12, "?", t);
+      if (going) labels.push({ text: `→ ${host.name}`, x: x + 7, y: y + 24, maxW: 96 });
+      else if (there && tr.text) labels.push({ text: answered ? `${host.name}: ${tr.text}` : `? ${tr.text}`, x: hostDesk![0] + 32, y: hostDesk![1] + 74, maxW: 150 });
+      continue;
+    }
     if (there) sign(c, tr.reading ? "book" : "magnifier", x + 3, y - 11 - (Math.floor(t / 500) % 2));
     const name = rooms.find((r) => r.id === tr.room)?.name ?? "";
     if (going) labels.push({ text: `→ ${name}`, x: x + 7, y: y + 24, maxW: 96 });
@@ -2048,7 +2116,7 @@ function walkers(c: Ctx, L: Layout, deskAt: Map<string, [number, number]>, t: nu
   }
 }
 
-/** `live` is the real office: it shows the rooms and the visits. Without it (a theme preview) the plain two areas are drawn. */
+/** `live` is the real office: it shows the rooms and the visits. Without it (a theme preview) everyone is on the open floor. */
 export function draw(c: Ctx, w: number, h: number, state: OfficeState | undefined, selected: string | undefined, t: number, live = false): DrawResult {
   const L = layout(w, h, state ? zoneList(state.members, live ? rooms : []) : []);
   const hits: Hit[] = [];
@@ -2067,6 +2135,8 @@ export function draw(c: Ctx, w: number, h: number, state: OfficeState | undefine
   const sleepers: (() => void)[] = [];
   let seat = 0;
   const away = live ? awayNow(t) : new Set<string>();
+  const asked = live ? askedNow(t) : new Map<string, "working" | "done">();
+  if (live) probe = { zones: L.zones.map((z) => ({ key: z.key, label: z.label, room: z.room, x: z.x, cols: z.cols, members: z.members.map((m) => m.id) })), walkers: [], asked: Object.fromEntries(asked), w, desks: {}, resting: [], away: [...away] };
   const deskAt = new Map<string, [number, number]>();
   const placed = L.zones.flatMap((z) => z.members.map((m, i) => ({ m, i, z })));
   placed.forEach(({ m, i, z }) => {
@@ -2074,13 +2144,16 @@ export function draw(c: Ctx, w: number, h: number, state: OfficeState | undefine
     const x = z.x + col * CELL_W, y = z.y + row * CELL_H;
     const look = lookFor(m.id, !!m.profile);
     deskAt.set(m.id, [x, y]);
-    deskCell(c, x, y, m, look, m.id === selected, t, away.has(m.id));
+    if (live) probe.desks[m.id] = [x, y];
+    deskCell(c, x, y, m, look, m.id === selected, t, away.has(m.id), asked.get(m.id));
     hits.push({ id: m.id, kind: "member", x, y, w: CELL_W, h: 64 });
     const tool = m.profile?.tool;
     labels.push({ text: m.role, x: x + 32, y: y + 62, maxW: CELL_W - 4, ...(tool ? { sub: { text: toolName(tool), color: toolColor(tool) } } : {}) });
-    if (m.activity.presence === "off" && !away.has(m.id)) {
+    if (m.activity.presence === "off") {
+      // The couch seat stays theirs while they are out on a visit or up answering a question.
       const s = seats[seat++];
-      if (!s) return;
+      if (!s || away.has(m.id) || asked.has(m.id)) return;
+      if (live) probe.resting.push(m.id);
       const [sx, sy] = s;
       const onCouch = seat <= 4;
       sleepers.push(() => {

@@ -14,7 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const SERVER_NAME: &str = "crewroom";
-pub const SERVER_VERSION: &str = "0.3.0";
+pub const SERVER_VERSION: &str = "0.4.0";
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 /// How an AI tool should use Crewroom. Sent to every tool when the server starts, and written into the
 /// person's own instruction file (CLAUDE.md, AGENTS.md) when they connect, so it holds in every tool.
@@ -23,6 +23,7 @@ pub const RULES: &str = "Crewroom keeps the person's AI conversations from all t
 - Stay in that scope. Do not volunteer unrelated things from other jobs, other tools or the person's global memory (other projects, accounts, unrelated agents). Do not mention connected apps, their sign-in state or the tools you have unless the person asks.
 - Look into other conversations only when needed: when the person refers to earlier work, another chat or a decision made before, or when a room mate's earlier work would help with the task at hand, use crew_search (this job and its room by default; everyone only when they mean another job or this one has nothing), then crew_read. Do not load other conversations without such a reason.
 - Another room is closed. When the task needs something from one, call crew_visit: it looks there for you and the person sees the visit. Go only for what the task needs, and say in your answer which room you went to and what you took from it.
+- crew_ask puts one question to a colleague, who really works on it and answers; it takes a few minutes of the person's AI plan and the person watches it. Use it when you need that colleague's judgement or a summary of what they know, or when the person tells you to ask them. For a fact, look it up (crew_search, crew_visit) instead. Say in your answer whom you asked and what they said.
 - When you use something from another conversation, say which one in a few words.
 - Global memory may be used quietly when it helps, but never list or show it unprompted. If you save something to memory, tell the person in one line, and keep facts that belong to one job with that job, not in global memory.";
 
@@ -372,6 +373,11 @@ struct Hit {
 
 /// The best passages for `words` in these members' archived conversations, best first.
 fn search_members(ctx: &Ctx, scope: &[&CrewMember], index: &Index, hidden: &HashSet<String>, words: &[String]) -> Vec<Hit> {
+    search_passages(ctx, scope, index, hidden, words, 600)
+}
+
+/// Like [`search_members`], with each passage `len` characters long.
+fn search_passages(ctx: &Ctx, scope: &[&CrewMember], index: &Index, hidden: &HashSet<String>, words: &[String], len: usize) -> Vec<Hit> {
     let mut hits: Vec<Hit> = vec![];
     for m in scope {
         for r in &m.sessions {
@@ -389,8 +395,8 @@ fn search_members(ctx: &Ctx, scope: &[&CrewMember], index: &Index, hidden: &Hash
             // Show the passage where the most words meet.
             let first = words.iter().find(|w| low.contains(w.as_str())).unwrap();
             let pos = low.find(first.as_str()).map(|b| low[..b].chars().count()).unwrap_or(0);
-            let at = pos.saturating_sub(200);
-            let snippet = char_slice(&body, at, 600).split_whitespace().collect::<Vec<_>>().join(" ");
+            let at = pos.saturating_sub(len / 3);
+            let snippet = char_slice(&body, at, len).split_whitespace().collect::<Vec<_>>().join(" ");
             let text = format!("## [{key}] {} \u{b7} {} \u{b7} {}\n\u{2026}{snippet}\u{2026}", date10(r.started_at.as_deref()), m.name, r.label.as_deref().or(r.title.as_deref()).unwrap_or(""));
             hits.push(Hit { score, key, text });
         }
@@ -524,12 +530,9 @@ pub fn crew_visit(ctx: &Ctx, caller: &Caller, ask: &VisitAsk) -> Result<String> 
         from: me.map(|m| m.id.clone()),
         from_room: mine.map(|r| r.id.clone()),
         room: target.id.clone(),
-        session: own_session(ctx, caller).and_then(|sid| crew.members.iter().flat_map(|m| m.sessions.iter()).find(|r| r.id == sid).map(ref_key)),
-        query: None,
-        read: None,
-        found: vec![],
-        notes: false,
+        session: session_key_of(ctx, caller, &crew),
         why: ask.why.and_then(crate::rooms::tidy),
+        ..Default::default()
     };
     let body = if let Some(want) = want {
         let key = hosts.iter().flat_map(|m| m.sessions.iter()).map(ref_key).find(|k| (k == want || k.ends_with(&format!(":{want}"))) && !hidden.contains(k) && index.contains_key(k));
@@ -560,6 +563,184 @@ pub fn crew_visit(ctx: &Ctx, caller: &Caller, ask: &VisitAsk) -> Result<String> 
     };
     crate::rooms::log_visit(&ctx.data_dir, &visit).map_err(|e| anyhow!("The visit could not be written down, so it did not take place: {e}"))?;
     Ok(format!("Visit to the room \"{}\" recorded: the person sees it in Crewroom. In your answer, say that you went there and what you took.\n\n{body}", target.name))
+}
+
+/// The calling conversation as `tool:id`, when Crewroom knows it.
+fn session_key_of(ctx: &Ctx, caller: &Caller, crew: &Crew) -> Option<String> {
+    let sid = own_session(ctx, caller)?;
+    crew.members.iter().flat_map(|m| m.sessions.iter()).find(|r| r.id == sid).map(ref_key)
+}
+
+pub struct AskMember<'a> {
+    /// The colleague to ask: a crew member's name.
+    pub member: &'a str,
+    pub question: &'a str,
+    pub why: Option<&'a str>,
+    /// True when the caller is itself a colleague answering a question: it cannot pass the question on.
+    pub nested: bool,
+}
+
+/// How long a colleague gets to answer. AI tools give up on a slow tool call well before the runners' own limit.
+pub const ASK_TIMEOUT_MS: u64 = 4 * 60_000;
+/// Set for the AI run that answers a question, so that run cannot ask someone else in turn.
+pub const ASKED_ENV: &str = "CREWROOM_ASKED";
+/// Whether this process was itself started to answer a question. Read once, before this process marks its own children.
+static STARTED_ASKED: once_cell::sync::Lazy<bool> = once_cell::sync::Lazy::new(|| std::env::var_os(ASKED_ENV).is_some());
+
+/// What the colleague is told: who they are, and how to answer.
+fn ask_system(m: &CrewMember, asker: &str) -> String {
+    format!(
+        "You are {name}, a member of the person's crew in Crewroom. Your job: {role}. {asker} came to your desk with a question. \
+Answer as {name}, from what you know: your rules, your notes and the passages of your own earlier conversations given below. \
+Be concrete and short (a few sentences, or a short list). Name the conversation id in [brackets] a fact comes from. \
+When what you were given does not answer the question, say so plainly and say what you do know that is close; never guess or invent. \
+Do not ask a question back: this is a single answer. Put in `sources` the conversation ids you used.",
+        name = m.name,
+        role = m.role
+    )
+}
+
+/// Everything the colleague knows that bears on the question: their brief, the notes kept for them and
+/// their room, the list of their conversations and the passages that match the question.
+fn ask_material(ctx: &Ctx, crew: &Crew, m: &CrewMember, question: &str, index: &Index, hidden: &HashSet<String>) -> (String, Vec<String>) {
+    let mut lines = member_brief(m);
+    if let Some(notes) = crate::archive::read_member_notes(&ctx.data_dir, &m.id) {
+        lines.push(String::new());
+        lines.push("## Notes the person keeps for this job".into());
+        lines.push(notes);
+    }
+    if let Some(notes) = room_of(crew, m).and_then(|r| crate::archive::read_room_notes(&ctx.data_dir, &r.id)) {
+        lines.push(String::new());
+        lines.push("## Notes of your room".into());
+        lines.push(notes);
+    }
+    lines.push(String::new());
+    lines.push("## Your conversations, newest first".into());
+    lines.extend(list_conversations(m, index, hidden).into_iter().take(40));
+    // Someone answering needs more of each conversation than someone skimming search results.
+    let hits = search_passages(ctx, &[m], index, hidden, &terms(question), 2400);
+    let found: Vec<String> = hits.iter().map(|h| h.key.clone()).collect();
+    lines.push(String::new());
+    if hits.is_empty() {
+        lines.push("## Passages from your conversations\nNone of your archived conversations mention the words of the question.".into());
+    } else {
+        lines.push("## Passages from your conversations that match the question".into());
+        lines.extend(hits.into_iter().map(|h| h.text));
+    }
+    (lines.join("\n"), found)
+}
+
+fn ask_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["answer"],
+        "additionalProperties": false,
+        "properties": {
+            "answer": { "type": "string" },
+            "sources": { "type": "array", "items": { "type": "string" } }
+        }
+    })
+}
+
+/// The person's own AI tools that can answer for a colleague, the colleague's own tool first, then the one
+/// chosen in Settings. Fails when the person turned AI help off or none of the tools is installed.
+pub fn ask_runner(data_dir: &Path, member_tool: Option<&str>) -> Result<Box<dyn crate::staff::runner::LlmRunner>> {
+    use crate::staff::runner::{available_runners_within, command_exists, default_work_dir, runner_name_of, FallbackRunner};
+    let settings: Value = fs::read_to_string(data_dir.join("settings.json")).ok().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok()).unwrap_or(Value::Null);
+    if settings.get("aiSource").and_then(Value::as_str) == Some("none") {
+        return Err(anyhow!("The person turned AI help off in Crewroom's settings, so nobody can be asked. crew_search and crew_visit still read the records."));
+    }
+    let mut list = available_runners_within(&|c| command_exists(c), &default_work_dir(data_dir), Some(ASK_TIMEOUT_MS));
+    if list.is_empty() {
+        return Err(anyhow!("None of the AI tools that can answer without a window (Claude Code, Codex, Antigravity, Kimi) is installed, so nobody can be asked."));
+    }
+    let own = member_tool.and_then(runner_name_of);
+    let chosen = settings.get("aiTool").and_then(Value::as_str).and_then(runner_name_of);
+    list.sort_by_key(|r| if Some(r.name()) == own { 0 } else if Some(r.name()) == chosen { 1 } else { 2 });
+    Ok(Box::new(FallbackRunner::new(list)))
+}
+
+/// Walks to a colleague's desk and asks them a question. The colleague really works on it: one of the
+/// person's AI tools runs as that member, with the member's brief, notes and matching conversations, and
+/// its answer comes back. Written down when the visitor arrives and again when the answer is there, so the
+/// person watches it happen. A question that cannot be written down is not asked.
+pub fn crew_ask(ctx: &Ctx, caller: &Caller, ask: &AskMember, runner_for: &dyn Fn(Option<&str>) -> Result<Box<dyn crate::staff::runner::LlmRunner>>) -> Result<String> {
+    use crate::staff::runner::LlmRequest;
+    if ask.nested {
+        return Ok("You are answering a colleague's question yourself right now, so you cannot ask someone else. Answer from what you were given.".into());
+    }
+    let crew = load_crew(&ctx.data_dir)?;
+    if crew.members.is_empty() {
+        return Ok("Crewroom has no crew yet.".into());
+    }
+    let question = ask.question.trim();
+    if question.chars().count() < 3 {
+        return Ok("Say what you want to ask, as one clear question.".into());
+    }
+    let Some(target) = find_member(&crew, Some(ask.member)) else {
+        return Ok(format!("Nobody on the crew is called \"{}\". The crew:\n{}", ask.member, crew.members.iter().map(|m| format!("- {} ({})", m.name, m.role)).collect::<Vec<_>>().join("\n")));
+    };
+    let me = detect_member(&crew, caller, ctx.home.as_deref()).member;
+    if me.map_or(false, |m| m.id == target.id) {
+        return Ok(format!("{} is this conversation's own job: its rules and conversations are already yours (crew_context, crew_search).", target.name));
+    }
+    let runner = match runner_for(target.profile.as_ref().and_then(|p| p.tool.as_deref())) {
+        Ok(r) => r,
+        Err(e) => return Ok(e.to_string()),
+    };
+    let index = load_index(ctx);
+    let hidden = hidden_sessions(&crew);
+    let asker = match me {
+        Some(m) => format!("{} ({}), a colleague,", m.name, m.role),
+        None => "A colleague".to_string(),
+    };
+    let (material, found) = ask_material(ctx, &crew, target, question, &index, &hidden);
+    let now = now_iso();
+    let line = Visit {
+        at: now.clone(),
+        id: Some(format!("q{:x}-{:x}", chrono::Utc::now().timestamp_millis(), std::process::id())),
+        from: me.map(|m| m.id.clone()),
+        from_room: me.and_then(|m| room_of(&crew, m)).map(|r| r.id.clone()),
+        room: room_of(&crew, target).map(|r| r.id.clone()).unwrap_or_default(),
+        to: Some(target.id.clone()),
+        session: session_key_of(ctx, caller, &crew),
+        ask: crate::rooms::tidy(question),
+        why: ask.why.and_then(crate::rooms::tidy),
+        ..Default::default()
+    };
+    crate::rooms::log_visit(&ctx.data_dir, &line).map_err(|e| anyhow!("The question could not be written down, so it was not asked: {e}"))?;
+    let prompt = format!("# The question\n{question}{}\n\n# What you know\n{material}", ask.why.filter(|w| !w.trim().is_empty()).map(|w| format!("\n\nWhy they ask: {}", w.trim())).unwrap_or_default());
+    let got = runner.run_json(&LlmRequest { system: ask_system(target, &asker), prompt, schema: ask_schema() });
+    let answer = got.as_ref().ok().and_then(|v| v.get("answer").and_then(Value::as_str)).map(str::trim).filter(|a| !a.is_empty()).map(str::to_string);
+    let sources: Vec<String> = got
+        .as_ref()
+        .ok()
+        .and_then(|v| v.get("sources").and_then(Value::as_array))
+        .map(|a| a.iter().filter_map(Value::as_str).map(|s| bare_id(s).to_string()).filter(|k| found.contains(k)).collect())
+        .unwrap_or_default();
+    let failed = match (&answer, &got) {
+        (Some(_), _) => None,
+        (None, Err(e)) => Some(e.0.clone()),
+        (None, Ok(_)) => Some("the answer came back empty".to_string()),
+    };
+    // The second line closes the question for the person, whether or not an answer came.
+    let done = Visit { at: now_iso(), answer: answer.as_deref().and_then(crate::rooms::tidy), failed: failed.as_deref().and_then(crate::rooms::tidy), found: sources.clone(), ..line };
+    let _ = crate::rooms::log_visit(&ctx.data_dir, &done);
+    match answer {
+        Some(a) => {
+            let cited = if sources.is_empty() { String::new() } else { format!("\n\nFrom {}'s conversations: {}", target.name, sources.iter().map(|k| format!("[{k}]")).collect::<Vec<_>>().join(", ")) };
+            Ok(format!(
+                "You asked {name}, and the person watched you walk to {name}'s desk in Crewroom. In your answer, say that you asked {name} and what you took from the reply.\n\n## {name} answered\n{a}{cited}",
+                name = target.name
+            ))
+        }
+        None => Ok(format!(
+            "{} could not answer: {}. The person saw the attempt. crew_search{} reads the records instead.",
+            target.name,
+            failed.unwrap_or_default(),
+            if can_reach(&crew, me, target) { "" } else { " does not reach that room; crew_visit" }
+        )),
+    }
 }
 
 /// The tool list as the MCP server reports it.
@@ -616,6 +797,19 @@ pub fn tools() -> Value {
                     "maxChars": { "type": "number" }
                 }
             }
+        },
+        {
+            "name": "crew_ask",
+            "description": "Walks to another crew member's desk and asks them one question. That colleague really works on it: one of the person's AI tools runs as them, with their rules, notes and own conversations, and their answer comes back. It takes up to a few minutes and uses the person's AI plan, and the person watches it happen. Use it when you need that colleague's judgement or a summary of what they know, not for a fact crew_search or crew_visit can look up.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["member", "question"],
+                "properties": {
+                    "member": { "type": "string", "description": "The crew member to ask, by name." },
+                    "question": { "type": "string", "description": "One clear question, with the context the colleague needs to answer it." },
+                    "why": { "type": "string", "description": "One short line the person will see: what this is needed for." }
+                }
+            }
         }
     ])
 }
@@ -655,6 +849,16 @@ pub fn call_tool(ctx: &Ctx, caller: &Caller, name: &str, args: &Value) -> Result
             ctx,
             caller,
             &VisitAsk { room: &str_or_empty(arg("room")), query: opt_str("query"), read: opt_str("read"), why: opt_str("why"), from: opt_str("from").filter(|f| *f == "start"), max_chars: arg("maxChars").and_then(Value::as_f64) },
+        ),
+        "crew_ask" => crew_ask(
+            ctx,
+            caller,
+            &AskMember { member: &str_or_empty(arg("member")), question: &str_or_empty(arg("question")), why: opt_str("why"), nested: *STARTED_ASKED },
+            &|tool| {
+                // The tool that answers starts from this process, so it inherits the mark and cannot ask on.
+                std::env::set_var(ASKED_ENV, "1");
+                ask_runner(&ctx.data_dir, tool)
+            },
         ),
         _ => Err(anyhow!("Unknown tool: {name}")),
     }
@@ -1022,7 +1226,7 @@ mod tests {
         assert_eq!(init["id"], 1);
         assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
         assert_eq!(init["result"]["capabilities"], json!({"tools":{}}));
-        assert_eq!(init["result"]["serverInfo"], json!({"name":"crewroom","version":"0.3.0"}));
+        assert_eq!(init["result"]["serverInfo"], json!({"name":"crewroom","version":"0.4.0"}));
         assert_eq!(init["result"]["instructions"], INSTRUCTIONS);
         let init = call(json!({"jsonrpc":"2.0","id":"x","method":"initialize"})).unwrap();
         assert_eq!(init["id"], "x");
@@ -1032,7 +1236,7 @@ mod tests {
 
         let list = call(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"})).unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["crew_context", "crew_search", "crew_read", "crew_members", "crew_visit"]);
+        assert_eq!(names, ["crew_context", "crew_search", "crew_read", "crew_members", "crew_visit", "crew_ask"]);
         assert_eq!(list["result"]["tools"][1]["inputSchema"]["required"], json!(["query"]));
 
         let ok = call(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"crew_members","arguments":{}}})).unwrap();
@@ -1156,6 +1360,131 @@ mod tests {
         assert!(!t.contains("[codex:b1]"));
         assert_eq!(crew_visit(&f.ctx, &f.caller, &VisitAsk { room: "x", query: Some("menu"), read: None, why: None, from: None, max_chars: None }).unwrap().lines().next().unwrap(), "No room is called \"x\". The rooms:");
         assert!(crate::rooms::recent_visits(&f.ctx.data_dir, 10).is_empty());
+    }
+
+    /// A stand-in for the AI tool that answers as a colleague: it keeps what it was asked and replies as told.
+    struct Colleague {
+        reply: std::result::Result<Value, String>,
+        heard: std::sync::Arc<std::sync::Mutex<Vec<crate::staff::runner::LlmRequest>>>,
+    }
+    impl crate::staff::runner::LlmRunner for Colleague {
+        fn name(&self) -> &str {
+            "fake"
+        }
+        fn run_json(&self, req: &crate::staff::runner::LlmRequest) -> std::result::Result<Value, crate::staff::runner::RunnerError> {
+            self.heard.lock().unwrap().push(req.clone());
+            self.reply.clone().map_err(crate::staff::runner::RunnerError::new)
+        }
+    }
+
+    struct Asked {
+        text: String,
+        heard: Vec<crate::staff::runner::LlmRequest>,
+        tools: Vec<Option<String>>,
+    }
+
+    fn ask(f: &Fixture, who: &Caller, member: &str, question: &str, reply: std::result::Result<Value, &str>) -> Asked {
+        let heard = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let tools = std::sync::Mutex::new(vec![]);
+        let text = crew_ask(&f.ctx, who, &AskMember { member, question, why: Some("for the menu work"), nested: false }, &|tool| {
+            tools.lock().unwrap().push(tool.map(str::to_string));
+            Ok(Box::new(Colleague { reply: reply.clone().map_err(str::to_string), heard: heard.clone() }))
+        })
+        .unwrap();
+        let heard = heard.lock().unwrap().clone();
+        Asked { text, heard, tools: tools.into_inner().unwrap() }
+    }
+
+    #[test]
+    fn asking_a_colleague_runs_them_with_what_they_know_and_is_written_down_twice() {
+        let (f, bo) = with_room();
+        let ada = &f.caller;
+        let seen = || crate::rooms::recent_visits(&f.ctx.data_dir, 10);
+        let r = ask(&f, ada, "Bo", "How are the menu buttons built?", Ok(json!({"answer": "  With one prefab, see [codex:b1].  ", "sources": ["[codex:b1]", "codex:made-up"]})));
+        // The colleague was run once, as Bo, told who asks, and given Bo's own work and nothing of Ada's.
+        assert_eq!(r.heard.len(), 1);
+        assert_eq!(r.tools, vec![None]);
+        let (system, prompt) = (&r.heard[0].system, &r.heard[0].prompt);
+        assert!(system.starts_with("You are Bo, a member of the person's crew in Crewroom. Your job: Game Programmer. Ada (Story Writer), a colleague, came to your desk"), "{system}");
+        assert!(prompt.starts_with("# The question\nHow are the menu buttons built?\n\nWhy they ask: for the menu work\n\n# What you know\n# Bo \u{b7} Game Programmer"), "{prompt}");
+        assert!(prompt.contains("## Passages from your conversations that match the question\n## [codex:b1]") && prompt.contains("- [codex:b1] 2026-10-01"), "{prompt}");
+        assert!(!prompt.contains("claude-code:a1") && !prompt.to_lowercase().contains("paywall"), "{prompt}");
+        assert_eq!(r.heard[0].schema["required"], json!(["answer"]));
+        // The asker gets the answer, with only the sources the colleague was really handed.
+        assert!(r.text.starts_with("You asked Bo, and the person watched you walk to Bo's desk in Crewroom."), "{}", r.text);
+        assert!(r.text.ends_with("## Bo answered\nWith one prefab, see [codex:b1].\n\nFrom Bo's conversations: [codex:b1]"), "{}", r.text);
+        // Two lines under one id: the arrival, then the answer.
+        let log = seen();
+        assert_eq!(log.len(), 2);
+        assert!(log[0].id.is_some() && log[0].id == log[1].id);
+        assert_eq!((log[0].from.as_deref(), log[0].to.as_deref(), log[0].room.as_str(), log[0].from_room.as_deref()), (Some("ada"), Some("bo"), "game-studio", None));
+        assert_eq!((log[0].ask.as_deref(), log[0].why.as_deref(), log[0].answer.as_deref()), (Some("How are the menu buttons built?"), Some("for the menu work"), None));
+        assert_eq!((log[1].answer.as_deref(), log[1].failed.as_deref(), log[1].found.clone()), (Some("With one prefab, see [codex:b1]."), None, vec!["codex:b1".to_string()]));
+        assert_eq!(log[1].ask, log[0].ask);
+
+        // A colleague in the common area is asked the same way; the line names no room. Their own tool goes first.
+        let mut crew = load_crew(&f.ctx.data_dir).unwrap();
+        crew.members.iter_mut().find(|m| m.id == "ada").unwrap().profile.as_mut().unwrap().tool = Some("codex".into());
+        save_crew(&f.ctx.data_dir, &crew).unwrap();
+        let r = ask(&f, &bo, "ada", "Is the paywall copy finished?", Ok(json!({"answer": "Half done."})));
+        assert_eq!(r.tools, vec![Some("codex".to_string())]);
+        assert!(r.heard[0].system.contains("You are Ada") && r.heard[0].system.contains("Bo (Game Programmer), a colleague,"));
+        assert!(r.heard[0].prompt.contains("## Rules (approved by the person)\n- Keep it short") && r.heard[0].prompt.contains("Paywall is half done."));
+        assert!(r.text.ends_with("## Ada answered\nHalf done."), "{}", r.text);
+        let log = seen();
+        assert_eq!((log[2].room.as_str(), log[2].from_room.as_deref(), log[2].to.as_deref()), ("", Some("game-studio"), Some("ada")));
+        // A conversation nobody could place may ask too.
+        let lost = Caller { ppid: 1, cwd: "C:\\nowhere".into(), session: None };
+        let r = ask(&f, &lost, "Bo", "Which menu?", Ok(json!({"answer": "The main one."})));
+        assert!(r.heard[0].system.contains("A colleague came to your desk"));
+        assert_eq!(seen().last().unwrap().from, None);
+    }
+
+    #[test]
+    fn a_question_that_gets_no_answer_is_closed_and_one_that_cannot_be_asked_leaves_no_trace() {
+        let (f, bo) = with_room();
+        let ada = &f.caller;
+        let seen = || crate::rooms::recent_visits(&f.ctx.data_dir, 10);
+        // The tool failed, or answered nothing: the person still sees how it ended.
+        let r = ask(&f, ada, "Bo", "How are the menu buttons built?", Err("codex did not answer within 240 s"));
+        assert_eq!(r.text, "Bo could not answer: codex did not answer within 240 s. The person saw the attempt. crew_search does not reach that room; crew_visit reads the records instead.");
+        let r = ask(&f, &bo, "Ada", "Is the paywall done?", Ok(json!({"answer": "   "})));
+        assert_eq!(r.text, "Ada could not answer: the answer came back empty. The person saw the attempt. crew_search reads the records instead.");
+        let log = seen();
+        assert_eq!(log.len(), 4);
+        assert_eq!((log[1].failed.as_deref(), log[1].answer.as_deref()), (Some("codex did not answer within 240 s"), None));
+        assert_eq!(log[3].failed.as_deref(), Some("the answer came back empty"));
+        // None of these reach the colleague or the log.
+        for (who, member, question, starts) in [
+            (ada, "Zed", "How are the menus built?", "Nobody on the crew is called \"Zed\". The crew:\n- Ada (Story Writer)\n- Bo (Game Programmer)"),
+            (ada, "Ada", "How is the paywall?", "Ada is this conversation's own job"),
+            (ada, "Bo", " ? ", "Say what you want to ask"),
+        ] {
+            let r = ask(&f, who, member, question, Ok(json!({"answer": "x"})));
+            assert!(r.text.starts_with(starts), "{}", r.text);
+            assert!(r.heard.is_empty());
+        }
+        // Someone who is answering a question cannot pass it on.
+        let none = |_: Option<&str>| -> Result<Box<dyn crate::staff::runner::LlmRunner>> { panic!("no tool may be started") };
+        let nested = crew_ask(&f.ctx, ada, &AskMember { member: "Bo", question: "How are the menus built?", why: None, nested: true }, &none).unwrap();
+        assert!(nested.starts_with("You are answering a colleague's question yourself right now"));
+        // With AI help off, or no tool to run, the reason is passed on.
+        let off = crew_ask(&f.ctx, ada, &AskMember { member: "Bo", question: "How are the menus built?", why: None, nested: false }, &|_| Err(anyhow!("No tool."))).unwrap();
+        assert_eq!(off, "No tool.");
+        assert_eq!(seen().len(), 4);
+        fs::write(f.ctx.data_dir.join("settings.json"), r#"{"aiSource":"none","aiTool":"codex"}"#).unwrap();
+        let err = ask_runner(&f.ctx.data_dir, Some("claude")).err().unwrap().to_string();
+        assert!(err.starts_with("The person turned AI help off in Crewroom's settings"), "{err}");
+        // A question that cannot be written down is not asked.
+        fs::remove_file(crate::rooms::visits_file(&f.ctx.data_dir)).unwrap();
+        fs::create_dir_all(crate::rooms::visits_file(&f.ctx.data_dir)).unwrap();
+        let heard = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let h = heard.clone();
+        let err = crew_ask(&f.ctx, ada, &AskMember { member: "Bo", question: "How are the menus built?", why: None, nested: false }, &move |_| Ok(Box::new(Colleague { reply: Ok(json!({"answer": "x"})), heard: h.clone() })))
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("The question could not be written down, so it was not asked"), "{err}");
+        assert!(heard.lock().unwrap().is_empty());
     }
 
     #[test]

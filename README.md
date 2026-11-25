@@ -232,7 +232,7 @@ Settings) and avoids developer words.
 - **Welcome steps:** shows which AI tools and how many conversations were found (nothing is sent),
   sorts them into jobs with your own AI tool or by project folder, then lets you check the crew:
   rename, merge two people, or remove one.
-- **The office:** agents work in the closed office at the top, freelancers share the open space below it, and members with nothing running rest in the break room.
+- **The office:** everyone works on one open floor, the common area, agents first. A room you open is a walled box with its own carpet; the people you seat in it share their work, and an AI that needs something from another room walks there to look it up. An AI can also walk to a colleague's desk and ask them a question: one of your own AI tools then really runs as that colleague, with their rules, notes and conversations, and you watch them work on the answer. Members with nothing running rest in the break room.
 - **The desk:** every conversation in one list, grouped by person. Read one as a chat or carry it on
   in its real terminal; move it to another person from its title, and sort the ones that belong to
   nobody with one button. Someone's card opens over the list, without leaving it.

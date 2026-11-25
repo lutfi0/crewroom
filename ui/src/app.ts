@@ -77,8 +77,14 @@ export interface View {
 
 /** People in one room share their work; a member in none of them is in the common area. */
 export interface Room { id: string; name: string }
-/** One trip an AI made into a room that is not its own. */
-export interface Visit { at: string; from?: string; fromRoom?: string; room: string; session?: string; query?: string; read?: string; found?: string[]; notes?: boolean; why?: string }
+/**
+ * One trip an AI made: a look into a room that is not its own, or a question put to the colleague `to`. A
+ * question comes as two lines with one `id`: the arrival, then the one with `answer` or `failed`.
+ */
+export interface Visit {
+  at: string; from?: string; fromRoom?: string; room?: string; session?: string; query?: string; read?: string; found?: string[]; notes?: boolean; why?: string;
+  id?: string; to?: string; ask?: string; answer?: string; failed?: string;
+}
 
 /** Things that are quietly not working: a tool that cannot be read, a crew file from a newer version, a dead connection. */
 export interface Health {
@@ -926,15 +932,33 @@ function visitWhat(x: Visit): string {
   return `${t("visitSearched", { q: x.query ?? "" })} · ${got || t("visitNothing")}`;
 }
 
-/** The latest trips into closed rooms, newest first. */
+/** A question is closed by its second line; one left open this long got no answer at all. */
+const ASK_OPEN_MS = 5 * 60_000;
+
+/** The latest trips, newest first: looks into closed rooms, and questions put to a colleague (one row each). */
 function visitsHtml(): string {
-  const list = [...(view?.visits ?? [])].reverse().slice(0, 8);
+  const all = view?.visits ?? [];
+  // A question's two lines make one row: the arrival carries the time, the second line how it ended.
+  const closing = new Map(all.filter((x) => x.to && x.id && (x.answer || x.failed)).map((x) => [x.id!, x]));
+  const starts = new Set(all.filter((x) => x.to && x.id && !x.answer && !x.failed).map((x) => x.id!));
+  const list = all.filter((x) => !(x.to && x.id && (x.answer || x.failed) && starts.has(x.id))).reverse().slice(0, 8);
   if (!list.length) return "";
-  const room = (id: string) => roomsNow().find((r) => r.id === id)?.name ?? id;
+  const room = (id?: string) => roomsNow().find((r) => r.id === id)?.name ?? id ?? "";
+  const person = (id?: string) => {
+    const who = memberById(id);
+    return who ? `<button class="link strong" data-person="${esc(who.id)}">${esc(who.name)}</button>` : `<b>${esc(t("visitStranger"))}</b>`;
+  };
   return `<h3>${esc(t("visitsTitle"))}</h3><p class="small muted">${esc(t("visitsWhy"))}</p><ul class="items">${list.map((x) => {
-    const who = memberById(x.from);
-    return `<li><span class="grow">${who ? `<button class="link strong" data-person="${esc(who.id)}">${esc(who.name)}</button>` : `<b>${esc(t("visitStranger"))}</b>`} → ${esc(room(x.room))}<br/>
-      <span class="small muted">${esc(time(x.at))} · ${esc(visitWhat(x))}</span>${x.why ? `<br/><span class="small">${esc(x.why)}</span>` : ""}</span></li>`;
+    const why = x.why ? `<br/><span class="small">${esc(x.why)}</span>` : "";
+    if (x.to) {
+      const end = x.answer || x.failed ? x : closing.get(x.id ?? "");
+      const waiting = !end && Date.now() - Date.parse(x.at) < ASK_OPEN_MS;
+      const how = end?.answer ? t("askAnswered", { a: end.answer }) : end?.failed ? t("askFailed", { why: end.failed }) : waiting ? t("askWaiting") : t("askNoAnswer");
+      return `<li class="asked" data-ask="${esc(x.id ?? "")}"><span class="grow">${person(x.from)} → ${person(x.to)} <span class="tag">${esc(t("askTag"))}</span><br/>
+        <span class="small muted">${esc(time(x.at))} · ${esc(t("askAsked", { q: x.ask ?? "" }))}</span><br/><span class="small ${end?.answer ? "" : "muted"}">${esc(how)}</span>${why}</span></li>`;
+    }
+    return `<li><span class="grow">${person(x.from)} → ${esc(room(x.room))}<br/>
+      <span class="small muted">${esc(time(x.at))} · ${esc(visitWhat(x))}</span>${why}</span></li>`;
   }).join("")}</ul>`;
 }
 
@@ -1761,7 +1785,13 @@ function apply(v: View): void {
   view = v;
   setAgentInfo(Object.fromEntries((v.traits ?? []).map((x) => [x.id, x.sign])), v.toolNames ?? {});
   setRooms(v.rooms ?? []);
-  setVisits((v.visits ?? []).map((x) => ({ at: x.at, from: x.from, room: x.room, text: x.read ? (chatTitle(x.read) ?? "") : x.query ? `"${x.query}"` : "", reading: !!x.read })));
+  setVisits(
+    (v.visits ?? []).map((x) =>
+      x.to
+        ? { at: x.at, from: x.from, room: x.room ?? "", to: x.to, id: x.id, ask: true, done: !!(x.answer || x.failed), failed: !!x.failed, reading: false, text: x.answer ?? (x.failed ? t("askFailedShort") : (x.ask ?? "")) }
+        : { at: x.at, from: x.from, room: x.room ?? "", text: x.read ? (chatTitle(x.read) ?? "") : x.query ? `"${x.query}"` : "", reading: !!x.read },
+    ),
+  );
   if (seating(v) !== before) resize();
   render();
   desk.update();
