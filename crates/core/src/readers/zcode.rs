@@ -420,7 +420,7 @@ mod tests {
         let default = format!("{home_text}\\.zcode\\workspace\\default");
         let sessions = [
             // A project folder the person picked.
-            ("s_proj", "D:\\MindScript".to_string(), None::<i64>),
+            ("s_proj", "D:\\Projects\\Notebook".to_string(), None::<i64>),
             // The shared scratch workspace, where the agent made a folder for the job.
             ("s_made", default.clone(), None),
             // The shared scratch workspace, nothing more.
@@ -440,8 +440,8 @@ mod tests {
         let made = format!("{default}\\MacVncViewer");
         let msgs = [
             ("m1", "s_proj", r#"{"role":"user"}"#.to_string()),
-            ("m2", "s_proj", answer("D:\\MindScript", 1000, 50, 900)),
-            ("m3", "s_proj", answer("D:\\MindScript\\release", 2000, 10, 1900)),
+            ("m2", "s_proj", answer("D:\\Projects\\Notebook", 1000, 50, 900)),
+            ("m3", "s_proj", answer("D:\\Projects\\Notebook\\release", 2000, 10, 1900)),
             ("m4", "s_made", answer(&default, 10, 1, 0)),
             ("m5", "s_made", answer(&made, 10, 1, 0)),
             ("m6", "s_made", answer(&format!("{made}\\tests"), 10, 1, 0)),
@@ -511,8 +511,8 @@ mod tests {
         // A deleted session is not listed.
         assert_eq!(sessions.len(), 4);
         // The project stays the project, whatever folder below it the agent stood in.
-        assert_eq!(of("s_proj").cwd.as_deref(), Some("D:\\MindScript"));
-        assert_eq!(of("s_proj").workspace_roots, vec!["D:\\MindScript".to_string()]);
+        assert_eq!(of("s_proj").cwd.as_deref(), Some("D:\\Projects\\Notebook"));
+        assert_eq!(of("s_proj").workspace_roots, vec!["D:\\Projects\\Notebook".to_string()]);
         // Two of three answers came from the folder made inside the scratch workspace.
         let made = format!("{home}\\.zcode\\workspace\\default\\MacVncViewer");
         assert_eq!(of("s_made").cwd.as_deref(), Some(made.as_str()));

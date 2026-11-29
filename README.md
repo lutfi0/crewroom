@@ -329,6 +329,9 @@ cargo test --workspace
 Set `CREWROOM_HOME` to a temporary folder to try the app without touching your real `~/.crewroom`.
 `CREWROOM_DEBUG_VIEW=<file>` makes the app write its latest view as JSON, for debugging.
 
+Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems
+privately as described in [SECURITY.md](SECURITY.md).
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
