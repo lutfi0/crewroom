@@ -4,7 +4,7 @@
 //! Nothing else writes to Crewroom or to the tools.
 use crate::archive::{archive_dir, fold_text, tool_name, IndexEntry};
 use crate::paths::home_dir;
-use crate::rooms::{can_reach, closed_rooms, mates, reach, room_of, Room, Visit};
+use crate::rooms::{can_reach, closed_rooms, locked_out, mates, reach, room_of, Room, Visit};
 use crate::staff::crew::{hidden_sessions, now_iso, ref_key, Crew, CrewMember};
 use crate::store::load_crew;
 use anyhow::{anyhow, Result};
@@ -234,6 +234,9 @@ pub fn crew_context(ctx: &Ctx, caller: &Caller, member: Option<&str>) -> Result<
     if let Some(room) = room_of(&crew, m) {
         lines.push(String::new());
         lines.push(format!("## Their room \u{b7} {}", room.name));
+        if room.locked {
+            lines.push("The room is locked: nobody outside it can look in or ask anyone here.".into());
+        }
         let others: Vec<&CrewMember> = mates(&crew, &room.id).into_iter().filter(|x| x.id != m.id).collect();
         if others.is_empty() {
             lines.push(format!("{} is alone in this room for now.", m.name));
@@ -266,6 +269,9 @@ pub fn crew_context(ctx: &Ctx, caller: &Caller, member: Option<&str>) -> Result<
         lines.push("## Other rooms (closed)".into());
         lines.extend(closed.iter().map(|r| room_line(&crew, r)));
         lines.push("Their work is not in crew_search. When the task needs something from one, crew_visit looks there; the person sees every visit.".into());
+        if closed.iter().any(|r| r.locked) {
+            lines.push("A locked room cannot be visited and nobody in it can be asked.".into());
+        }
     }
     Ok(lines.join("\n"))
 }
@@ -277,25 +283,45 @@ fn own_session(ctx: &Ctx, caller: &Caller) -> Option<String> {
 }
 
 fn room_line(crew: &Crew, room: &Room) -> String {
+    if room.locked {
+        return format!("- {}: locked", room.name);
+    }
     let who: Vec<String> = mates(crew, &room.id).into_iter().map(|m| format!("{} ({})", m.name, m.role)).collect();
     format!("- {}: {}", room.name, if who.is_empty() { "empty".to_string() } else { who.join(", ") })
 }
 
 /// What a conversation is told when it reaches for a member behind a closed door.
 fn closed_text(target: &CrewMember, room: &Room) -> String {
+    if room.locked {
+        return locked_text(target, room);
+    }
     format!(
         "{} works in the room \"{}\", which is closed to this conversation. To look something up there, call crew_visit with room \"{}\" and what you are looking for; the person sees the visit.",
         target.name, room.name, room.name
     )
 }
 
+/// What a conversation is told when it reaches for a member in a locked room that is not its own.
+fn locked_text(target: &CrewMember, room: &Room) -> String {
+    format!(
+        "{} works in the room \"{}\", which is locked: only the people in it can see its work. Crewroom does not look in there or ask anyone in it for this conversation. If the task needs something from it, tell the person.",
+        target.name, room.name
+    )
+}
+
 /// One line naming the rooms a search did not look into, or nothing when there are none.
 fn closed_note(crew: &Crew, who: Option<&CrewMember>) -> String {
     let closed = closed_rooms(crew, who);
-    if closed.is_empty() {
-        return String::new();
+    let names = |locked: bool| closed.iter().filter(|r| r.locked == locked).map(|r| r.name.as_str()).collect::<Vec<_>>().join(", ");
+    let (open, shut) = (names(false), names(true));
+    let mut out = String::new();
+    if !open.is_empty() {
+        out.push_str(&format!("\n\nNot searched, closed rooms: {open}. crew_visit looks there."));
     }
-    format!("\n\nNot searched, closed rooms: {}. crew_visit looks there.", closed.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", "))
+    if !shut.is_empty() {
+        out.push_str(&format!("{}Not searched, locked rooms (nobody outside can look in): {shut}.", if open.is_empty() { "\n\n" } else { " " }));
+    }
+    out
 }
 
 /// What a tool's start-up hook puts in front of a new conversation: the same context `crew_context` gives,
@@ -345,7 +371,13 @@ pub fn crew_members(ctx: &Ctx, caller: &Caller) -> Result<String> {
     let mine = detect_member(&crew, caller, ctx.home.as_deref()).member.and_then(|m| room_of(&crew, m)).map(|r| r.id.clone());
     let mut out: Vec<String> = vec![];
     for room in &crew.rooms {
-        let door = if mine.as_deref() == Some(room.id.as_str()) { "this conversation's room" } else { "closed: crew_visit" };
+        let own = mine.as_deref() == Some(room.id.as_str());
+        if room.locked && !own {
+            // Who works in a locked room is theirs to know too.
+            out.push(format!("## Room \u{b7} {} (locked: private to the people in it)", room.name));
+            continue;
+        }
+        let door = if own { "this conversation's room" } else { "closed: crew_visit" };
         out.push(format!("## Room \u{b7} {} ({door})", room.name));
         out.extend(mates(&crew, &room.id).into_iter().map(member_line));
     }
@@ -478,6 +510,9 @@ pub fn crew_read(ctx: &Ctx, caller: &Caller, id: &str, from: Option<&str>, max_c
     let me = detect_member(&crew, caller, ctx.home.as_deref()).member;
     if let Some(owner) = crew.members.iter().find(|m| m.sessions.iter().any(|r| ref_key(r) == key)) {
         if let Some(room) = room_of(&crew, owner).filter(|_| !can_reach(&crew, me, owner)) {
+            if room.locked {
+                return Ok(locked_text(owner, room));
+            }
             return Ok(format!("{} To read this one, pass `read` \"{key}\" to crew_visit.", closed_text(owner, room)));
         }
     }
@@ -519,6 +554,10 @@ pub fn crew_visit(ctx: &Ctx, caller: &Caller, ask: &VisitAsk) -> Result<String> 
     let mine = me.and_then(|m| room_of(&crew, m));
     if mine.map_or(false, |r| r.id == target.id) {
         return Ok(format!("\"{}\" is this conversation's own room: crew_search already covers it.", target.name));
+    }
+    if target.locked {
+        // Not a visit: nothing is looked at, so nothing is written down.
+        return Ok(format!("The room \"{}\" is locked: only the people in it can see its work, so Crewroom does not look in there. If the task needs something from it, tell the person.", target.name));
     }
     let index = load_index(ctx);
     let hidden = hidden_sessions(&crew);
@@ -684,6 +723,10 @@ pub fn crew_ask(ctx: &Ctx, caller: &Caller, ask: &AskMember, runner_for: &dyn Fn
     if me.map_or(false, |m| m.id == target.id) {
         return Ok(format!("{} is this conversation's own job: its rules and conversations are already yours (crew_context, crew_search).", target.name));
     }
+    if let Some(room) = locked_out(&crew, me, target) {
+        // Their answer would come from the room's work, so the question is not put at all.
+        return Ok(locked_text(target, room));
+    }
     let runner = match runner_for(target.profile.as_ref().and_then(|p| p.tool.as_deref())) {
         Ok(r) => r,
         Err(e) => return Ok(e.to_string()),
@@ -784,7 +827,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "crew_visit",
-            "description": "Goes to another room, which is closed to this conversation, and looks something up there: searches that room's conversations and notes, or reads one of its conversations. Every visit is recorded and shown to the person. Use it only when the task needs what that room knows.",
+            "description": "Goes to another room, which is closed to this conversation, and looks something up there: searches that room's conversations and notes, or reads one of its conversations. Every visit is recorded and shown to the person. Use it only when the task needs what that room knows. A locked room cannot be visited.",
             "inputSchema": {
                 "type": "object",
                 "required": ["room"],
@@ -1300,6 +1343,44 @@ mod tests {
         let listed = crew_members(&f.ctx, ada).unwrap();
         assert!(listed.starts_with("## Room \u{b7} Game Studio (closed: crew_visit)\n- Bo") && listed.contains("## Common area (open to everyone)\n- Ada"), "{listed}");
         assert!(crew_members(&f.ctx, &bo).unwrap().starts_with("## Room \u{b7} Game Studio (this conversation's room)"));
+    }
+
+    #[test]
+    fn a_locked_room_cannot_be_visited_or_asked_and_leaves_no_trace() {
+        let (f, bo) = with_room();
+        let ada = &f.caller;
+        let crew = load_crew(&f.ctx.data_dir).unwrap();
+        save_crew(&f.ctx.data_dir, &crate::rooms::lock_room(&crew, "game-studio", true, None).unwrap()).unwrap();
+        let locked = "Bo works in the room \"Game Studio\", which is locked: only the people in it can see its work.";
+        let lost = Caller { ppid: 1, cwd: "C:\\nowhere".into(), session: None };
+        for who in [ada, &lost] {
+            // No visit by the room's name, by a member's name, or to read a conversation whose id is known.
+            for (room, query, read) in [("Game Studio", Some("menu"), None), ("Bo", Some("menu"), None), ("game studio", None, Some("codex:b1"))] {
+                let t = visit(&f, who, room, query, read);
+                assert!(t.starts_with("The room \"Game Studio\" is locked") && !t.contains("Menu"), "{t}");
+            }
+            // No question: the colleague is never run.
+            let r = ask(&f, who, "Bo", "How are the menu buttons built?", Ok(json!({"answer": "With one prefab."})));
+            assert!(r.text.starts_with(locked) && r.heard.is_empty() && r.tools.is_empty(), "{}", r.text);
+            // Searching, reading and naming the member all stop at the lock.
+            assert!(crew_search(&f.ctx, who, "menu", Some("bo"), false).unwrap().starts_with(locked));
+            assert_eq!(crew_read(&f.ctx, who, "codex:b1", None, None).unwrap(), format!("{locked} Crewroom does not look in there or ask anyone in it for this conversation. If the task needs something from it, tell the person."));
+            assert!(crew_context(&f.ctx, who, Some("bo")).unwrap().starts_with(locked));
+        }
+        assert!(crate::rooms::recent_visits(&f.ctx.data_dir, 10).is_empty());
+        // Outside, the room shows as locked, without who works there.
+        let ctx = crew_context(&f.ctx, ada, None).unwrap();
+        assert!(ctx.contains("## Other rooms (closed)\n- Game Studio: locked\n") && ctx.ends_with("A locked room cannot be visited and nobody in it can be asked.") && !ctx.contains("Bo"), "{ctx}");
+        let listed = crew_members(&f.ctx, ada).unwrap();
+        assert!(listed.starts_with("## Room \u{b7} Game Studio (locked: private to the people in it)\n## Common area") && !listed.contains("Bo"), "{listed}");
+        assert!(crew_search(&f.ctx, ada, "menu", None, true).unwrap().ends_with("\n\nNot searched, locked rooms (nobody outside can look in): Game Studio."));
+        // Inside, nothing changes, and the room knows it is locked.
+        assert!(crew_search(&f.ctx, &bo, "menu", None, false).unwrap().starts_with("## [codex:b1]"));
+        assert!(crew_context(&f.ctx, &bo, None).unwrap().contains("## Their room \u{b7} Game Studio\nThe room is locked: nobody outside it can look in or ask anyone here.\n"));
+        assert!(crew_members(&f.ctx, &bo).unwrap().starts_with("## Room \u{b7} Game Studio (this conversation's room)\n- Bo"));
+        // From inside, the common area can still be asked.
+        let r = ask(&f, &bo, "Ada", "Is the paywall copy finished?", Ok(json!({"answer": "Half done."})));
+        assert!(r.text.ends_with("## Ada answered\nHalf done."), "{}", r.text);
     }
 
     #[test]

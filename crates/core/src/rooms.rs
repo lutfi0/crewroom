@@ -1,6 +1,7 @@
 //! Rooms: crew members who share their work. Inside a room everyone reaches everyone's conversations;
 //! a member in no room stands in the common area, which is open to all. Another room is closed: going
 //! there is a visit, and every visit is written down so the person sees who went where and what they read.
+//! A locked room has no visits at all: nobody outside it can look in or ask anyone in it.
 use crate::redact::{redact, RedactOpts};
 use crate::staff::crew::{now_iso, Crew, CrewMember};
 use crate::staff::staffing::slug;
@@ -18,6 +19,9 @@ pub struct Room {
     pub name: String,
     #[serde(default)]
     pub created_at: String,
+    /// Private to the people in it: no visits and no questions from outside.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -81,7 +85,7 @@ pub fn add_room(crew: &Crew, name: &str, now: Option<&str>) -> Result<(Crew, Str
         i += 1;
     }
     let mut next = crew.clone();
-    next.rooms.push(Room { id: id.clone(), name, created_at: now.clone(), extra: Map::new() });
+    next.rooms.push(Room { id: id.clone(), name, created_at: now.clone(), locked: false, extra: Map::new() });
     next.updated_at = now;
     Ok((next, id))
 }
@@ -93,6 +97,20 @@ pub fn rename_room(crew: &Crew, id: &str, name: &str, now: Option<&str>) -> Resu
     room.name = name;
     next.updated_at = now.map(str::to_string).unwrap_or_else(now_iso);
     Ok(next)
+}
+
+/// Locks a room, so nobody outside it can look in or ask anyone in it, or opens it again for visits.
+pub fn lock_room(crew: &Crew, id: &str, locked: bool, now: Option<&str>) -> Result<Crew> {
+    let mut next = crew.clone();
+    let room = next.rooms.iter_mut().find(|r| r.id == id).ok_or_else(|| anyhow!("Unknown room."))?;
+    room.locked = locked;
+    next.updated_at = now.map(str::to_string).unwrap_or_else(now_iso);
+    Ok(next)
+}
+
+/// The locked room `target` works in, when `who` is not in it too: then nothing of `target`'s is reachable.
+pub fn locked_out<'a>(crew: &'a Crew, who: Option<&CrewMember>, target: &CrewMember) -> Option<&'a Room> {
+    room_of(crew, target).filter(|r| r.locked && !can_reach(crew, who, target))
 }
 
 /// Closes a room. Its members go back to the common area; the room's notes file is left where it is.
@@ -270,6 +288,25 @@ mod tests {
         assert!(by(&c, "printer").room_id().is_none());
         let c = seat_member(&c, "writer", None, None).unwrap();
         assert!(room_of(&c, by(&c, "writer")).is_none());
+    }
+
+    #[test]
+    fn a_locked_room_shuts_out_everyone_but_its_own_people_and_opens_again() {
+        let c = lock_room(&crew(), "3d-atolye", true, Some("t")).unwrap();
+        assert!(c.rooms[0].locked && !c.rooms[1].locked);
+        assert!(locked_out(&c, Some(by(&c, "admin")), by(&c, "printer")).is_some());
+        assert!(locked_out(&c, Some(by(&c, "writer")), by(&c, "printer")).is_some());
+        assert!(locked_out(&c, None, by(&c, "printer")).is_some());
+        assert!(locked_out(&c, Some(by(&c, "blender")), by(&c, "printer")).is_none());
+        // Only the locked room: the other room and the common area are as before.
+        assert!(locked_out(&c, Some(by(&c, "admin")), by(&c, "writer")).is_none());
+        assert!(locked_out(&c, Some(by(&c, "printer")), by(&c, "admin")).is_none());
+        let v = serde_json::to_value(&c).unwrap();
+        assert_eq!(v["rooms"][0]["locked"], true);
+        assert!(v["rooms"][1].get("locked").is_none());
+        let c = lock_room(&c, "3d-atolye", false, None).unwrap();
+        assert!(locked_out(&c, Some(by(&c, "admin")), by(&c, "printer")).is_none());
+        assert!(lock_room(&c, "nowhere", true, None).is_err());
     }
 
     #[test]

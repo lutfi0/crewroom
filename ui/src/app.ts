@@ -76,7 +76,7 @@ export interface View {
 }
 
 /** People in one room share their work; a member in none of them is in the common area. */
-export interface Room { id: string; name: string }
+export interface Room { id: string; name: string; locked?: boolean }
 /**
  * One trip an AI made: a look into a room that is not its own, or a question put to the colleague `to`. A
  * question comes as two lines with one `id`: the arrival, then the one with `answer` or `failed`.
@@ -142,6 +142,7 @@ export interface Api {
   addRoom: Fn<[string], { roomId: string }>;
   renameRoom: Fn<[string, string]>;
   removeRoom: Fn<[string]>;
+  lockRoom: Fn<[string, boolean]>;
   seatMember: Fn<[string, string?]>;
   roomNotes: Fn<[string]>;
   setSettings: Fn<[Partial<Settings>]>;
@@ -915,8 +916,9 @@ function roomsHtml(): string {
       return `<li><span class="grow"><input id="roomRename" type="text" maxlength="40" value="${esc(r.name)}"/></span>
         <button class="btn small secondary" data-act="roomSave" data-room="${esc(r.id)}">${esc(t("save"))}</button><button class="link" data-act="roomCancel">${esc(t("roomCancel"))}</button></li>`;
     }
-    return `<li><span class="room-chip" style="background:${roomTint(i)}"></span><span class="grow"><b>${esc(r.name)}</b><br/><span class="small muted">${esc(who.length ? who.join(", ") : t("roomEmpty"))}</span></span>
+    return `<li><span class="room-chip" style="background:${roomTint(i)}"></span><span class="grow"><b>${esc(r.name)}</b>${r.locked ? ` <span class="tag" title="${esc(t("roomLockedHint"))}">${esc(t("roomLocked"))}</span>` : ""}<br/><span class="small muted">${esc(who.length ? who.join(", ") : t("roomEmpty"))}</span></span>
       <span class="col"><button class="link" data-act="roomNotes" data-room="${esc(r.id)}" title="${esc(t("roomNotesHint"))}">${esc(t("roomNotes"))}</button>
+      <button class="link" data-act="roomLock" data-room="${esc(r.id)}" title="${esc(t(r.locked ? "roomUnlockHint" : "roomLockHint"))}">${esc(t(r.locked ? "roomUnlock" : "roomLock"))}</button>
       <button class="link" data-act="roomEdit" data-room="${esc(r.id)}">${esc(t("roomRename"))}</button>
       <button class="link danger" data-act="roomRemove" data-room="${esc(r.id)}">${esc(t("roomClose"))}</button></span></li>`;
   });
@@ -1662,6 +1664,11 @@ function panelClick(e: MouseEvent): void {
     case "roomRemove": {
       const room = roomsNow().find((r) => r.id === el.dataset.room);
       if (room) void ask(t("roomCloseConfirm", { name: room.name }), t("roomClose")).then((ok) => ok && act(() => api.removeRoom(room.id)));
+      return;
+    }
+    case "roomLock": {
+      const room = roomsNow().find((r) => r.id === el.dataset.room);
+      if (room) void act(() => api.lockRoom(room.id, !room.locked)).then((r) => r !== undefined && toast(t(room.locked ? "roomUnlocked" : "roomLockedNow", { name: room.name })));
       return;
     }
     case "roomNotes":

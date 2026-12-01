@@ -50,6 +50,7 @@ const api = {
   addRoom: call("room_add", ["name"]),
   renameRoom: call("room_rename", ["id", "name"]),
   removeRoom: call("room_remove", ["id"]),
+  lockRoom: call("room_lock", ["id", "locked"]),
   seatMember: call("member_seat", ["id", "room"]),
   roomNotes: call("room_notes", ["id"]),
   suggestTool: call("member_suggest_tool", ["id"]),

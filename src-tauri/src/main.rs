@@ -186,6 +186,7 @@ fn main() {
             commands::room_add,
             commands::room_rename,
             commands::room_remove,
+            commands::room_lock,
             commands::member_seat,
             commands::room_notes,
             commands::member_set_persona,

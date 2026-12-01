@@ -1450,6 +1450,17 @@ pub async fn room_rename(app: AppHandle, id: String, name: String) -> CmdResult 
     .await
 }
 
+/// Locks a room, so nobody outside it can look in or ask anyone in it, or opens it again for visits.
+#[tauri::command]
+pub async fn room_lock(app: AppHandle, id: String, locked: bool) -> CmdResult {
+    run(app, move |app| {
+        let crew = st(app).lock().crew.clone();
+        set_crew(app, crewroom_core::rooms::lock_room(&crew, &id, locked, None).map_err(es)?)?;
+        Ok(Value::Null)
+    })
+    .await
+}
+
 /// Closes a room; its members go back to the common area.
 #[tauri::command]
 pub async fn room_remove(app: AppHandle, id: String) -> CmdResult {

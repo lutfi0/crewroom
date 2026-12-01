@@ -1175,6 +1175,8 @@ interface Zone {
   x: number; cols: number;
   /** A room the person opened: a box of its own with four walls, a door and a carpet in `tint`. */
   room: boolean; tint: string;
+  /** A locked room: its door is shut and its sign carries a padlock. */
+  locked: boolean;
   /** Whether the room has a wall of its own behind it; the first row leans on the building's wall. */
   back: boolean;
 }
@@ -1193,7 +1195,7 @@ const DOOR_X = 18;
 const DOOR_W = 16;
 interface Layout { w: number; h: number; officeW: number; cols: number; breakX: number; zones: Zone[]; end: number }
 
-export interface RoomInfo { id: string; name: string }
+export interface RoomInfo { id: string; name: string; locked?: boolean }
 /** One trip into a closed room, ready to be shown: who went, where, and what they looked for. */
 export interface Trek {
   at: string; from?: string; room: string; text: string; reading: boolean;
@@ -1220,9 +1222,9 @@ function roomIdOf(m: MemberView, known: RoomInfo[]): string | undefined {
 function zoneList(members: MemberView[], known: RoomInfo[]): Zone[] {
   const words = ZONE_WORDS[lang];
   const staffFirst = (list: MemberView[]) => [...list.filter((m) => m.profile), ...list.filter((m) => !m.profile)];
-  const z = (key: string, label: string, empty: string, list: MemberView[], tint = ""): Zone => ({ key, label, empty, members: list, headY: 0, y: 0, end: 0, x: 6, cols: 1, room: !!tint, tint, back: false });
+  const z = (key: string, label: string, empty: string, list: MemberView[], tint = "", locked = false): Zone => ({ key, label, empty, members: list, headY: 0, y: 0, end: 0, x: 6, cols: 1, room: !!tint, tint, locked, back: false });
   return [
-    ...known.map((r, i) => z(`room:${r.id}`, r.name.toLocaleUpperCase(lang).slice(0, 18), words.emptyRoom, staffFirst(members.filter((m) => roomIdOf(m, known) === r.id)), roomTint(i))),
+    ...known.map((r, i) => z(`room:${r.id}`, r.name.toLocaleUpperCase(lang).slice(0, 18), words.emptyRoom, staffFirst(members.filter((m) => roomIdOf(m, known) === r.id)), roomTint(i), !!r.locked)),
     z("common", words.common, words.nobody, staffFirst(members.filter((m) => !roomIdOf(m, known)))),
   ];
 }
@@ -1887,17 +1889,25 @@ function roomBox(c: Ctx, z: Zone): void {
     px(c, cap, fx + 1, wy + 1, fw - 2, 2);
     px(c, P.wallDark, fx + 1, wy + 3, fw - 2, 1);
   }
-  // Doormat, and the door standing open into the corridor.
-  px(c, shade(z.tint, -0.25), dx, wy, DOOR_W, 5);
-  px(c, shade(z.tint, 0.2), dx + 2, wy + 1, DOOR_W - 4, 3);
-  obox(c, dx - 2, wy + 3, 5, 11, shade(P.shelf, 0.1), { glint: false });
-  px(c, "#f0c75e", dx + 1, wy + 9, 1, 2);
+  if (z.locked) {
+    // The door shut in the doorway, with a padlock on it.
+    px(c, INK, dx, wy, DOOR_W, 5);
+    px(c, shade(P.shelf, 0.1), dx + 1, wy + 1, DOOR_W - 2, 3);
+    padlock(c, dx + DOOR_W / 2 - 3, wy - 2);
+  } else {
+    // Doormat, and the door standing open into the corridor.
+    px(c, shade(z.tint, -0.25), dx, wy, DOOR_W, 5);
+    px(c, shade(z.tint, 0.2), dx + 2, wy + 1, DOOR_W - 4, 3);
+    obox(c, dx - 2, wy + 3, 5, 11, shade(P.shelf, 0.1), { glint: false });
+    px(c, "#f0c75e", dx + 1, wy + 9, 1, 2);
+  }
   // Name sign, with a tab in the carpet's colour.
-  const w = textWidth(z.label) + 13;
+  const w = textWidth(z.label) + 13 + (z.locked ? 9 : 0);
   const sy = z.back ? top + 2 : z.headY + 2;
   obox(c, z.x + 4, sy, w, 12, P.sign, { glint: false });
   px(c, z.tint, z.x + 6, sy + 2, 3, 8);
   text(c, z.label, z.x + 12, sy + 4, P.signText);
+  if (z.locked) padlock(c, z.x + 4 + w - 10, sy + 2);
   const n = z.members.length;
   if (!n) {
     const ew = textWidth(z.empty) + 8;
@@ -1917,6 +1927,16 @@ function roomBox(c: Ctx, z: Zone): void {
     px(c, trim, fx + 50, fy + 34, 1, 8);
     plant(c, fx + 44, fy + 6);
   }
+}
+
+/** A small brass padlock, 7 by 8 pixels: a shackle over a body with a keyhole. */
+function padlock(c: Ctx, x: number, y: number): void {
+  px(c, INK, x + 1, y, 5, 4);
+  px(c, "#9aa3ad", x + 2, y + 1, 3, 3);
+  px(c, INK, x + 3, y + 1, 1, 3);
+  px(c, INK, x, y + 3, 7, 5);
+  px(c, "#f0c75e", x + 1, y + 4, 5, 3);
+  px(c, INK, x + 3, y + 5, 1, 1);
 }
 
 /** The work areas: walled rooms with a door each, and the common area, which is plain open floor with a sign. */

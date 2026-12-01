@@ -66,6 +66,10 @@ rules every time.
 
 - **Keeps going when a tool runs out of quota.** A job can be handed over to another AI tool with a
   short note on where it stopped.
+- **Rooms.** Seat people who work together in a room: their AIs can search each other's
+  conversations. Another room is closed; an AI that needs something from it goes there, or asks a
+  colleague at their desk, and you watch the trip. **Lock** a room to keep it to its own people: no
+  AI outside it can look in or ask anyone in it.
 - **Tells you when you are needed.** A notification appears when an AI is waiting for your answer.
 - **Keeps your history.** Some tools delete old conversations. Crewroom saves its own readable copy
   as plain notes, one per conversation, that you can open in any notes app.
