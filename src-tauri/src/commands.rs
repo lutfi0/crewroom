@@ -899,6 +899,70 @@ pub async fn term_close(app: AppHandle, key: String) -> CmdResult {
     .await
 }
 
+/// Percent-encodes text for a page address.
+fn url_part(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// Shows the conversation's terminal in a window of its own, for a second screen; or brings that window
+/// to the front when there is one. The tool keeps running in the same terminal, so nothing restarts.
+#[tauri::command]
+pub async fn term_popout(app: AppHandle, key: String, title: Option<String>, lang: Option<String>) -> CmdResult {
+    use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+    run(app, move |app| {
+        let had = crate::term::popped().lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+        if let Some(w) = had.and_then(|label| app.get_webview_window(&label)) {
+            let _ = w.unminimize();
+            let _ = w.show();
+            let _ = w.set_focus();
+            return Ok(Value::Null);
+        }
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let label = format!("term-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let title = title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "Crewroom".into());
+        let page = format!("term.html?key={}&title={}&lang={}", url_part(&key), url_part(&title), url_part(lang.as_deref().unwrap_or("en")));
+        let w = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(page.into()))
+            .title(format!("{title} \u{b7} Crewroom"))
+            .inner_size(960.0, 620.0)
+            .min_inner_size(420.0, 260.0)
+            .background_color(tauri::window::Color(23, 20, 27, 255))
+            .on_navigation(|url| crate::app_page(url))
+            .build()
+            .map_err(es)?;
+        crate::term::popped().lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), label.clone());
+        let h = app.clone();
+        w.on_window_event(move |e| {
+            if let WindowEvent::Destroyed = e {
+                crate::term::popped().lock().unwrap_or_else(|e| e.into_inner()).retain(|_, l| l != &label);
+                crate::term::emit_popped(&h);
+            }
+        });
+        crate::term::emit_popped(app);
+        Ok(Value::Null)
+    })
+    .await
+}
+
+/// Closes the conversation's own terminal window; the terminal shows in the desk again and keeps running.
+#[tauri::command]
+pub async fn term_popin(app: AppHandle, key: String) -> CmdResult {
+    use tauri::Manager;
+    run(app, move |app| {
+        let label = crate::term::popped().lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+        if let Some(w) = label.and_then(|l| app.get_webview_window(&l)) {
+            let _ = w.close();
+        }
+        Ok(Value::Null)
+    })
+    .await
+}
+
+/// The conversations whose terminal is in a window of its own.
+#[tauri::command]
+pub async fn term_popped(app: AppHandle) -> CmdResult {
+    run(app, move |_| Ok(json!(crate::term::popped_keys()))).await
+}
+
 /// "OK" on conversations in the desk: each one stops asking for attention. A member none of whose
 /// conversations asks for anything after that is dealt with as well, so the office agrees.
 #[tauri::command]

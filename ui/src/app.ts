@@ -1,7 +1,7 @@
 import type { MemberView, OfficeState, SessionRef } from "@crewroom/core";
 import { demoApi } from "./demo.js";
 import { type DeskRow, type DeskTalk, initDesk, type TermApi } from "./desk.js";
-import { ago, aiName, appName, busyText, day, setLang, t, time, toolName, where } from "./i18n.js";
+import { ago, aiName, appName, busyText, day, lang, setLang, t, time, toolName, where } from "./i18n.js";
 import { currentTheme, draw, drawLoading, type Hit, portrait, roomTint, SCALE, sceneHeight, setAgentInfo, setCompanyName, setRooms, setSceneLanguage, setTheme, setVisits, signIcon, toolColor } from "./office.js";
 import { shade } from "./pixel.js";
 import { CATEGORIES, THEMES, type ThemeCustom } from "./themes.js";
@@ -155,7 +155,12 @@ export interface Api {
   deskRead: Fn<[string, boolean?], DeskTalk>;
   deskPicture: Fn<[string], string | null>;
   deskReveal: Fn<[string]>;
-  term: TermApi;
+  term: TermApi & {
+    popout?: Fn<[string, string, string]>;
+    popin?: Fn<[string]>;
+    popped?: Fn<[], string[]>;
+    onPopped?(fn: (keys: string[]) => void): void;
+  };
   onClose(fn: () => Promise<boolean>): void;
   onUpdate(fn: (v: View) => void): void;
   onSelect(fn: (id: string) => void): void;
@@ -365,6 +370,25 @@ const desk = initDesk({
   },
   pending: () => view?.office?.pendingCount ?? 0,
   openPerson: (id) => openPerson(id),
+  // The same handoff as on the person's page: the desk steps aside so its note can be written there.
+  handoff: (id) => {
+    desk.close();
+    selected = id;
+    mode = "person";
+    void act(() => api.handoff(id)).then((r) => {
+      if (r) handoff = { memberId: id, path: r.path, title: r.title, note: r.note, cwd: r.cwd };
+      render(true);
+    });
+    render(true);
+  },
+  popout: api.term.popout ? (key, title) => void act(() => api.term.popout!(key, title, lang())) : undefined,
+  popin: api.term.popin ? (key) => void act(() => api.term.popin!(key)) : undefined,
+  onPopped: api.term.onPopped
+    ? (fn) => {
+        api.term.onPopped!(fn);
+        void api.term.popped?.().then(fn, () => undefined);
+      }
+    : undefined,
   onToggle: () => {
     renderTop();
     // The office was hidden while the desk was up; measure it again now that it is back.

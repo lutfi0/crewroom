@@ -441,3 +441,48 @@ body.desk #officeWrap, body.desk #panel { display: none; }
 .dg-l li.has-ok .dr { flex: 1; min-width: 0; width: auto; }
 .dr-ok { flex-shrink: 0; align-self: center; width: 26px; height: 26px; margin: 0 6px 0 2px; padding: 0; font: inherit; font-weight: 700; color: var(--ink); background: var(--card); border: 1.5px solid var(--line); cursor: pointer; }
 .dr-ok:hover { background: var(--accent); color: var(--on-accent); }
+
+/* Desk: tabs above the open conversation. */
+.desk-tabs { display: flex; gap: 0; padding: 6px 18px 0; background: var(--paper-2); border-bottom: 2px solid var(--line); overflow-x: auto; scrollbar-width: thin; }
+.desk-tabs[hidden] { display: none; }
+.dtab { display: inline-flex; align-items: stretch; flex-shrink: 0; margin-right: -2px; border: 2px solid var(--line); border-bottom: 0; background: var(--paper-2); }
+.dtab.on { background: var(--paper); position: relative; top: 2px; }
+.dtab button { font: inherit; font-size: 12px; background: none; border: 0; color: var(--ink); cursor: pointer; }
+.dtab [data-tab] { padding: 4px 4px 4px 10px; max-width: 240px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dtab.on [data-tab] { font-weight: 700; }
+.dtab .here { font-size: 10px; color: var(--muted); }
+.dtab-x { padding: 0 8px; color: var(--muted); }
+.dtab-x:hover { color: var(--ink); background: var(--soft); }
+.dtab button:focus-visible { outline: 2px solid var(--line); outline-offset: -3px; }
+
+/* Desk: the "more" menu, the touched files and the terminal in its own window. */
+.desk-more { padding: 1px 10px; box-shadow: 2px 2px 0 var(--line); }
+.desk-pop { padding: 2px 9px; box-shadow: 2px 2px 0 var(--line); font-weight: 400; }
+.desk-menu { margin: 8px 0 0 auto; width: max-content; min-width: 220px; border-top: 2px solid var(--line); }
+.desk-menu hr { border: 0; border-top: 1px dashed var(--soft); margin: 2px 0; width: 100%; }
+.desk-menu .pick.danger { color: var(--hot); }
+.desk-menu .pick.danger:hover { background: var(--hot); color: #fff; }
+.desk-files { margin: 8px 0 0; padding: 8px 10px; border: 2px solid var(--line); background: var(--paper-2); max-height: 220px; overflow-y: auto; }
+.desk-files ul { list-style: none; margin: 4px 0 0; padding: 0; }
+.desk-files li { padding: 1px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.desk-limit { margin: 10px 0 0; }
+.dr-t .pin { margin-right: 6px; color: var(--muted); }
+.now.pinned .now-h { color: var(--ink); background: var(--paper-2); border-bottom-width: 1.5px; }
+
+/* Desk: a question the tool asks on its screen, answered from the chat. */
+.turn.asks { border-color: var(--waiting); box-shadow: 3px 3px 0 var(--waiting); background: var(--tint-waiting); }
+.ask-q { margin: 2px 0 8px; white-space: pre-wrap; word-break: break-word; }
+.ask-q div:first-child { font-weight: 700; }
+.ask-opts { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin-bottom: 6px; }
+.ask-opts .btn { text-align: left; padding: 4px 10px; }
+
+/* The command palette (Ctrl+K). */
+.palette { position: fixed; inset: 0; z-index: 120; display: flex; justify-content: center; align-items: flex-start; padding-top: 12vh; background: rgba(0, 0, 0, 0.28); }
+.palette[hidden] { display: none; }
+.pal-box { width: min(620px, calc(100vw - 32px)); background: var(--paper); border: 3px solid var(--line); box-shadow: 6px 6px 0 var(--line); }
+.pal-in { width: 100%; box-sizing: border-box; border: 0; border-bottom: 2px solid var(--line); padding: 10px 12px; font: inherit; font-size: 14px; outline: none; }
+.pal-l { list-style: none; margin: 0; padding: 4px 0; max-height: 50vh; overflow-y: auto; }
+.pal-l li { padding: 6px 12px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pal-l li.on { background: var(--accent); color: var(--on-accent); }
+.pal-l li.on .muted { color: inherit; opacity: .75; }
+.pal-keys { padding: 4px 12px 6px; border-top: 1px dashed var(--soft); }

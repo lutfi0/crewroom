@@ -92,6 +92,14 @@ export interface DeskDeps {
   pending(): number;
   openPerson(id: string): void;
   onToggle(open: boolean): void;
+  /** Carries a member's job on in another AI tool, when theirs hit its usage limit. */
+  handoff?(memberId: string): void;
+  /** Shows the conversation's terminal in a window of its own, or brings that window forward. */
+  popout?(key: string, title: string): void;
+  /** Closes that window; the terminal comes back to the desk. */
+  popin?(key: string): void;
+  /** Called with the conversations whose terminal is in a window of its own, whenever that changes. */
+  onPopped?(fn: (keys: string[]) => void): void;
 }
 
 export interface Desk {
@@ -172,6 +180,90 @@ const PER_RECENT = 5;
 /** Steps listed when an answer's steps are opened. */
 const MAX_STEPS = 60;
 const PREF = "crewroom.deskView";
+const TABS = "crewroom.deskTabs";
+const PINS = "crewroom.deskPins";
+/** Conversations kept open as tabs above the chat. */
+const MAX_TABS = 8;
+/** A tool's screen has to stay still this long before a question on it is shown in the chat. */
+const ASK_QUIET_MS = 600;
+/** Options listed in the command palette. */
+const PALETTE_ROWS = 12;
+
+/** A question a tool put on its screen with a list of answers to pick from (a permission prompt and the like). */
+export interface Choice {
+  /** What the tool asks, as it says it: the lines above the answers. */
+  lines: string[];
+  options: string[];
+  /** The answer the tool's cursor is on, so the right one can be reached with the arrow keys. */
+  marked: number;
+}
+
+const EDGE = /^[\s│┃|╭╮╰╯─━┌┐└┘]+|[\s│┃|╭╮╰╯─━┌┐└┘]+$/g;
+const RULE = /^[\s│┃|╭╮╰╯─━┌┐└┘═]{4,}$/;
+const OPTION = /^(?:([❯›>▶➜→●▸])\s*)?(\d)[.)]\s+(\S.{0,100})$/;
+
+/**
+ * The question a tool is waiting on, read off the bottom of its screen: a numbered list of answers, one of
+ * them under the tool's cursor (❯, ›, >). An answer the AI wrote as a numbered list has no cursor, so it is
+ * not taken for one. Nothing when the screen holds no such list.
+ */
+export function choiceOnScreen(screen: string[]): Choice | undefined {
+  const raw = screen.map((l) => l.replace(/\s+$/, ""));
+  const lines = raw.map((l) => l.replace(EDGE, ""));
+  let end = lines.length;
+  while (end > 0 && !lines[end - 1]) end--;
+  // The answers stand at the bottom; a line or three of hints may follow them.
+  let lastAt = -1;
+  for (let i = end - 1; i >= Math.max(0, end - 5); i--) {
+    if (OPTION.test(lines[i]!)) {
+      lastAt = i;
+      break;
+    }
+  }
+  if (lastAt < 0) return undefined;
+  const found: { n: number; text: string; mark: boolean }[] = [];
+  let i = lastAt;
+  while (i >= 0) {
+    const m = OPTION.exec(lines[i]!);
+    if (m) {
+      found.unshift({ n: Number(m[2]), text: m[3]!.trim(), mark: !!m[1] });
+      i--;
+      continue;
+    }
+    // An answer too long for one line goes on below it.
+    if (lines[i] && i > 0 && OPTION.test(lines[i - 1]!) && found.length) {
+      found[0]!.text += ` ${lines[i]!.trim()}`;
+      i--;
+      continue;
+    }
+    break;
+  }
+  if (found.length < 2 || found.some((o, k) => o.n !== k + 1)) return undefined;
+  const marked = found.findIndex((o) => o.mark);
+  if (marked < 0) return undefined;
+  const asked: string[] = [];
+  for (let k = i; k >= 0 && asked.length < 6 && k > i - 10; k--) {
+    if (RULE.test(raw[k]!)) break;
+    if (lines[k]) asked.unshift(lines[k]!.trim());
+  }
+  return { lines: asked, options: found.map((o) => o.text), marked };
+}
+
+const loadList = (name: string): string[] => {
+  try {
+    const v = JSON.parse(localStorage.getItem(name) ?? "[]");
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+};
+const saveList = (name: string, list: Iterable<string>) => {
+  try {
+    localStorage.setItem(name, JSON.stringify([...list]));
+  } catch {
+    /* kept until Crewroom closes */
+  }
+};
 /** Conversations that need the person come before the ones still at work, then the finished ones. */
 const STATE_ORDER: Record<string, number> = { waiting: 0, working: 1, done: 2 };
 const baseName = (p: string) => p.split(/[\\/]/).pop() ?? p;
@@ -215,7 +307,7 @@ export function answerHtml(src: string): string {
 export function initDesk(d: DeskDeps): Desk {
   const root = document.getElementById("desk")!;
   root.innerHTML = `<aside id="deskRail"><div class="rail-top"><div class="rail-row"><input id="deskSearch" type="search" spellcheck="false" autocomplete="off"/><button id="deskNew" class="btn small"></button></div><div id="deskNewMenu" class="chooser" hidden></div><select id="deskTools" class="rail-pick" hidden></select></div><div id="deskList"></div></aside>
-    <div id="deskMain"><div id="deskHead" class="desk-head"></div><div id="deskBody" class="desk-body"></div><div id="deskTerm" class="desk-term" hidden></div><div id="deskFoot" class="desk-foot"></div></div>`;
+    <div id="deskMain"><div id="deskTabs" class="desk-tabs" role="tablist" hidden></div><div id="deskHead" class="desk-head"></div><div id="deskBody" class="desk-body"></div><div id="deskTerm" class="desk-term" hidden></div><div id="deskFoot" class="desk-foot"></div></div>`;
   const search = document.getElementById("deskSearch") as HTMLInputElement;
   const listEl = document.getElementById("deskList")!;
   const toolsEl = document.getElementById("deskTools") as HTMLSelectElement;
@@ -229,6 +321,20 @@ export function initDesk(d: DeskDeps): Desk {
   const bodyEl = document.getElementById("deskBody")!;
   const footEl = document.getElementById("deskFoot")!;
   const termEl = document.getElementById("deskTerm")!;
+  const tabsEl = document.getElementById("deskTabs")!;
+  /** Conversations open as tabs, in the order they were opened. */
+  let tabs: string[] = loadList(TABS).slice(0, MAX_TABS);
+  /** Conversations the person keeps at the top of the list. */
+  const pins = new Set(loadList(PINS));
+  /** Conversations whose terminal is in a window of its own. */
+  let popped = new Set<string>();
+  /** The conversation whose "more" menu is open. */
+  let menuFor: string | undefined;
+  /** The conversation whose list of touched files is open. */
+  let filesFor: string | undefined;
+  /** When a question on a tool's screen was answered from the chat, by key: it stays hidden until the tool prints again. */
+  const answeredAt = new Map<string, number>();
+  let askTimer = 0;
 
   let on = false;
   let rows: DeskRow[] = [];
@@ -279,7 +385,7 @@ export function initDesk(d: DeskDeps): Desk {
   const unseen = new Map<string, Unseen>();
   /** Terminals whose tool has closed, by the app's number for them. */
   const gone = new Set<number>();
-  const last = { list: "", head: "", body: "", foot: "" };
+  const last = { list: "", head: "", body: "", foot: "", tabs: "" };
 
   const rowOf = (key?: string) => rows.find((r) => r.key === key);
   const memberOf = (r?: DeskRow) => (r?.memberId ? d.members().find((m) => m.id === r.memberId) : undefined);
@@ -313,7 +419,7 @@ export function initDesk(d: DeskDeps): Desk {
     const sub = who ? [memberOf(r)?.name ?? t("deskNobody"), stateText(p) || ago(r.lastAt ?? undefined)] : [toolName(r.tool), ago(r.lastAt ?? undefined)];
     const ok = who && canAck(r) ? `<button class="dr-ok" data-ack="${esc(r.key)}" title="${esc(t("ack"))}" aria-label="${esc(t("ack"))}">✓</button>` : "";
     return `<li class="${ok ? "has-ok" : ""}"><button class="dr ${r.key === openKey ? "on" : ""}" data-key="${esc(r.key)}" title="${esc(r.title)}">
-      <span class="dr-t">${p ? `<span class="dot ${p}" title="${esc(stateText(p))}"></span>` : ""}${esc(r.isNew ? t("deskNew") : r.title || t("deskUntitled"))}${r.here ? ` <span class="here" title="${esc(t("deskHere"))}">&gt;_</span>` : ""}</span>
+      <span class="dr-t">${p ? `<span class="dot ${p}" title="${esc(stateText(p))}"></span>` : ""}${pins.has(r.key) && !who ? `<span class="pin" title="${esc(t("deskPinned"))}">▪</span>` : ""}${esc(r.isNew ? t("deskNew") : r.title || t("deskUntitled"))}${r.here ? ` <span class="here" title="${esc(t("deskHere"))}">&gt;_</span>` : ""}</span>
       <span class="small muted">${esc(sub.filter(Boolean).join(" · "))}</span></button>${ok}</li>`;
   }
 
@@ -349,9 +455,17 @@ export function initDesk(d: DeskDeps): Desk {
     newMenu.hidden = newFor === undefined;
     if (newFor === undefined) return;
     const m = newFor ? d.members().find((x) => x.id === newFor) : undefined;
-    const tools = d.tools(m?.id);
+    // The tool this person (or anyone, for nobody yet) used last goes first and is marked: someone new
+    // to AI tools does not have to know which one to pick.
+    const launcher = (tool: string) => STARTS_AS[tool] ?? tool;
+    const all = d.tools(m?.id);
+    const used = rows.find((r) => (!m || r.memberId === m.id) && all.some((tl) => tl.id === launcher(r.tool)));
+    const best = all.length > 1 ? (used ? launcher(used.tool) : all[0]!.id) : undefined;
+    const tools = best ? [...all.filter((tl) => tl.id === best), ...all.filter((tl) => tl.id !== best)] : all;
     newMenu.innerHTML = `<div class="pick-h">${esc(m ? t("deskNewFor", { name: m.name }) : t("deskNewNobody"))}</div>${
-      tools.length ? tools.map((tl) => `<button class="pick" data-new-tool="${esc(tl.id)}">&gt;_ ${esc(tl.label)}</button>`).join("") : `<p class="small muted">${esc(t("deskNewNone"))}</p>`
+      tools.length
+        ? tools.map((tl) => `<button class="pick" data-new-tool="${esc(tl.id)}">&gt;_ ${esc(tl.label)}${tl.id === best ? ` <span class="tag" title="${esc(t(used ? "deskBestHint" : "deskBestFirst"))}">${esc(t("deskBest"))}</span>` : ""}</button>`).join("")
+        : `<p class="small muted">${esc(t("deskNewNone"))}</p>`
     }`;
   }
 
@@ -365,6 +479,7 @@ export function initDesk(d: DeskDeps): Desk {
         modeOf.set(r.key, true);
         wantStart.add(r.key);
         openKey = r.key;
+        addTab(r.key);
         if (memberId) closed.delete(memberId);
         if (r.pasted) d.toast(t("startedPaste", { tool: d.tools(memberId).find((x) => x.id === tool)?.label ?? tool }));
         render();
@@ -408,8 +523,13 @@ export function initDesk(d: DeskDeps): Desk {
     // What went quiet not long ago and was not looked at since: it waits here before it is only one of its person's conversations.
     const recent = shown.filter((r) => r.recent && !presenceOf(r));
     const recentCut = q || fullGroups.has("recent") ? recent : recent.filter((r, i) => i < PER_RECENT || r.key === openKey);
-    order.push(...now.map((r) => r.key), ...recentCut.map((r) => r.key));
-    const nowHtml = topHtml("live", t("deskNow"), t("deskNowHint"), now) + topHtml("recent", t("deskRecent"), t("deskRecentHint"), recentCut, recent.length - recentCut.length);
+    // Pinned conversations stay at hand; one that is at work already shows above.
+    const pinned = shown.filter((r) => pins.has(r.key) && !presenceOf(r) && !recentCut.includes(r));
+    order.push(...now.map((r) => r.key), ...recentCut.map((r) => r.key), ...pinned.map((r) => r.key));
+    const pinHtml = pinned.length
+      ? `<div class="now pinned"><div class="now-h" title="${esc(t("deskPinnedHint"))}"><b>${esc(t("deskPinned"))}</b><span class="now-n">${pinned.length}</span></div><ul class="dg-l">${pinned.map((r) => rowHtml(r, true)).join("")}</ul></div>`
+      : "";
+    const nowHtml = topHtml("live", t("deskNow"), t("deskNowHint"), now) + topHtml("recent", t("deskRecent"), t("deskRecentHint"), recentCut, recent.length - recentCut.length) + pinHtml;
     const parts = people.map((m) =>
       groupHtml(
         m.id,
@@ -435,31 +555,171 @@ export function initDesk(d: DeskDeps): Desk {
     if (!openKey) return "";
     if (!r) return `<h2>${esc(t("deskUntitled"))}</h2>`;
     const m = memberOf(r);
+    // Who, where and when stay in view; the numbers someone new to AI does not need are one hover away.
     const facts = [
       ...r.models.slice(0, 2),
       typeof r.tokens === "number" ? t("deskTokens", { n: compact(r.tokens) }) : "",
       r.isNew ? "" : t("deskMessages", { n: r.userMessages }),
-      r.lastAt ? ago(r.lastAt) : "",
     ].filter(Boolean);
     const bits = [
       m ? `<button class="link strong desk-who" data-act="person" data-id="${esc(m.id)}" title="${esc(t("deskPerson", { name: m.name }))}"><img alt="" data-portrait="${esc(m.id)}" data-agent="${m.profile ? 1 : 0}"/>${esc(m.name)}</button>` : `<span class="muted">${esc(t("deskNobody"))}</span>`,
       `<span class="tag tool" style="--tool:${colorOf(r.tool)}">${esc(where(r.tool, r.origin ?? undefined))}</span>`,
-      r.folder ? `<span class="tag">${esc(r.folder)}</span>` : "",
-      `<span class="muted desk-facts">${esc(facts.join(" · "))}</span>`,
+      r.folder ? `<span class="tag" title="${esc(t("deskFolderHint"))}">${esc(r.folder)}</span>` : "",
+      r.lastAt || facts.length ? `<span class="muted desk-facts" title="${esc(facts.join(" · "))}">${esc(r.lastAt ? ago(r.lastAt) : "")}${facts.length ? " ⓘ" : ""}</span>` : "",
     ];
     const term = showsTerm(r.key) && !blocked(r);
-    const p = presenceOf(r);
+    const files = filesOf(r.key);
     const acts = [
       // An answer that asked or reported something can be marked as dealt with, here as in the office.
       canAck(r) ? `<button class="btn small" data-act="ack" title="${esc(t("deskAckHint"))}">✓ ${esc(t("ack"))}</button>` : "",
-      r.isNew ? "" : `<button class="link quiet" data-act="move" title="${esc(t("whose"))}">${esc(t("move"))}</button>`,
-      r.isNew ? "" : `<button class="link quiet" data-act="remove" title="${esc(t("deleteHint"))}">${esc(t("delete"))}</button>`,
+      files.length ? `<button class="link quiet" data-act="files" aria-expanded="${filesFor === r.key}" title="${esc(t("deskFilesHint"))}">${esc(t("deskFiles", { n: files.length }))}</button>` : "",
+      r.isNew ? "" : `<button class="btn small secondary desk-more" data-act="menu" aria-haspopup="menu" aria-expanded="${menuFor === r.key}" title="${esc(t("deskMoreHint"))}" aria-label="${esc(t("deskMoreHint"))}">⋯</button>`,
     ];
     const tab = (mode: string, label: string, on: boolean) => `<button class="tab ${on ? "on" : ""}" data-act="mode" data-mode="${mode}" ${r.isNew && mode === "chat" ? "disabled" : ""}>${esc(label)}</button>`;
     // A conversation open in another window has one view here, so there is nothing to switch.
     const views = blocked(r) ? "" : `<span class="views" title="${esc(t("deskModeHint"))}">${tab("chat", t("deskChat"), !term)}${tab("term", t("deskTerminal"), term)}</span>`;
-    return `<div class="desk-title"><h2 title="${esc(r.title)}">${esc(r.isNew ? t("deskNew") : r.title || t("deskUntitled"))}</h2>${views}</div>
-      <div class="desk-meta">${bits.filter(Boolean).join("")}<span class="desk-acts">${acts.join("")}</span></div>${moveFor === r.key ? moveChooserHtml(r) : ""}`;
+    // Moving the terminal to a window of its own sits by the switch, where the terminal is.
+    const out = !blocked(r) && d.popout ? `<button class="btn small secondary desk-pop" data-act="popout" title="${esc(t("deskPopoutHint"))}" aria-label="${esc(t("deskPopout"))}">⧉</button>` : "";
+    return `<div class="desk-title"><h2 title="${esc(r.title)}">${esc(r.isNew ? t("deskNew") : r.title || t("deskUntitled"))}</h2>${views}${out}</div>
+      <div class="desk-meta">${bits.filter(Boolean).join("")}<span class="desk-acts">${acts.join("")}</span></div>${menuFor === r.key ? menuHtml(r) : ""}${moveFor === r.key ? moveChooserHtml(r) : ""}${
+        filesFor === r.key ? filesHtml(files) : ""
+      }${limitHtml(m, r)}`;
+  }
+
+  /** What else can be done with the conversation. Taking it out of Crewroom comes last, apart. */
+  function menuHtml(r: DeskRow): string {
+    const here = !!terms.get(r.key)?.alive;
+    const item = (act: string, label: string, hint = "", cls = "") => `<button class="pick ${cls}" role="menuitem" data-act="${act}" title="${esc(hint)}">${esc(label)}</button>`;
+    return `<div class="chooser desk-menu" role="menu">${[
+      !here && !blocked(r) ? item("resume", t("deskResume"), t("deskResumeHint", { tool: toolName(r.tool) })) : "",
+      item("pin", pins.has(r.key) ? t("deskUnpin") : t("deskPin"), t("deskPinnedHint")),
+      item("move", t("deskMoveTo"), t("whose")),
+      `<hr/>`,
+      item("remove", t("delete"), t("deleteHint"), "danger"),
+    ].join("")}</div>`;
+  }
+
+  /** Files the tool touched in the part of the conversation that was read, the latest first. */
+  function filesOf(key: string): string[] {
+    const talk = talks.get(key);
+    if (!talk) return [];
+    const seen: string[] = [];
+    for (let i = talk.turns.length - 1; i >= 0; i--) {
+      for (const s of [...(talk.turns[i]!.steps ?? [])].reverse()) if (s.path && !seen.includes(s.path)) seen.push(s.path);
+    }
+    return seen;
+  }
+
+  function filesHtml(files: string[]): string {
+    const talk = openKey ? talks.get(openKey) : undefined;
+    return `<div class="desk-files"><div class="small muted">${esc(t(talk && talk.from > 0 ? "deskFilesPart" : "deskFilesAll"))}</div><ul>${files
+      .slice(0, 80)
+      .map((p) => `<li><button class="link" data-act="reveal" data-path="${esc(p)}" title="${esc(`${t("deskReveal")}: ${p}`)}">${esc(baseName(p))}</button> <span class="small muted">${esc(p.slice(0, Math.max(0, p.length - baseName(p).length - 1)))}</span></li>`)
+      .join("")}</ul></div>`;
+  }
+
+  /** The member's AI ran out of its usage, as in the office: carry on in another tool from here. */
+  function limitHtml(m: MemberView | undefined, r: DeskRow): string {
+    const lim = (m as (MemberView & { limit?: { tool: string; resetsAt?: string; text?: string } }) | undefined)?.limit;
+    if (!m || !lim || lim.tool !== r.tool) return "";
+    const at = lim.resetsAt ? new Date(lim.resetsAt) : undefined;
+    const when = at && !Number.isNaN(at.getTime()) ? t("limitResets", { t: at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) }) : lim.text ?? "";
+    const bound = !!m.profile?.tool;
+    return `<div class="card alert desk-limit"><b>${esc(t("limitTitle", { name: m.name, tool: toolName(lim.tool) }))}</b>${when ? `<div class="small">${esc(when)}</div>` : ""}${
+      bound ? `<div class="small muted">${esc(t("limitBound", { name: m.name, tool: toolName(r.tool) }))}</div>` : d.handoff ? `<div class="row"><button class="btn small" data-act="handoff" data-id="${esc(m.id)}">${esc(t("limitAction"))}</button></div>` : ""
+    }</div>`;
+  }
+
+  /** The conversations open as tabs, above the one that is shown. */
+  function tabsHtml(): string {
+    if (tabs.length < 2) return "";
+    return tabs
+      .map((k, i) => {
+        const r = rowOf(k);
+        const title = r ? (r.isNew ? t("deskNew") : r.title || t("deskUntitled")) : t("deskUntitled");
+        const p = r ? presenceOf(r) : undefined;
+        const short = title.length > 26 ? `${title.slice(0, 25)}…` : title;
+        return `<span class="dtab ${k === openKey ? "on" : ""}"><button role="tab" aria-selected="${k === openKey}" data-tab="${esc(k)}" title="${esc(`${title}${i < 9 ? ` (Ctrl+${i + 1})` : ""}`)}">${p ? `<span class="dot ${p}"></span>` : ""}${esc(short)}${runsHere(k) ? ` <span class="here">&gt;_</span>` : ""}</button><button class="dtab-x" data-untab="${esc(k)}" title="${esc(t("deskTabClose"))}" aria-label="${esc(t("deskTabClose"))}">×</button></span>`;
+      })
+      .join("");
+  }
+
+  function renderTabs(): void {
+    const html = tabsHtml();
+    if (html === last.tabs) return;
+    last.tabs = html;
+    tabsEl.innerHTML = html;
+    tabsEl.hidden = !html;
+  }
+
+  function addTab(key: string): void {
+    if (tabs.includes(key)) return;
+    tabs.push(key);
+    // The oldest tab whose tool is not running here makes room.
+    while (tabs.length > MAX_TABS) {
+      const drop = tabs.find((k) => k !== key && !runsHere(k)) ?? tabs[0]!;
+      tabs = tabs.filter((k) => k !== drop);
+    }
+    saveList(TABS, tabs);
+  }
+
+  /** Closes a tab. Its conversation stays in the list, and its tool keeps running if it runs here. */
+  function closeTab(key: string): void {
+    const i = tabs.indexOf(key);
+    if (i < 0) return;
+    tabs = tabs.filter((k) => k !== key);
+    saveList(TABS, tabs);
+    if (key === openKey) {
+      const next = tabs[Math.min(i, tabs.length - 1)];
+      if (next) return select(next);
+      openKey = undefined;
+    }
+    render();
+  }
+
+  function togglePin(key: string): void {
+    if (pins.has(key)) pins.delete(key);
+    else pins.add(key);
+    saveList(PINS, pins);
+    render();
+  }
+
+  // ---------- a question on the tool's screen ----------
+
+  /** The question the conversation's tool waits on, when its terminal runs here and its screen shows one. */
+  function choiceOf(key: string): Choice | undefined {
+    const tm = terms.get(key);
+    if (!tm?.alive || !tm.lastOut || Date.now() - tm.lastOut < ASK_QUIET_MS) return undefined;
+    if ((answeredAt.get(key) ?? 0) >= tm.lastOut) return undefined;
+    const b = tm.x.buffer.active;
+    const screen: string[] = [];
+    for (let y = Math.max(0, b.baseY + tm.x.rows - 40); y < b.baseY + tm.x.rows; y++) screen.push(b.getLine(y)?.translateToString(true) ?? "");
+    return choiceOnScreen(screen);
+  }
+
+  function choiceHtml(c: Choice, name: string): string {
+    return `<div class="turn assistant asks"><span class="who">${esc(t("deskAsks", { tool: name }))}</span>${c.lines.length ? `<div class="ask-q">${c.lines.map((l) => `<div>${esc(l)}</div>`).join("")}</div>` : ""}<div class="ask-opts">${c.options
+      .map((o, i) => `<button class="btn small ${i === c.marked ? "" : "secondary"}" data-act="choose" data-n="${i}">${esc(o)}</button>`)
+      .join("")}</div><button class="link small" data-act="mode" data-mode="term">${esc(t("deskAsksTerm"))}</button></div>`;
+  }
+
+  /** Picks an answer the way a person would at the keyboard: arrow keys to it, then Enter. */
+  async function choose(key: string, n: number): Promise<void> {
+    const c = choiceOf(key);
+    const tm = terms.get(key);
+    if (!c || !tm || n < 0 || n >= c.options.length) return;
+    answeredAt.set(key, tm.lastOut);
+    renderMain();
+    const step = n > c.marked ? "\x1b[B" : "\x1b[A";
+    try {
+      for (let i = 0; i < Math.abs(n - c.marked); i++) {
+        await d.term.write(tm.key, step);
+        await sleep(60);
+      }
+      await d.term.write(tm.key, "\r");
+    } catch (e) {
+      d.toast(d.explain(e));
+    }
   }
 
   /** Who this conversation can be handed to, under its title: the same choice the office used to keep. */
@@ -530,9 +790,15 @@ export function initDesk(d: DeskDeps): Desk {
     const sent = unseen.get(openKey);
     if (sent && arrived(sent, talk)) unseen.delete(openKey);
     const waiting = unseen.get(openKey);
+    // A question the tool asks on its screen (may it run this, edit that) is answered here too, not only in the terminal.
+    const asks = choiceOf(openKey);
     return `${talk.from > 0 ? `<button class="btn small secondary desk-earlier" data-act="earlier">${esc(t("deskEarlier", { n: talk.from }))}</button>` : ""}${talk.turns.map((tn, i) => turnHtml(tn, talk.from + i, name)).join("")}${
       waiting ? `<div class="turn person unseen"><span class="who">${esc(t("deskYou"))}</span><div class="turn-t">${esc(waiting.text)}</div><span class="small muted">${esc(terms.get(openKey)?.alive ? t("deskSending") : t("deskStarting", { tool: name }))}</span></div>` : ""
-    }${r?.state === "working" ? `<div class="turn assistant busy"><span class="who">${esc(name)}</span><span class="dots">${esc(t("working"))}<i>.</i><i>.</i><i>.</i></span></div>` : ""}`;
+    }${asks ? choiceHtml(asks, name) : r?.state === "working" ? `<div class="turn assistant busy"><span class="who">${esc(name)}</span><span class="dots">${esc(t("working"))}<i>.</i><i>.</i><i>.</i></span></div>` : ""}`;
+  }
+
+  function poppedHtml(): string {
+    return `<div class="desk-empty"><div class="desk-prompt">⧉</div>${esc(t("deskPopped"))}<div class="row"><button class="btn small" data-act="popout">${esc(t("deskPopShow"))}</button><button class="btn small secondary" data-act="popin">${esc(t("deskPopBack"))}</button></div></div>`;
   }
 
   /** Whether the history now holds the message that was sent: a message of the person's with that
@@ -566,9 +832,11 @@ export function initDesk(d: DeskDeps): Desk {
       return `<span class="small muted grow">${esc(t("deskTermHint", { tool }))}</span>
         ${here ? `<button class="btn small secondary" data-act="stop" title="${esc(t("deskStopHint"))}">${esc(t("deskStop"))}</button>` : ""}`;
     }
+    // One way on: write and send. Sending carries the conversation on here; the terminal is the switch at
+    // the top, and a window of its own is in the "more" menu.
     return `<textarea id="deskInput" rows="2" spellcheck="false" placeholder="${esc(t("deskWrite", { tool }))}"></textarea>
-      <span class="col">${here ? `<span class="small"><span class="dot working"></span>${esc(t("deskHere"))}</span>` : `<button class="link" data-act="resume" title="${esc(t("deskResumeHint", { tool }))}">${esc(t("deskResume"))}</button>`}
-      <span class="row">${here ? "" : `<button class="btn secondary" data-act="mode" data-mode="term" title="${esc(t("deskContinueHint", { tool }))}">&gt;_ ${esc(t("continue"))}</button>`}<button class="btn" data-act="send">${esc(t("deskSend"))}</button></span></span>`;
+      <span class="col">${here ? `<span class="small"><span class="dot working"></span>${esc(t("deskHere"))}</span>` : ""}
+      <button class="btn" data-act="send" title="${esc(here ? "" : t("deskSendHint", { tool }))}">${esc(t("deskSend"))}</button></span>`;
   }
 
   function renderMain(): void {
@@ -593,11 +861,14 @@ export function initDesk(d: DeskDeps): Desk {
         if (typing) input.focus();
       }
     }
+    renderTabs();
     const term = !!openKey && showsTerm(openKey) && !blocked(r);
-    bodyEl.hidden = term;
-    termEl.hidden = !term;
-    if (term) showTerm(openKey!);
-    const body = bodyHtml(r);
+    // A terminal in a window of its own is drawn there only: two screens of different sizes on one tool would fight.
+    const away = term && popped.has(openKey!);
+    bodyEl.hidden = term && !away;
+    termEl.hidden = !term || away;
+    if (term && !away) showTerm(openKey!);
+    const body = away ? poppedHtml() : bodyHtml(r);
     if (body !== last.body) {
       last.body = body;
       // New messages scroll into view only for someone already reading the end.
@@ -635,7 +906,8 @@ export function initDesk(d: DeskDeps): Desk {
     x.attachCustomKeyEventHandler((e) => {
       if (e.type !== "keydown") return true;
       // The desk's own keys are not typed into the tool.
-      if (e.ctrlKey && (e.code === "Backquote" || e.code === "Period")) return false;
+      if (e.ctrlKey && (e.code === "Backquote" || e.code === "Period" || /^Digit[1-9]$/.test(e.code))) return false;
+      if (e.ctrlKey && e.shiftKey && e.code === "KeyO") return false;
       if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) return false;
       if (e.ctrlKey && e.shiftKey && e.code === "KeyC") {
         const picked = x.getSelection();
@@ -655,6 +927,11 @@ export function initDesk(d: DeskDeps): Desk {
     tm.seen = e.end;
     tm.lastOut = Date.now();
     tm.x.write(e.data);
+    // Once the screen is still, the chat looks whether the tool is asking something.
+    if (on && tm.key === openKey && !showsTerm(tm.key)) {
+      clearTimeout(askTimer);
+      askTimer = window.setTimeout(renderMain, ASK_QUIET_MS + 50);
+    }
   }
 
   /** Makes sure the conversation's tool runs in a terminal here. Resolves true when it was started just now. */
@@ -735,6 +1012,11 @@ export function initDesk(d: DeskDeps): Desk {
       map.delete(from);
     }
     if (openKey === from) openKey = to;
+    if (tabs.includes(from)) saveList(TABS, (tabs = tabs.map((k) => (k === from ? to : k))));
+    if (pins.delete(from)) {
+      pins.add(to);
+      saveList(PINS, pins);
+    }
     render();
     void refresh();
   });
@@ -902,8 +1184,16 @@ export function initDesk(d: DeskDeps): Desk {
     if (openKey && rowOf(openKey)?.here && !tm?.alive && !tm?.joining && !(tm?.endedAt && Date.now() - tm.endedAt < ENDED_MS)) {
       void join(openKey).then(() => renderMain(), () => undefined);
     }
-    // The desk opens on the latest conversation of the crew rather than on nothing.
-    if (!openKey) openKey = (rows.find((r) => memberOf(r)) ?? rows[0])?.key;
+    // Tabs of conversations that are gone close by themselves.
+    if (listed) {
+      const keep = tabs.filter((k) => rowOf(k) || runsHere(k));
+      if (keep.length !== tabs.length) saveList(TABS, (tabs = keep));
+    }
+    // The desk opens on the last tab, or on the latest conversation of the crew, rather than on nothing.
+    if (!openKey) {
+      openKey = tabs[tabs.length - 1] ?? (rows.find((r) => memberOf(r)) ?? rows[0])?.key;
+      if (openKey) addTab(openKey);
+    }
     // The numbers in the top bar follow the list.
     d.onToggle(on);
     render();
@@ -927,8 +1217,9 @@ export function initDesk(d: DeskDeps): Desk {
     if (key !== openKey) {
       openKey = key;
       jump = true;
-      moveFor = undefined;
+      moveFor = menuFor = filesFor = undefined;
     }
+    addTab(key);
     const r = rowOf(key);
     closed.delete(r?.memberId && memberOf(r) ? r.memberId : NOBODY);
     render();
@@ -971,7 +1262,44 @@ export function initDesk(d: DeskDeps): Desk {
       moveFor = undefined;
       renderMain();
     }
+    if (menuFor !== undefined && !tgt.closest('[data-act="menu"], .desk-menu')) {
+      menuFor = undefined;
+      renderMain();
+    }
   });
+
+  tabsEl.addEventListener("click", (e) => {
+    const el = (e.target as HTMLElement).closest<HTMLElement>("[data-tab],[data-untab]");
+    if (el?.dataset.untab) return closeTab(el.dataset.untab);
+    if (el?.dataset.tab) select(el.dataset.tab);
+  });
+  // A middle click closes a tab, as in a browser.
+  tabsEl.addEventListener("auxclick", (e) => {
+    const k = (e.target as HTMLElement).closest<HTMLElement>("[data-tab]")?.dataset.tab;
+    if (e.button === 1 && k) closeTab(k);
+  });
+
+  d.onPopped?.((keys) => {
+    const back = [...popped].filter((k) => !keys.includes(k));
+    popped = new Set(keys);
+    last.head = last.body = "";
+    renderMain();
+    // A terminal that came back takes the desk's size again.
+    for (const k of back) {
+      const tm = terms.get(k);
+      if (!tm?.mounted || tm.el.hidden || termEl.hidden) continue;
+      tm.fit.fit();
+      void d.term.resize(tm.key, tm.x.cols, tm.x.rows).catch(() => undefined);
+    }
+  });
+
+  function popout(key: string): void {
+    const r = rowOf(key);
+    if (!d.popout || !r || blocked(r)) return;
+    // The terminal is what goes to the window, so the conversation is shown as its terminal from now on.
+    if (!showsTerm(key)) setMode(key, true);
+    d.popout(key, r.isNew ? t("deskNew") : r.title || t("deskUntitled"));
+  }
 
   newBtn.addEventListener("click", () => {
     newFor = newFor === undefined ? null : undefined;
@@ -1026,15 +1354,37 @@ export function initDesk(d: DeskDeps): Desk {
         return renderMain();
       }
       case "resume":
+        menuFor = undefined;
         return d.resume(openKey);
+      case "menu":
+        menuFor = menuFor === openKey ? undefined : openKey;
+        moveFor = undefined;
+        return renderMain();
+      case "pin":
+        menuFor = undefined;
+        return togglePin(openKey);
+      case "files":
+        filesFor = filesFor === openKey ? undefined : openKey;
+        return renderMain();
+      case "popout":
+        return popout(openKey);
+      case "popin":
+        return d.popin?.(openKey);
+      case "choose":
+        return void choose(openKey, Number(el.dataset.n));
+      case "handoff":
+        return d.handoff?.(el.dataset.id!);
       case "move":
         moveFor = moveFor === openKey ? undefined : openKey;
+        menuFor = undefined;
         return renderMain();
       case "move-to":
         moveFor = undefined;
         d.move(openKey, el.dataset.to!);
         return renderMain();
       case "remove":
+        menuFor = undefined;
+        renderMain();
         return d.remove(openKey);
       case "mode":
         return setMode(openKey, el.dataset.mode === "term");
@@ -1077,14 +1427,152 @@ export function initDesk(d: DeskDeps): Desk {
     void send(openKey);
   });
 
+  // ---------- command palette ----------
+
+  /** One thing the palette can do. */
+  interface PalItem { label: string; sub?: string; run: () => void }
+  const pal = document.createElement("div");
+  pal.className = "palette";
+  pal.hidden = true;
+  pal.innerHTML = `<div class="pal-box" role="dialog" aria-modal="true"><input class="pal-in" type="text" spellcheck="false" autocomplete="off"/><ul class="pal-l" role="listbox"></ul><div class="pal-keys small muted"></div></div>`;
+  document.body.appendChild(pal);
+  const palIn = pal.querySelector<HTMLInputElement>(".pal-in")!;
+  const palList = pal.querySelector<HTMLElement>(".pal-l")!;
+  let palItems: PalItem[] = [];
+  let palAt = 0;
+
+  /** Everything the palette offers for what was typed: conversations, people, and the desk's own actions. */
+  function palFind(q: string): PalItem[] {
+    const f = fold(q.trim());
+    const out: PalItem[] = [];
+    const hit = (s: string) => !f || fold(s).includes(f);
+    const newTalk = (id?: string) => {
+      const tools = d.tools(id);
+      if (tools.length === 1) return startNew(id, tools[0]!.id);
+      show(true);
+      newFor = id ?? null;
+      renderNewMenu();
+    };
+    if (hit(t("deskNew"))) out.push({ label: `+ ${t("deskNew")}`, sub: "Ctrl+N", run: () => newTalk() });
+    // With nothing typed: the open tabs, then what is going on now.
+    const found = f ? rows.filter((r) => matches(r, f)) : [...tabs.map(rowOf).filter((r): r is DeskRow => !!r), ...rows.filter((r) => presenceOf(r) && !tabs.includes(r.key))];
+    for (const r of found.slice(0, 8)) {
+      const m = memberOf(r);
+      out.push({ label: r.title || t("deskUntitled"), sub: [m?.name ?? t("deskNobody"), toolName(r.tool), ago(r.lastAt ?? undefined)].filter(Boolean).join(" · "), run: () => (show(true), select(r.key)) });
+    }
+    for (const m of d.members()) {
+      if (!f || !hit(`${m.name} ${m.role}`)) continue;
+      out.push({ label: t("deskNewFor", { name: m.name }), sub: m.role, run: () => newTalk(m.id) });
+      out.push({ label: t("deskPerson", { name: m.name }), sub: m.role, run: () => d.openPerson(m.id) });
+    }
+    const r = rowOf(openKey);
+    if (on && r && !r.isNew) {
+      if (d.popout && !blocked(r) && hit(t("deskPopout"))) out.push({ label: t("deskPopout"), sub: "Ctrl+Shift+O", run: () => popout(r.key) });
+      if (hit(pins.has(r.key) ? t("deskUnpin") : t("deskPin"))) out.push({ label: pins.has(r.key) ? t("deskUnpin") : t("deskPin"), sub: r.title, run: () => togglePin(r.key) });
+    }
+    if (hit(t(on ? "palOffice" : "palDesk"))) out.push({ label: t(on ? "palOffice" : "palDesk"), sub: "Ctrl+`", run: () => show(!on) });
+    return out.slice(0, PALETTE_ROWS);
+  }
+
+  function palDraw(): void {
+    palAt = Math.max(0, Math.min(palAt, palItems.length - 1));
+    palList.innerHTML = palItems.length
+      ? palItems.map((it, i) => `<li role="option" aria-selected="${i === palAt}" class="${i === palAt ? "on" : ""}" data-pal="${i}"><b>${esc(it.label)}</b>${it.sub ? ` <span class="small muted">${esc(it.sub)}</span>` : ""}</li>`).join("")
+      : `<li class="muted small">${esc(t("deskNoMatch"))}</li>`;
+    palList.querySelector(".on")?.scrollIntoView({ block: "nearest" });
+  }
+
+  function palOpen(): void {
+    if (!d.ready()) return;
+    pal.hidden = false;
+    palIn.placeholder = t("palPh");
+    pal.querySelector(".pal-keys")!.textContent = t("palKeys");
+    palIn.value = "";
+    palItems = palFind("");
+    palAt = 0;
+    palDraw();
+    palIn.focus();
+  }
+
+  function palClose(): void {
+    pal.hidden = true;
+  }
+
+  function palRun(i: number): void {
+    const it = palItems[i];
+    palClose();
+    it?.run();
+  }
+
+  palIn.addEventListener("input", () => {
+    palItems = palFind(palIn.value);
+    palAt = 0;
+    palDraw();
+  });
+  palIn.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      palAt += e.key === "ArrowDown" ? 1 : -1;
+      return palDraw();
+    }
+    if (e.key === "Enter") {
+      e.preventDefault();
+      return palRun(palAt);
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      palClose();
+    }
+  });
+  pal.addEventListener("mousedown", (e) => {
+    const li = (e.target as HTMLElement).closest<HTMLElement>("[data-pal]");
+    if (li) {
+      e.preventDefault();
+      return palRun(Number(li.dataset.pal));
+    }
+    if (e.target === pal) palClose();
+  });
+
   document.addEventListener("keydown", (e) => {
     if (e.ctrlKey && !e.altKey && !e.shiftKey && e.code === "Backquote") {
       if (!d.ready()) return;
       e.preventDefault();
       return show(!on);
     }
-    if (!on) return;
     const inTerm = !!(e.target as HTMLElement | null)?.closest?.(".term-host");
+    // Ctrl+K finds anything, from the office too; inside a terminal it belongs to the tool.
+    if (e.ctrlKey && !e.altKey && !e.shiftKey && e.code === "KeyK" && !inTerm) {
+      e.preventDefault();
+      return pal.hidden ? palOpen() : palClose();
+    }
+    if (!on || !pal.hidden) return;
+    // Ctrl+1…9: the tabs, in order.
+    const digit = /^Digit([1-9])$/.exec(e.code);
+    if (e.ctrlKey && !e.altKey && !e.shiftKey && digit) {
+      e.preventDefault();
+      const k = tabs[Number(digit[1]) - 1];
+      if (k) select(k);
+      return;
+    }
+    if (e.ctrlKey && e.shiftKey && !e.altKey && e.code === "KeyO") {
+      e.preventDefault();
+      if (openKey) popout(openKey);
+      return;
+    }
+    // Ctrl+W and Ctrl+N are the tool's own keys inside a terminal.
+    if (e.ctrlKey && !e.altKey && !e.shiftKey && !inTerm && e.code === "KeyW") {
+      e.preventDefault();
+      if (openKey) closeTab(openKey);
+      return;
+    }
+    if (e.ctrlKey && !e.altKey && !e.shiftKey && !inTerm && e.code === "KeyN") {
+      e.preventDefault();
+      newFor = null;
+      renderNewMenu();
+      newMenu.querySelector<HTMLButtonElement>("[data-new-tool]")?.focus();
+      return;
+    }
     if (e.ctrlKey && !e.altKey && !e.shiftKey && e.code === "Period") {
       e.preventDefault();
       const r = rowOf(openKey);

@@ -199,6 +199,49 @@ const scenarios: Record<string, Scenario> = {
     },
     expect: "delivered",
   },
+  permission: {
+    what: "The tool asks on its screen whether it may run something; the person answers in the chat",
+    tool: (p) => {
+      setTimeout(() => p.print("codex ready\r\n> \x1b[?2004h"), 300);
+      setTimeout(
+        () =>
+          p.print(
+            "\r\n╭──────────────────────────────╮\r\n│ Bash command                 │\r\n│   npm test                   │\r\n│ Do you want to proceed?      │\r\n│ ❯ 1. Yes                     │\r\n│   2. Yes, and don't ask again│\r\n│   3. No                      │\r\n╰──────────────────────────────╯\r\n  Esc to cancel\r\n",
+          ),
+        4000,
+      );
+      let downs = 0;
+      p.onInput((d) => {
+        if (d === "\x1b[B") downs++;
+        if (d === "\r" && downs) {
+          p.say("assistant", downs === 1 ? "Allowed from now on." : `Wrong answer: ${downs} down.`);
+          p.print("\r\n> ");
+        }
+      });
+    },
+    person: async (w) => {
+      await sleep(Number(new URLSearchParams(location.search).get("hold") ?? 6500));
+      const card = document.querySelector(".turn.asks");
+      if (!card?.textContent?.includes("Do you want to proceed?") || card.querySelectorAll('[data-act="choose"]').length !== 3) w.toasts.push("the question was not shown in the chat");
+      w.click('[data-act="choose"][data-n="1"]');
+      await sleep(400);
+      if (document.querySelector(".turn.asks")) w.toasts.push("the question stayed after it was answered");
+    },
+    mustShow: "Allowed from now on.",
+    expect: "delivered",
+  },
+  numberedAnswer: {
+    what: "The AI answers with a numbered list; that is not taken for a question",
+    tool: (p) => {
+      setTimeout(() => p.print("codex ready\r\n> \x1b[?2004h"), 300);
+      setTimeout(() => p.print("\r\nNext steps:\r\n1. Run the tests\r\n2. Fix the menu\r\n3. Ship it\r\n> "), 3000);
+    },
+    person: async (w) => {
+      await sleep(5000);
+      if (document.querySelector(".turn.asks")) w.toasts.push("a numbered answer was shown as a question");
+    },
+    expect: "delivered",
+  },
   notWritten: { what: "The tool takes the message but never writes it to its history", tool: (p, w) => { p.ready = false; p.onInput((d) => void (d === "\r" && w.got.push(TEXT))); setTimeout(() => p.print("codex ready\r\n> \x1b[?2004h"), 300); }, runs: 110_000, expect: "unsure" },
 };
 

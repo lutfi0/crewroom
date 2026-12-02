@@ -51,7 +51,10 @@ That is all you need. Crewroom keeps the office up to date by itself while you w
 ## What else it can do
 
 **Read and continue any conversation from one list.** The Desk shows every conversation grouped by
-person. Open one to read it as a chat, write an answer, or carry it on in its own terminal.
+person. Open one to read it as a chat, write an answer, or carry it on in its own terminal. When the
+AI asks whether it may run or change something, you answer in the chat with one click. Keep several
+conversations open as tabs, pin the ones you come back to, move a terminal to a window of its own for
+a second screen, and press Ctrl+K to find any conversation, person or action.
 
 ![The desk: every conversation in one list, with one open as a chat](docs/images/desk.jpg)
 

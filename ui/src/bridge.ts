@@ -77,6 +77,12 @@ const api = {
     write: call("term_write", ["key", "data"]),
     resize: call("term_resize", ["key", "cols", "rows"]),
     close: call("term_close", ["key"]),
+    popout: call("term_popout", ["key", "title", "lang"]),
+    popin: call("term_popin", ["key"]),
+    popped: call("term_popped"),
+    onPopped: (fn: (keys: string[]) => void) => {
+      void listen<string[]>("term:popped", (e) => fn(e.payload));
+    },
     onData: (fn: (e: unknown) => void) => {
       void listen<unknown>("term:data", (e) => fn(e.payload));
     },

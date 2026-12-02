@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost" />
+    <title>Crewroom</title>
+    <link rel="icon" href="icon.png" />
+    <link rel="stylesheet" href="xterm.css" />
+    <style>
+      html, body { margin: 0; height: 100%; background: #17141b; color: #efe6d4; overflow: hidden; }
+      body { display: flex; flex-direction: column; font: 12px "Cascadia Mono", Consolas, ui-monospace, monospace; }
+      #bar { display: flex; align-items: center; gap: 8px; padding: 4px 10px; border-bottom: 1px solid #3a3242; color: #b9ad99; }
+      #bar b { color: #efe6d4; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      #bar .grow { flex: 1; }
+      #bar button { font: inherit; color: #17141b; background: #ffcc33; border: 1px solid #000; padding: 2px 8px; cursor: pointer; }
+      #bar button:focus-visible { outline: 2px solid #efe6d4; outline-offset: 1px; }
+      #term { flex: 1; min-height: 0; padding: 4px 0 0 6px; }
+      #note { padding: 16px; }
+    </style>
+  </head>
+  <body>
+    <div id="bar"><b id="name"></b><span class="grow"></span><button id="back" type="button"></button></div>
+    <div id="term"></div>
+    <script src="term.js"></script>
+  </body>
+</html>

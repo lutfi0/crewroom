@@ -24,6 +24,11 @@ pub fn focus_main_window(app: &tauri::AppHandle) {
     }
 }
 
+/// Whether a window may go to this address: only the app's own pages, never out to the web.
+pub fn app_page(url: &tauri::Url) -> bool {
+    matches!(url.scheme(), "tauri" | "ipc" | "about" | "asset") || url.host_str() == Some("tauri.localhost") || url.host_str() == Some("ipc.localhost") || url.host_str() == Some("localhost")
+}
+
 fn build_state(app: &tauri::AppHandle) -> AppState {
     let dir = commands::data_dir();
     let home = crewroom_core::paths::home_dir();
@@ -130,13 +135,20 @@ fn main() {
             // no leaving the app page, no popups. There is no application menu.
             let cfg = app.config().app.windows.first().cloned().ok_or("no window configured")?;
             let w = WebviewWindowBuilder::from_config(app.handle(), &cfg)?
-                .on_navigation(|url| matches!(url.scheme(), "tauri" | "ipc" | "about" | "asset") || url.host_str() == Some("tauri.localhost") || url.host_str() == Some("ipc.localhost") || url.host_str() == Some("localhost"))
+                .on_navigation(|url| app_page(url))
                 .build()?;
             let h = handle.clone();
-            w.on_window_event(move |e| {
-                if let WindowEvent::ThemeChanged(_) = e {
-                    engine::apply_appearance(&h);
+            w.on_window_event(move |e| match e {
+                WindowEvent::ThemeChanged(_) => engine::apply_appearance(&h),
+                // Terminals in windows of their own go when the app's window goes.
+                WindowEvent::Destroyed => {
+                    for (label, other) in h.webview_windows() {
+                        if label.starts_with("term-") {
+                            let _ = other.close();
+                        }
+                    }
                 }
+                _ => {}
             });
             engine::apply_appearance(&handle);
             let _ = WebviewUrl::default();
@@ -168,6 +180,9 @@ fn main() {
             commands::term_write,
             commands::term_resize,
             commands::term_close,
+            commands::term_popout,
+            commands::term_popin,
+            commands::term_popped,
             commands::member_ack,
             commands::desk_ack,
             commands::session_hide,

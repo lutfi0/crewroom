@@ -181,8 +181,35 @@ pub fn rename(app: &AppHandle, from: &str, to: &str) -> bool {
         }
         all.insert(to.to_string(), t);
     }
+    // A terminal shown in a window of its own stays there under its new key.
+    {
+        let mut out = lock(popped());
+        if let Some(label) = out.remove(from) {
+            out.insert(to.to_string(), label);
+        }
+    }
     let _ = app.emit("term:moved", json!({ "from": from, "to": to }));
+    emit_popped(app);
     true
+}
+
+/// Terminals the person moved into a window of their own: conversation key to window label. The tool
+/// keeps running in the same terminal; only where it is shown changes.
+pub fn popped() -> &'static Mutex<HashMap<String, String>> {
+    static P: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    P.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The conversations whose terminal is in a window of its own.
+pub fn popped_keys() -> Vec<String> {
+    let mut keys: Vec<String> = lock(popped()).keys().cloned().collect();
+    keys.sort();
+    keys
+}
+
+/// Tells every window which terminals are in windows of their own now.
+pub fn emit_popped(app: &AppHandle) {
+    let _ = app.emit("term:popped", json!(popped_keys()));
 }
 
 /// Joins the conversation's terminal, starting `command_line` in `cwd` when there is none yet.
