@@ -79,7 +79,9 @@ export interface DeskDeps {
   /** The terminal tools a new conversation can be started in: for this member, or for nobody yet. */
   tools(memberId?: string): DeskTool[];
   /** Starts a new conversation in a clean terminal here and says which key it is listed under. */
-  newTerm(memberId: string | undefined, tool: string, cols: number, rows: number): Promise<{ key: string; pasted?: boolean }>;
+  newTerm(memberId: string | undefined, tool: string, cols: number, rows: number, cwd?: string): Promise<{ key: string; pasted?: boolean }>;
+  /** The folders a member's conversations were opened in, the one used last first. */
+  folders?(memberId: string): Promise<{ path: string; label: string }[]>;
   /** Asks, then takes the conversation out of Crewroom. */
   remove(key: string): void;
   /** Hands the conversation to another member, a new one, or nobody. */
@@ -174,6 +176,7 @@ const UNSEEN_MS = 90_000;
 /** How often an open chat is read again while its terminal runs here. */
 const FOLLOW_MS = 2000;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const WINDOWS = typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
 const NOBODY = "-";
 /** Conversations listed as finished a while ago before "more" is asked for. */
 const PER_RECENT = 5;
@@ -306,15 +309,20 @@ export function answerHtml(src: string): string {
 
 export function initDesk(d: DeskDeps): Desk {
   const root = document.getElementById("desk")!;
-  root.innerHTML = `<aside id="deskRail"><div class="rail-top"><div class="rail-row"><input id="deskSearch" type="search" spellcheck="false" autocomplete="off"/><button id="deskNew" class="btn small"></button></div><div id="deskNewMenu" class="chooser" hidden></div><select id="deskTools" class="rail-pick" hidden></select></div><div id="deskList"></div></aside>
+  root.innerHTML = `<aside id="deskRail"><div class="rail-top"><div class="rail-row"><input id="deskSearch" type="search" spellcheck="false" autocomplete="off"/><button id="deskNew" class="btn small"></button></div><select id="deskTools" class="rail-pick" hidden></select></div><div id="deskList"></div></aside>
     <div id="deskMain"><div id="deskTabs" class="desk-tabs" role="tablist" hidden></div><div id="deskHead" class="desk-head"></div><div id="deskBody" class="desk-body"></div><div id="deskTerm" class="desk-term" hidden></div><div id="deskFoot" class="desk-foot"></div></div>`;
   const search = document.getElementById("deskSearch") as HTMLInputElement;
   const listEl = document.getElementById("deskList")!;
   const toolsEl = document.getElementById("deskTools") as HTMLSelectElement;
   const newBtn = document.getElementById("deskNew") as HTMLButtonElement;
-  const newMenu = document.getElementById("deskNewMenu")!;
-  /** Whose new conversation the tool list is open for: a member's id, null for nobody yet; closed when unset. */
-  let newFor: string | null | undefined;
+  const ncEl = document.createElement("div");
+  ncEl.className = "nc-back";
+  ncEl.hidden = true;
+  document.body.append(ncEl);
+  /** The new-conversation window, while it is open: who it is for ("" for nobody yet), the tool and the folder. */
+  let nc: { who: string; tool: string; dir: string; other: string } | undefined;
+  /** Folders per member, fetched once when the new-conversation window first needs them. */
+  const dirsOf = new Map<string, { path: string; label: string }[] | null>();
   /** The conversation whose "move" chooser is open under its title. */
   let moveFor: string | undefined;
   const headEl = document.getElementById("deskHead")!;
@@ -451,30 +459,105 @@ export function initDesk(d: DeskDeps): Desk {
   function renderNewMenu(): void {
     newBtn.textContent = `+ ${t("deskNew")}`;
     newBtn.title = t("deskNewHint");
-    newBtn.setAttribute("aria-expanded", String(newFor !== undefined));
-    newMenu.hidden = newFor === undefined;
-    if (newFor === undefined) return;
-    const m = newFor ? d.members().find((x) => x.id === newFor) : undefined;
-    // The tool this person (or anyone, for nobody yet) used last goes first and is marked: someone new
-    // to AI tools does not have to know which one to pick.
-    const launcher = (tool: string) => STARTS_AS[tool] ?? tool;
-    const all = d.tools(m?.id);
-    const used = rows.find((r) => (!m || r.memberId === m.id) && all.some((tl) => tl.id === launcher(r.tool)));
-    const best = all.length > 1 ? (used ? launcher(used.tool) : all[0]!.id) : undefined;
-    const tools = best ? [...all.filter((tl) => tl.id === best), ...all.filter((tl) => tl.id !== best)] : all;
-    newMenu.innerHTML = `<div class="pick-h">${esc(m ? t("deskNewFor", { name: m.name }) : t("deskNewNobody"))}</div>${
-      tools.length
-        ? tools.map((tl) => `<button class="pick" data-new-tool="${esc(tl.id)}">&gt;_ ${esc(tl.label)}${tl.id === best ? ` <span class="tag" title="${esc(t(used ? "deskBestHint" : "deskBestFirst"))}">${esc(t("deskBest"))}</span>` : ""}</button>`).join("")
-        : `<p class="small muted">${esc(t("deskNewNone"))}</p>`
-    }`;
+    newBtn.setAttribute("aria-haspopup", "dialog");
   }
 
-  function startNew(memberId: string | undefined, tool: string): void {
-    newFor = undefined;
-    renderNewMenu();
+  /** The tool to suggest for a member (or anyone): the one used last for them, else the first. */
+  function bestTool(who: string): string | undefined {
+    const all = d.tools(who || undefined);
+    const launcher = (tool: string) => STARTS_AS[tool] ?? tool;
+    const used = rows.find((r) => (!who || r.memberId === who) && all.some((tl) => tl.id === launcher(r.tool)));
+    return used ? launcher(used.tool) : all[0]?.id;
+  }
+
+  /** Opens the new-conversation window: for a member when given, else for whoever the open conversation is
+   *  for. Everything is picked in advance, so most of the time Start is the only click. */
+  function openNew(who?: string | null): void {
+    const fromOpen = rowOf(openKey)?.memberId ?? "";
+    const id = who === undefined ? fromOpen : who ?? "";
+    nc = { who: d.members().some((m) => m.id === id) ? id : "", tool: "", dir: "", other: "" };
+    nc.tool = bestTool(nc.who) ?? "";
+    show(true);
+    renderNc();
+    loadDirs(nc.who);
+    ncEl.querySelector<HTMLButtonElement>("[data-nc=start]")?.focus();
+  }
+
+  function loadDirs(who: string): void {
+    if (!who || dirsOf.has(who) || !d.folders) return;
+    dirsOf.set(who, null);
+    void d.folders(who).then(
+      (f) => {
+        dirsOf.set(who, f);
+        if (nc?.who === who) renderNc();
+      },
+      () => dirsOf.set(who, []),
+    );
+  }
+
+  function closeNc(): void {
+    nc = undefined;
+    renderNc();
+    newBtn.focus();
+  }
+
+  function renderNc(): void {
+    ncEl.hidden = !nc;
+    if (!nc) return void (ncEl.innerHTML = "");
+    const c = nc;
+    const tools = d.tools(c.who || undefined);
+    if (!tools.some((tl) => tl.id === c.tool)) c.tool = bestTool(c.who) ?? "";
+    const best = tools.length > 1 ? bestTool(c.who) : undefined;
+    const dirs = c.who ? dirsOf.get(c.who) : [];
+    // The folder: the one this member worked in last, picked in advance; home when there is none.
+    if (!c.dir && dirs) c.dir = dirs[0]?.path ?? "~";
+    const m = d.members().find((x) => x.id === c.who);
+    const bound = !!m?.profile?.tool && tools.length === 1;
+    const opt = (v: string, label: string, on: boolean) => `<option value="${esc(v)}" ${on ? "selected" : ""}>${esc(label)}</option>`;
+    const who = [...d.members().map((x) => opt(x.id, `${x.name} · ${x.role}`, x.id === c.who)), opt("", t("deskNobody"), !c.who)].join("");
+    const toolBtns = tools.length
+      ? tools
+          .map(
+            (tl) =>
+              `<button type="button" class="nc-tool ${tl.id === c.tool ? "on" : ""}" role="radio" aria-checked="${tl.id === c.tool}" data-nc-tool="${esc(tl.id)}" style="--tool:${toolColor(tl.id)}">${esc(tl.label)}${
+                tl.id === best ? ` <span class="tag" title="${esc(t("deskBestHint"))}">${esc(t("deskBest"))}</span>` : ""
+              }</button>`,
+          )
+          .join("")
+      : `<p class="small muted">${esc(t("deskNewNone"))}</p>`;
+    const dirOpts = dirs === null || dirs === undefined
+      ? opt(c.dir, "…", true)
+      : [
+          ...dirs.map((f) => opt(f.path, `${f.label} — ${f.path}`, f.path === c.dir)),
+          opt("~", t("ncHome"), c.dir === "~"),
+          opt("other", t("ncOther"), c.dir === "other"),
+        ].join("");
+    ncEl.innerHTML = `<div class="nc-box" role="dialog" aria-modal="true" aria-labelledby="ncTitle">
+      <h3 id="ncTitle">${esc(t("deskNew"))}</h3>
+      <label class="nc-f"><span>${esc(t("ncWho"))}</span><select data-nc="who">${who}</select></label>
+      <div class="nc-f"><span>${esc(t("ncTool"))}</span><div class="nc-tools" role="radiogroup">${toolBtns}</div></div>
+      ${bound && m ? `<p class="small muted nc-note">${esc(t("ncBound", { name: m.name, tool: tools[0]!.label }))}</p>` : ""}
+      <label class="nc-f"><span>${esc(t("ncDir"))}</span><select data-nc="dir">${dirOpts}</select></label>
+      ${c.dir === "other" ? `<input class="nc-other" data-nc="other" spellcheck="false" autocomplete="off" placeholder="${esc(t("ncOtherPh"))}" value="${esc(c.other)}"/>` : ""}
+      <p class="small muted nc-note">${esc(t("ncDirHint"))}</p>
+      <div class="nc-btns"><button type="button" class="btn small secondary" data-nc="cancel">${esc(t("rulesCancel"))}</button><button type="button" class="btn small" data-nc="start" ${c.tool ? "" : "disabled"}>${esc(t("ncStart"))}</button></div>
+    </div>`;
+  }
+
+  function startNc(): void {
+    if (!nc || !nc.tool) return;
+    const cwd = nc.dir === "other" ? nc.other.trim() : nc.dir;
+    if (nc.dir === "other" && !cwd) return void ncEl.querySelector<HTMLInputElement>("[data-nc=other]")?.focus();
+    const { who, tool } = nc;
+    nc = undefined;
+    renderNc();
+    startNew(who || undefined, tool, cwd || undefined);
+  }
+
+  function startNew(memberId: string | undefined, tool: string, cwd?: string): void {
     show(true);
     const size = openKey ? terms.get(openKey)?.fit.proposeDimensions() : undefined;
-    void d.newTerm(memberId, tool, size?.cols || 120, size?.rows || 32).then(
+    void d.newTerm(memberId, tool, size?.cols || 120, size?.rows || 32, cwd).then(
       async (r) => {
         modeOf.set(r.key, true);
         wantStart.add(r.key);
@@ -569,21 +652,21 @@ export function initDesk(d: DeskDeps): Desk {
     ];
     const term = showsTerm(r.key) && !blocked(r);
     const files = filesOf(r.key);
+    // All the actions are the same quiet size; the yellow is kept for the view that is on.
     const acts = [
-      // An answer that asked or reported something can be marked as dealt with, here as in the office.
-      canAck(r) ? `<button class="btn small" data-act="ack" title="${esc(t("deskAckHint"))}">✓ ${esc(t("ack"))}</button>` : "",
-      files.length ? `<button class="link quiet" data-act="files" aria-expanded="${filesFor === r.key}" title="${esc(t("deskFilesHint"))}">${esc(t("deskFiles", { n: files.length }))}</button>` : "",
-      r.isNew ? "" : `<button class="btn small secondary desk-more" data-act="menu" aria-haspopup="menu" aria-expanded="${menuFor === r.key}" title="${esc(t("deskMoreHint"))}" aria-label="${esc(t("deskMoreHint"))}">⋯</button>`,
+      !blocked(r) && d.popout ? `<button class="hbtn" data-act="popout" title="${esc(t("deskPopoutHint"))}"><span aria-hidden="true">⧉</span> ${esc(t("deskWindow"))}</button>` : "",
+      files.length ? `<button class="hbtn" data-act="files" aria-haspopup="true" aria-expanded="${filesFor === r.key}" title="${esc(t("deskFilesHint"))}">${esc(t("deskFiles", { n: files.length }))}</button>` : "",
+      // An answer that asked or reported something can be marked as seen, here as in the office.
+      canAck(r) ? `<button class="hbtn ack" data-act="ack" title="${esc(t("deskAckHint"))}"><span aria-hidden="true">✓</span> ${esc(t("deskAck"))}</button>` : "",
+      r.isNew ? "" : `<button class="hbtn dots" data-act="menu" aria-haspopup="menu" aria-expanded="${menuFor === r.key}" title="${esc(t("deskMoreHint"))}" aria-label="${esc(t("deskMoreHint"))}">⋯</button>`,
     ];
     const tab = (mode: string, label: string, on: boolean) => `<button class="tab ${on ? "on" : ""}" data-act="mode" data-mode="${mode}" ${r.isNew && mode === "chat" ? "disabled" : ""}>${esc(label)}</button>`;
     // A conversation open in another window has one view here, so there is nothing to switch.
     const views = blocked(r) ? "" : `<span class="views" title="${esc(t("deskModeHint"))}">${tab("chat", t("deskChat"), !term)}${tab("term", t("deskTerminal"), term)}</span>`;
-    // Moving the terminal to a window of its own sits by the switch, where the terminal is.
-    const out = !blocked(r) && d.popout ? `<button class="btn small secondary desk-pop" data-act="popout" title="${esc(t("deskPopoutHint"))}" aria-label="${esc(t("deskPopout"))}">⧉</button>` : "";
-    return `<div class="desk-title"><h2 title="${esc(r.title)}">${esc(r.isNew ? t("deskNew") : r.title || t("deskUntitled"))}</h2>${views}${out}</div>
-      <div class="desk-meta">${bits.filter(Boolean).join("")}<span class="desk-acts">${acts.join("")}</span></div>${menuFor === r.key ? menuHtml(r) : ""}${moveFor === r.key ? moveChooserHtml(r) : ""}${
-        filesFor === r.key ? filesHtml(files) : ""
-      }${limitHtml(m, r)}`;
+    // The menus float over the conversation under the actions, so opening one moves nothing.
+    const pop = menuFor === r.key ? menuHtml(r) : moveFor === r.key ? moveChooserHtml(r) : filesFor === r.key ? filesHtml(files) : "";
+    return `<div class="desk-title"><h2 title="${esc(r.title)}">${esc(r.isNew ? t("deskNew") : r.title || t("deskUntitled"))}</h2>${views}</div>
+      <div class="desk-meta"><span class="desk-bits">${bits.filter(Boolean).join("")}</span><span class="desk-acts">${acts.join("")}${pop}</span></div>${limitHtml(m, r)}`;
   }
 
   /** What else can be done with the conversation. Taking it out of Crewroom comes last, apart. */
@@ -591,9 +674,11 @@ export function initDesk(d: DeskDeps): Desk {
     const here = !!terms.get(r.key)?.alive;
     const item = (act: string, label: string, hint = "", cls = "") => `<button class="pick ${cls}" role="menuitem" data-act="${act}" title="${esc(hint)}">${esc(label)}</button>`;
     return `<div class="chooser desk-menu" role="menu">${[
-      !here && !blocked(r) ? item("resume", t("deskResume"), t("deskResumeHint", { tool: toolName(r.tool) })) : "",
+      // Carrying on outside Crewroom, in a terminal of the system's own. One running here is closed first.
+      !blocked(r) && !r.key.startsWith("new:") ? item("outside", t(WINDOWS ? "deskOutsideWin" : "deskOutside"), t("deskOutsideHint", { tool: toolName(r.tool) })) : "",
       item("pin", pins.has(r.key) ? t("deskUnpin") : t("deskPin"), t("deskPinnedHint")),
       item("move", t("deskMoveTo"), t("whose")),
+      here ? item("stop", t("deskStop"), t("deskStopHint")) : "",
       `<hr/>`,
       item("remove", t("delete"), t("deleteHint"), "danger"),
     ].join("")}</div>`;
@@ -701,6 +786,21 @@ export function initDesk(d: DeskDeps): Desk {
     return `<div class="turn assistant asks"><span class="who">${esc(t("deskAsks", { tool: name }))}</span>${c.lines.length ? `<div class="ask-q">${c.lines.map((l) => `<div>${esc(l)}</div>`).join("")}</div>` : ""}<div class="ask-opts">${c.options
       .map((o, i) => `<button class="btn small ${i === c.marked ? "" : "secondary"}" data-act="choose" data-n="${i}">${esc(o)}</button>`)
       .join("")}</div><button class="link small" data-act="mode" data-mode="term">${esc(t("deskAsksTerm"))}</button></div>`;
+  }
+
+  /** Carries the conversation on in a terminal outside Crewroom. When its tool runs here, that one is
+   *  closed first, so the conversation is never open twice; the outside one picks up where it stopped. */
+  async function outside(key: string): Promise<void> {
+    const tm = terms.get(key);
+    const wasHere = !!tm?.alive;
+    if (wasHere) {
+      wantStart.delete(key);
+      await d.term.close(key).catch(() => undefined);
+      for (let i = 0; i < 40 && terms.get(key)?.alive; i++) await sleep(100);
+      await sleep(300);
+    }
+    d.resume(key);
+    if (wasHere) setTimeout(() => d.toast(t("deskOutsideMoved")), 2500);
   }
 
   /** Picks an answer the way a person would at the keyboard: arrow keys to it, then Enter. */
@@ -829,8 +929,7 @@ export function initDesk(d: DeskDeps): Desk {
     }
     const here = !!terms.get(r.key)?.alive;
     if (showsTerm(r.key)) {
-      return `<span class="small muted grow">${esc(t("deskTermHint", { tool }))}</span>
-        ${here ? `<button class="btn small secondary" data-act="stop" title="${esc(t("deskStopHint"))}">${esc(t("deskStop"))}</button>` : ""}`;
+      return `<span class="small muted grow">${esc(t("deskTermHint", { tool }))}</span>`;
     }
     // One way on: write and send. Sending carries the conversation on here; the terminal is the switch at
     // the top, and a window of its own is in the "more" menu.
@@ -1254,9 +1353,9 @@ export function initDesk(d: DeskDeps): Desk {
   // The move chooser under a conversation's title behaves the same.
   document.addEventListener("click", (e) => {
     const tgt = e.target as HTMLElement;
-    if (newFor !== undefined && !tgt.closest("#deskNew, #deskNewMenu, .dg-new")) {
-      newFor = undefined;
-      renderNewMenu();
+    if (filesFor !== undefined && !tgt.closest('[data-act="files"], .desk-files')) {
+      filesFor = undefined;
+      renderMain();
     }
     if (moveFor !== undefined && !tgt.closest('[data-act="move"], .desk-move')) {
       moveFor = undefined;
@@ -1301,13 +1400,50 @@ export function initDesk(d: DeskDeps): Desk {
     d.popout(key, r.isNew ? t("deskNew") : r.title || t("deskUntitled"));
   }
 
-  newBtn.addEventListener("click", () => {
-    newFor = newFor === undefined ? null : undefined;
-    renderNewMenu();
+  newBtn.addEventListener("click", () => openNew());
+  // The new-conversation window: a click on the dim around it closes it, as Esc does.
+  ncEl.addEventListener("mousedown", (e) => {
+    if (e.target === ncEl) closeNc();
   });
-  newMenu.addEventListener("click", (e) => {
-    const tool = (e.target as HTMLElement).closest<HTMLElement>("[data-new-tool]")?.dataset.newTool;
-    if (tool) startNew(newFor ?? undefined, tool);
+  ncEl.addEventListener("click", (e) => {
+    const el = (e.target as HTMLElement).closest<HTMLElement>("[data-nc-tool],[data-nc]");
+    if (!el || !nc) return;
+    if (el.dataset.ncTool) {
+      nc.tool = el.dataset.ncTool;
+      return renderNc();
+    }
+    if (el.dataset.nc === "cancel") return closeNc();
+    if (el.dataset.nc === "start") return startNc();
+  });
+  ncEl.addEventListener("change", (e) => {
+    const el = e.target as HTMLSelectElement;
+    if (!nc) return;
+    if (el.dataset.nc === "who") {
+      nc.who = el.value;
+      nc.dir = "";
+      nc.tool = bestTool(nc.who) ?? "";
+      loadDirs(nc.who);
+      renderNc();
+    } else if (el.dataset.nc === "dir") {
+      nc.dir = el.value;
+      renderNc();
+      if (nc.dir === "other") ncEl.querySelector<HTMLInputElement>("[data-nc=other]")?.focus();
+    }
+  });
+  ncEl.addEventListener("input", (e) => {
+    const el = e.target as HTMLInputElement;
+    if (nc && el.dataset.nc === "other") nc.other = el.value;
+  });
+  ncEl.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      return closeNc();
+    }
+    if (e.key === "Enter" && (e.target as HTMLElement).tagName !== "SELECT" && (e.target as HTMLElement).dataset.nc !== "cancel") {
+      e.preventDefault();
+      startNc();
+    }
   });
 
   listEl.addEventListener("click", (e) => {
@@ -1322,13 +1458,7 @@ export function initDesk(d: DeskDeps): Desk {
     }
     if (el.dataset.sort) return d.sort();
     if (el.dataset.new) {
-      // One tool to start in (an agent's own): start at once. Otherwise the person picks.
-      const id = el.dataset.new;
-      const tools = d.tools(id);
-      if (tools.length === 1) return startNew(id, tools[0]!.id);
-      newFor = newFor === id ? undefined : id;
-      renderNewMenu();
-      return newBtn.scrollIntoView({ block: "nearest" });
+      return openNew(el.dataset.new);
     }
     if (el.dataset.key) return select(el.dataset.key);
     if (el.dataset.more) fullGroups.add(el.dataset.more);
@@ -1356,6 +1486,10 @@ export function initDesk(d: DeskDeps): Desk {
       case "resume":
         menuFor = undefined;
         return d.resume(openKey);
+      case "outside":
+        menuFor = undefined;
+        renderMain();
+        return void outside(openKey);
       case "menu":
         menuFor = menuFor === openKey ? undefined : openKey;
         moveFor = undefined;
@@ -1407,6 +1541,7 @@ export function initDesk(d: DeskDeps): Desk {
       case "reveal":
         return d.reveal(el.dataset.path!);
       case "stop": {
+        menuFor = undefined;
         const key = openKey;
         wantStart.delete(key);
         void d.term.close(key).catch(() => undefined);
@@ -1446,13 +1581,7 @@ export function initDesk(d: DeskDeps): Desk {
     const f = fold(q.trim());
     const out: PalItem[] = [];
     const hit = (s: string) => !f || fold(s).includes(f);
-    const newTalk = (id?: string) => {
-      const tools = d.tools(id);
-      if (tools.length === 1) return startNew(id, tools[0]!.id);
-      show(true);
-      newFor = id ?? null;
-      renderNewMenu();
-    };
+    const newTalk = (id?: string) => openNew(id ?? null);
     if (hit(t("deskNew"))) out.push({ label: `+ ${t("deskNew")}`, sub: "Ctrl+N", run: () => newTalk() });
     // With nothing typed: the open tabs, then what is going on now.
     const found = f ? rows.filter((r) => matches(r, f)) : [...tabs.map(rowOf).filter((r): r is DeskRow => !!r), ...rows.filter((r) => presenceOf(r) && !tabs.includes(r.key))];
@@ -1568,9 +1697,7 @@ export function initDesk(d: DeskDeps): Desk {
     }
     if (e.ctrlKey && !e.altKey && !e.shiftKey && !inTerm && e.code === "KeyN") {
       e.preventDefault();
-      newFor = null;
-      renderNewMenu();
-      newMenu.querySelector<HTMLButtonElement>("[data-new-tool]")?.focus();
+      openNew();
       return;
     }
     if (e.ctrlKey && !e.altKey && !e.shiftKey && e.code === "Period") {

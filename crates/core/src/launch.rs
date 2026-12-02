@@ -609,7 +609,16 @@ pub fn process_clean_env() -> BTreeMap<String, String> {
     clean_env(&std::env::vars().collect())
 }
 
-/// Opens a new terminal window in `cwd` running `command_line`.
+/// Windows Terminal's launcher, when it is installed (it comes with Windows 11, and from the Store).
+#[cfg(windows)]
+fn windows_terminal() -> Option<PathBuf> {
+    let p = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Microsoft").join("WindowsApps").join("wt.exe");
+    // An app alias: a link that metadata cannot follow, so only the link itself is checked.
+    fs::symlink_metadata(&p).is_ok().then_some(p)
+}
+
+/// Opens a new terminal window in `cwd` running `command_line`: Windows Terminal on Windows when it is
+/// installed, else the console; Terminal on macOS.
 pub fn open_terminal(command_line: &str, cwd: Option<&Path>, keep_open: bool) -> Result<()> {
     let dir: PathBuf = match cwd {
         Some(c) if c.exists() => c.to_path_buf(),
@@ -625,8 +634,22 @@ pub fn open_terminal(command_line: &str, cwd: Option<&Path>, keep_open: bool) ->
     let env = process_clean_env();
     #[cfg(windows)]
     {
+        let shell = format!("cmd.exe {} {command_line}", if keep_open { "/k" } else { "/c" });
+        // Windows Terminal when it is installed: a window of its own. It reads ";" as the start of its
+        // next command, so text with one goes to the plain console instead.
+        if let Some(wt) = windows_terminal().filter(|_| !dir_s.contains(';') && !command_line.contains(';')) {
+            // A trailing backslash would escape the closing quote.
+            let d = if dir_s.ends_with('\\') { format!("{dir_s}.") } else { dir_s.clone() };
+            let mut c = Command::new(wt);
+            c.raw_arg(format!("-w new -d \"{d}\" {shell}"));
+            c.env_clear().envs(&env).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            c.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+            if c.spawn().is_ok() {
+                return Ok(());
+            }
+        }
         let mut c = Command::new("cmd.exe");
-        c.raw_arg("/c").raw_arg(format!("start \"Crewroom\" /D \"{dir_s}\" cmd.exe {} {command_line}", if keep_open { "/k" } else { "/c" }));
+        c.raw_arg("/c").raw_arg(format!("start \"Crewroom\" /D \"{dir_s}\" {shell}"));
         c.env_clear().envs(&env).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         c.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
         c.spawn()?;

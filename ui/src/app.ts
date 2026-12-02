@@ -116,7 +116,7 @@ export interface Api {
   removeMember: Fn<[string]>;
   moveSession: Fn<[string, string], { memberId?: string }>;
   hideSession: Fn<[string, boolean?]>;
-  termNew: Fn<[string | undefined, string, number, number], { key: string; pasted?: boolean }>;
+  termNew: Fn<[string | undefined, string, number, number, string?], { key: string; pasted?: boolean }>;
   connect: Fn<[boolean], { tool: string; ok: boolean }[]>;
   connectTest: Fn<[], ConnCheck>;
   current: Fn<[string], { key: string; elsewhere: boolean }>;
@@ -350,7 +350,8 @@ const desk = initDesk({
     // An agent works in the AI it was hired for.
     return own && view?.agentCapable.includes(own) ? cli.filter((tl) => tl.id === own) : cli;
   },
-  newTerm: (memberId, tool, cols, rows) => api.termNew(memberId, tool, cols, rows),
+  newTerm: (memberId, tool, cols, rows, cwd) => api.termNew(memberId, tool, cols, rows, cwd),
+  folders: (memberId) => api.folders(memberId),
   remove: removeTalk,
   move: (key, to) => {
     void act(() => api.moveSession(key, to)).then((r) => {

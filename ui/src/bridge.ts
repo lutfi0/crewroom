@@ -27,7 +27,7 @@ const api = {
   removeMember: call("member_remove", ["id"]),
   moveSession: call("session_move", ["key", "target"]),
   hideSession: call("session_hide", ["key", "original"]),
-  termNew: call("term_new", ["member", "tool", "cols", "rows"]),
+  termNew: call("term_new", ["member", "tool", "cols", "rows", "cwd"]),
   connect: call("connect_set", ["on"]),
   connectTest: call("connect_test"),
   open: call("member_open", ["id"]),

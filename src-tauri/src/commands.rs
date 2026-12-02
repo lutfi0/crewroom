@@ -601,7 +601,7 @@ fn new_uuid() -> String {
 /// Starts a new conversation in a clean terminal inside Crewroom: for a member (as their agent, or
 /// with their brief), or for nobody yet. Returns the terminal and the key it is listed under.
 #[tauri::command]
-pub async fn term_new(app: AppHandle, member: Option<String>, tool: String, cols: u16, rows: u16) -> CmdResult {
+pub async fn term_new(app: AppHandle, member: Option<String>, tool: String, cols: u16, rows: u16, cwd: Option<String>) -> CmdResult {
     run(app, move |app| {
         let (crew, last, tools) = snapshot(app);
         let ids: Vec<String> = tools.iter().map(|t| t.id.to_string()).collect();
@@ -618,7 +618,15 @@ pub async fn term_new(app: AppHandle, member: Option<String>, tool: String, cols
         if l.kind != LauncherKind::Cli || l.id == "ollama" {
             return Err("not-terminal".into());
         }
-        let cwd = m.as_ref().and_then(|m| start_folder(&m.sessions, sessions, None));
+        // The folder the person picked, when they picked one: "~" is the home folder. Otherwise the one
+        // this member worked in last.
+        let picked = cwd.as_deref().map(str::trim).filter(|c| !c.is_empty());
+        let cwd = match picked {
+            Some("~") => None,
+            Some(c) if Path::new(c).is_dir() => Some(c.to_string()),
+            Some(c) => return Err(format!("not-a-folder:{c}")),
+            None => m.as_ref().and_then(|m| start_folder(&m.sessions, sessions, None)),
+        };
         let mut paste: Option<String> = None;
         let mut with_rules = false;
         let mut line = match &m {

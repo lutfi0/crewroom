@@ -456,8 +456,6 @@ body.desk #officeWrap, body.desk #panel { display: none; }
 .dtab button:focus-visible { outline: 2px solid var(--line); outline-offset: -3px; }
 
 /* Desk: the "more" menu, the touched files and the terminal in its own window. */
-.desk-more { padding: 1px 10px; box-shadow: 2px 2px 0 var(--line); }
-.desk-pop { padding: 2px 9px; box-shadow: 2px 2px 0 var(--line); font-weight: 400; }
 .desk-menu { margin: 8px 0 0 auto; width: max-content; min-width: 220px; border-top: 2px solid var(--line); }
 .desk-menu hr { border: 0; border-top: 1px dashed var(--soft); margin: 2px 0; width: 100%; }
 .desk-menu .pick.danger { color: var(--hot); }
@@ -486,3 +484,42 @@ body.desk #officeWrap, body.desk #panel { display: none; }
 .pal-l li.on { background: var(--accent); color: var(--on-accent); }
 .pal-l li.on .muted { color: inherit; opacity: .75; }
 .pal-keys { padding: 4px 12px 6px; border-top: 1px dashed var(--soft); }
+
+/* Desk header: the title with the view switch, then who/where with the actions. Every action is the same
+   quiet size; yellow is kept for the view that is on. The menus float under the actions and move nothing. */
+.desk-head { position: relative; z-index: 5; }
+.desk-title { align-items: center; }
+.desk-head .desk-title h2 { margin: 0; }
+.views .tab { height: 28px; }
+.desk-meta { margin-top: 8px; flex-wrap: nowrap; }
+.desk-bits { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; min-width: 0; }
+.desk-acts { position: relative; flex: none; gap: 6px; }
+.hbtn { height: 26px; display: inline-flex; align-items: center; gap: 5px; padding: 0 10px; font: inherit; font-size: 12px; font-weight: 700; white-space: nowrap; background: var(--card); color: var(--ink); border: 2px solid var(--line); box-shadow: 2px 2px 0 var(--line); cursor: pointer; }
+.hbtn:hover { background: var(--paper-2); }
+.hbtn:active, .hbtn[aria-expanded="true"] { transform: translate(2px, 2px); box-shadow: none; background: var(--soft); }
+.hbtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.hbtn.ack span { color: var(--working); }
+.hbtn.dots { padding: 0 9px; font-size: 15px; line-height: 1; }
+.nc-tool .tag, .nc-tool.on .tag { color: var(--ink); background: var(--paper-2); }
+.desk-acts > .desk-menu, .desk-acts > .desk-files, .desk-acts > .desk-move { position: absolute; top: calc(100% + 6px); right: 0; z-index: 30; margin: 0; border: 2px solid var(--line); box-shadow: 4px 4px 0 var(--line); background: var(--paper); }
+.desk-acts > .desk-menu { min-width: 230px; }
+.desk-acts > .desk-files { width: min(540px, 70vw); max-height: 340px; }
+.desk-acts > .desk-move { min-width: 250px; max-height: 320px; }
+
+/* The new-conversation window: who, which tool, which folder, all picked in advance. */
+.nc-back { position: fixed; inset: 0; z-index: 110; display: flex; justify-content: center; align-items: flex-start; padding-top: 14vh; background: var(--scrim); }
+.nc-back[hidden] { display: none; }
+.nc-box { width: min(500px, calc(100vw - 32px)); display: flex; flex-direction: column; gap: 12px; padding: 18px 20px; background: var(--paper); border: 3px solid var(--line); box-shadow: 6px 6px 0 var(--line); }
+.nc-box h3 { margin: 0 0 2px; font-size: 16px; font-weight: 800; }
+.nc-f { display: grid; grid-template-columns: 112px 1fr; gap: 10px; align-items: center; }
+.nc-f > span { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); }
+.nc-f select { width: 100%; height: 30px; font: inherit; font-size: 13px; }
+.nc-tools { display: flex; flex-wrap: wrap; gap: 6px; }
+.nc-tool { height: 30px; display: inline-flex; align-items: center; gap: 6px; padding: 0 10px; font: inherit; font-size: 12px; font-weight: 700; background: var(--card); color: var(--ink); border: 2px solid var(--line); border-left: 6px solid var(--tool); cursor: pointer; }
+.nc-tool:hover { background: var(--paper-2); }
+.nc-tool.on { background: var(--accent); color: var(--on-accent); box-shadow: 2px 2px 0 var(--line); }
+.nc-tool .tag { font-weight: 400; }
+.nc-other { height: 30px; margin-left: 122px; font: inherit; font-size: 13px; }
+.nc-note { margin: -6px 0 0 122px; }
+.nc-btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+.nc-btns .btn { min-width: 88px; }
