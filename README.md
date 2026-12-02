@@ -54,7 +54,9 @@ That is all you need. Crewroom keeps the office up to date by itself while you w
 person. Open one to read it as a chat, write an answer, or carry it on in its own terminal. When the
 AI asks whether it may run or change something, you answer in the chat with one click. Keep several
 conversations open as tabs, pin the ones you come back to, move a terminal to a window of its own for
-a second screen, and press Ctrl+K to find any conversation, person or action.
+a second screen, and press Ctrl+K to find any conversation, person or action. A new conversation
+starts from one small window where who it is for, the AI tool and the folder are already picked, and
+any conversation can be carried on in Windows Terminal when you would rather work outside the app.
 
 ![The desk: every conversation in one list, with one open as a chat](docs/images/desk.jpg)
 
@@ -241,15 +243,17 @@ Settings) and avoids developer words.
   rename, merge two people, or remove one.
 - **The office:** everyone works on one open floor, the common area, agents first. A room you open is a walled box with its own carpet; the people you seat in it share their work, and an AI that needs something from another room walks there to look it up. An AI can also walk to a colleague's desk and ask them a question: one of your own AI tools then really runs as that colleague, with their rules, notes and conversations, and you watch them work on the answer. Members with nothing running rest in the break room.
 - **The desk:** every conversation in one list, grouped by person. Read one as a chat or carry it on
-  in its real terminal; move it to another person from its title, and sort the ones that belong to
+  in its real terminal; move it to another person from its ⋯ menu, and sort the ones that belong to
   nobody with one button. Someone's card opens over the list, without leaving it.
 - **Today:** who is waiting for you (with a Windows notification), who is working, who ran out of
   quota, new conversations that belong to nobody yet, and recently sorted ones you can move with one
   click.
 - **Continue:** brings an open conversation's window (or Windows Terminal tab) to the front, or
-  resumes it in a terminal when it is closed.
-- **New conversation:** opens a tool in the member's project folder; terminal tools start in a clean
-  terminal at the desk. Conversations started this way belong to that member for sure.
+  resumes it in a terminal when it is closed (Windows Terminal when it is installed). One running at
+  the desk can be moved out to Windows Terminal from its ⋯ menu; it picks up where it stopped.
+- **New conversation:** one window asks who it is for, which AI tool and which folder, with the
+  usual choices already picked; terminal tools start in a clean terminal at the desk. Conversations
+  started this way belong to that member for sure.
 - **Usage limits:** when Claude Code or Codex hits its limit, the member shows it. A freelancer can
   continue in another tool with a handover note; an agent waits for its own AI.
 - **Agents:** Crewroom reads a member's past conversations and drafts the rules you kept asking
