@@ -523,3 +523,4 @@ body.desk #officeWrap, body.desk #panel { display: none; }
 .nc-note { margin: -6px 0 0 122px; }
 .nc-btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
 .nc-btns .btn { min-width: 88px; }
+.turn-url { word-break: break-all; text-align: left; }

@@ -4,9 +4,11 @@ import "./bridge.js";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import { setLang, t } from "./i18n.js";
+import { wireLinks } from "./termlinks.js";
 import type { TermApi, TermData } from "./desk.js";
 
-const term = (window as unknown as { crewroom?: { term: TermApi & { popin(key: string): Promise<unknown> } } }).crewroom?.term;
+const api = (window as unknown as { crewroom?: { term: TermApi & { popin(key: string): Promise<unknown> }; openLink(url: string): Promise<unknown> } }).crewroom;
+const term = api?.term;
 const q = new URLSearchParams(location.search);
 let key = q.get("key") ?? "";
 setLang(q.get("lang") === "tr" ? "tr" : "en");
@@ -28,6 +30,7 @@ const x = new Terminal({
 });
 const fit = new FitAddon();
 x.loadAddon(fit);
+wireLinks(x, (url) => void api?.openLink(url).catch(() => undefined));
 x.open(host);
 fit.fit();
 

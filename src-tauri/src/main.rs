@@ -211,6 +211,7 @@ fn main() {
             commands::crew_reset,
             commands::open_data,
             commands::open_site,
+            commands::open_link,
             commands::open_archive,
             commands::open_obsidian,
             commands::debug_log,

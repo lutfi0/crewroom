@@ -127,6 +127,7 @@ export interface Api {
   openSession: Fn<[string], { action: "focused" | "resumed" | "app"; app?: string; tab?: string; front?: boolean; tool: string }>;
   start: Fn<[string, string], { withRules: boolean; pasted: boolean }>;
   openSite: Fn<[string]>;
+  openLink: Fn<[string]>;
   handoff: Fn<[string], { path: string; title: string; note: string; fromTool: string; cwd?: string }>;
   startHandoff: Fn<[string, string, string | undefined, string | undefined]>;
   rulesDraft: Fn<[string], { rules: string[]; notes: string; tool?: string }>;
@@ -351,6 +352,7 @@ const desk = initDesk({
     return own && view?.agentCapable.includes(own) ? cli.filter((tl) => tl.id === own) : cli;
   },
   newTerm: (memberId, tool, cols, rows, cwd) => api.termNew(memberId, tool, cols, rows, cwd),
+  openLink: (url) => void act(() => api.openLink(url)),
   folders: (memberId) => api.folders(memberId),
   remove: removeTalk,
   move: (key, to) => {

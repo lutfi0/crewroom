@@ -10,6 +10,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import { ago, t, toolName, where } from "./i18n.js";
 import { portrait, toolColor } from "./office.js";
+import { trimUrl, wireLinks } from "./termlinks.js";
 
 export interface DeskRow {
   key: string;
@@ -102,6 +103,8 @@ export interface DeskDeps {
   popin?(key: string): void;
   /** Called with the conversations whose terminal is in a window of its own, whenever that changes. */
   onPopped?(fn: (keys: string[]) => void): void;
+  /** Opens a web link in the person's browser. */
+  openLink?(url: string): void;
 }
 
 export interface Desk {
@@ -286,7 +289,14 @@ function compact(n: number): string {
 
 /** Inline marks of an already escaped line: `code` and **bold**. */
 function inline(escaped: string): string {
-  return escaped.replace(/`([^`\n]+)`/g, "<code>$1</code>").replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
+  return escaped
+    .replace(/`([^`\n]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
+    .replace(/https?:\/\/[^\s<>]+/g, (m) => {
+      // The text is escaped already: an entity at the end (a quote) closes the sentence, not the address.
+      const url = trimUrl(m.replace(/(&#\d+;)+$/, ""));
+      return `<button class="link turn-url" data-act="link" data-url="${url}" title="${url}">${url}</button>${m.slice(url.length)}`;
+    });
 }
 
 /** An answer as HTML: code blocks, inline code, bold and headings. Everything else stays as typed. */
@@ -996,6 +1006,7 @@ export function initDesk(d: DeskDeps): Desk {
     });
     const fit = new FitAddon();
     x.loadAddon(fit);
+    wireLinks(x, (url) => d.openLink?.(url));
     const el = document.createElement("div");
     el.className = "term-host";
     const tm: Tm = { key, x, fit, el, mounted: false, alive: false, seen: 0, queue: [], lastOut: 0 };
@@ -1540,6 +1551,8 @@ export function initDesk(d: DeskDeps): Desk {
       }
       case "reveal":
         return d.reveal(el.dataset.path!);
+      case "link":
+        return d.openLink?.(el.dataset.url!);
       case "stop": {
         menuFor = undefined;
         const key = openKey;

@@ -38,6 +38,7 @@ const api = {
   deskAck: call("desk_ack", ["keys"]),
   start: call("member_start", ["id", "requested"]),
   openSite: call("open_site", ["url"]),
+  openLink: call("open_link", ["url"]),
   handoff: call("member_handoff", ["id"]),
   startHandoff: call("handoff_start", ["launcherId", "path", "cwd", "memberId"]),
   rulesDraft: call("member_rules_draft", ["id"]),

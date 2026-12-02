@@ -88,7 +88,7 @@ export function demoApi(): Api {
   };
   return {
     get: async () => view,
-    onboardBuild: async () => ({ members: 12, mode: "ai" }), onboardFinish: no, sort: no, updateMember: no, mergeMember: no, removeMember: no, moveSession: no, openSite: no, hideSession: no, connect: no, connectTest: no, ack: no, deskAck: async (keys: string[]) => { for (const r of rows as { key: string; state?: string; recent?: boolean }[]) if (keys.includes(r.key)) { r.recent = false; if (r.state !== "working") r.state = "off"; } }, peek: no, openSession: no,
+    onboardBuild: async () => ({ members: 12, mode: "ai" }), onboardFinish: no, sort: no, updateMember: no, mergeMember: no, removeMember: no, moveSession: no, openSite: no, openLink: no, hideSession: no, connect: no, connectTest: no, ack: no, deskAck: async (keys: string[]) => { for (const r of rows as { key: string; state?: string; recent?: boolean }[]) if (keys.includes(r.key)) { r.recent = false; if (r.state !== "working") r.state = "off"; } }, peek: no, openSession: no,
     open: no, start: no, startHandoff: no, rulesSave: no, rulesRemove: no, setTool: no, setPersona: no, setFolders: no, workFolders: async () => [], setWorkFolders: no, addRoom: no, renameRoom: no, removeRoom: no, lockRoom: no, seatMember: no, roomNotes: no, folders: async () => [], suggestTool: async () => "claude", setSettings: no, reset: no, openData: no, updateInstall: no, openArchive: no, openObsidian: no,
     handoff: async () => ({ path: "demo.md", title: "Finish the character controller", note: "## Goal\nDemo note.", fromTool: "claude-code" }),
     rulesDraft: async () => ({ rules: ["Never commit or push."], notes: "Demo." }),

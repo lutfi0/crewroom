@@ -1593,6 +1593,21 @@ pub async fn open_site(app: AppHandle, url: String) -> CmdResult {
     .await
 }
 
+/// Opens a web link the person clicked in a conversation or a terminal, in their own browser. Only
+/// http and https, and never an address that carries a user name or password.
+#[tauri::command]
+pub async fn open_link(app: AppHandle, url: String) -> CmdResult {
+    run(app, move |app| {
+        let u = tauri::Url::parse(url.trim()).map_err(|_| "not-a-link".to_string())?;
+        if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none() || !u.username().is_empty() || u.password().is_some() {
+            return Err("not-a-link".into());
+        }
+        app.opener().open_url(u.as_str(), None::<&str>).map_err(es)?;
+        Ok(Value::Null)
+    })
+    .await
+}
+
 /// Writes the Markdown archive now, then opens it.
 #[tauri::command]
 pub async fn open_archive(app: AppHandle) -> CmdResult {
