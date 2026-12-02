@@ -43,6 +43,8 @@ export function demoApi(): Api {
   };
   // Open the page with #rooms to see the office with rooms, and #rooms&visit to watch a visit happen.
   const withRooms = location.hash.includes("rooms");
+  // #onboard shows the first-run steps instead of the office.
+  const firstRun = location.hash.includes("onboard");
   if (withRooms) for (const [id, room] of [["alex", "game"], ["jamie", "game"], ["avery", "game"], ["drew", "writing"], ["casey", "research"], ["quinn", "research"], ["morgan", "research"]] as const) Object.assign(members.find((x) => x.id === id)!, { room });
   const visit = (d: number, from: string, room: string, more: object) => ({ at: iso(d), from, room, ...more });
   const view: View = {
@@ -50,10 +52,10 @@ export function demoApi(): Api {
     visits: withRooms ? [visit(0.2, "drew", "game", { fromRoom: "writing", query: "harbor level story", found: ["claude-code:a1"], why: "The blog post needs the level's name." }), visit(0.1, "riley", "game", { read: "codex:b1" })] : [],
     version: "demo",
     ready: !location.search.includes("loading"),
-    onboarded: true,
+    onboarded: !firstRun,
     lang: navigator.language.startsWith("tr") ? "tr" : "en",
     office,
-    found: [{ tool: "claude-code", conversations: 27, first: iso(25) }, { tool: "codex", conversations: 13, first: iso(20) }],
+    found: [{ tool: "claude-code", conversations: 27, first: iso(25) }, { tool: "codex", conversations: 13, first: iso(20) }, { tool: "antigravity", conversations: 6, first: iso(9) }],
     settings: { uiLanguage: "auto", aiSource: "subscription", aiTool: "", autoPlace: true, archive: true, vaultPath: "", companyName: /[#&]company=([^&]+)/.exec(decodeURIComponent(location.hash))?.[1] ?? "", notify: true, updates: true, onboarded: true, connected: location.hash === "#connected", seen: {}, appearance: "system", theme: /[#&]theme=([a-z]+)/.exec(location.hash)?.[1] ?? "classic", themeCustom: {} },
     tools: [{ id: "claude", label: "Claude Code", canStart: true, kind: "cli" as const }, { id: "codex", label: "Codex", canStart: true, kind: "cli" as const }],
     missing: [],
@@ -64,7 +66,7 @@ export function demoApi(): Api {
     agentCapable: ["claude", "codex", "kimi", "agy"],
     installed: {},
     ai: ["claude-code", "codex"],
-    aiFound: ["claude-code", "codex"],
+    aiFound: ["claude-code", "codex", "antigravity"],
     leftOut: 2,
     recent: [{ key: "codex:b1", label: "Wooden crates for the harbor level", tool: "codex", memberId: "jamie", memberName: "Jamie", placedBy: "ai", placedAt: iso(0) }],
     health: { crewSkipped: 0, tools: location.hash === "#health" ? [{ tool: "Cursor", kind: "failed", detail: "database is locked" }, { tool: "Goose", kind: "vanished", count: 12 }] : [], mcp: location.hash === "#connected" ? { at: iso(0), server: { ok: true, tools: 4, members: 10, ms: 38 }, tools: [{ tool: "claude", registered: true, current: true }, { tool: "codex", registered: true, current: false }, { tool: "agy", registered: false, current: false }] } : null },
@@ -86,7 +88,7 @@ export function demoApi(): Api {
   };
   return {
     get: async () => view,
-    onboardBuild: no, onboardFinish: no, sort: no, updateMember: no, mergeMember: no, removeMember: no, moveSession: no, openSite: no, hideSession: no, connect: no, connectTest: no, ack: no, deskAck: async (keys: string[]) => { for (const r of rows as { key: string; state?: string; recent?: boolean }[]) if (keys.includes(r.key)) { r.recent = false; if (r.state !== "working") r.state = "off"; } }, peek: no, openSession: no,
+    onboardBuild: async () => ({ members: 12, mode: "ai" }), onboardFinish: no, sort: no, updateMember: no, mergeMember: no, removeMember: no, moveSession: no, openSite: no, hideSession: no, connect: no, connectTest: no, ack: no, deskAck: async (keys: string[]) => { for (const r of rows as { key: string; state?: string; recent?: boolean }[]) if (keys.includes(r.key)) { r.recent = false; if (r.state !== "working") r.state = "off"; } }, peek: no, openSession: no,
     open: no, start: no, startHandoff: no, rulesSave: no, rulesRemove: no, setTool: no, setPersona: no, setFolders: no, workFolders: async () => [], setWorkFolders: no, addRoom: no, renameRoom: no, removeRoom: no, lockRoom: no, seatMember: no, roomNotes: no, folders: async () => [], suggestTool: async () => "claude", setSettings: no, reset: no, openData: no, updateInstall: no, openArchive: no, openObsidian: no,
     handoff: async () => ({ path: "demo.md", title: "Finish the character controller", note: "## Goal\nDemo note.", fromTool: "claude-code" }),
     rulesDraft: async () => ({ rules: ["Never commit or push."], notes: "Demo." }),

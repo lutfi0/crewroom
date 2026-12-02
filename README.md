@@ -38,15 +38,34 @@ working, who needs you and who is done.
 
 ## How to use it
 
-1. **Open Crewroom.** It looks for the AI tools on your computer and counts the conversations it
-   finds. Nothing is sent anywhere at this step.
-2. **Let it build your crew.** Crewroom asks one of your own AI tools to sort your conversations
-   into jobs, or groups them by project folder if you prefer. Each job becomes a crew member.
-3. **Check the crew.** Rename people, merge two that are really the same job, or remove one.
-4. **Watch the office.** When someone waves, click them and press **Continue** to go straight back
-   to that conversation, in the tool where it lives.
+The first start takes three short steps:
 
-That is all you need. Crewroom keeps the office up to date by itself while you work as usual.
+1. **See what it found.** Crewroom lists every AI tool on your computer and how many conversations
+   each holds, from all of them at once. Nothing is sent anywhere at this step. You can also give
+   your office a name (your company or studio).
+2. **Sort your conversations into jobs.** Pick how:
+   - **With one of your AIs** (recommended). If you have several, you choose which one: Claude
+     Code, Codex, Antigravity or Kimi Code. It reads titles and short excerpts and runs on your own
+     account and plan; nothing else is sent.
+   - **By project folder**, if you would rather send nothing at all.
+
+   <img src="docs/images/onboarding-sort.jpg" alt="Step 2: sort with one of your AIs, or by project folder" width="600" />
+
+3. **Check your crew.** Each job is now a crew member. They start as **freelancers**: a freelancer
+   gathers one job's conversations from every tool, whichever AI you used for it. Rename people,
+   merge two that are really the same job, or remove one. Below the crew you can **connect**
+   (recommended): your chats in Claude Code, Codex and Antigravity can then read what was decided in
+   the same job's other chats, in any of these tools. You can skip this and connect later in
+   Settings.
+
+   <img src="docs/images/onboarding-crew.jpg" alt="Step 3: your crew of freelancers, each with a role and its conversations" width="600" />
+
+Then you are in the office. When someone waves, click them and press **Continue** to go straight
+back to that conversation, in the tool where it lives. Crewroom keeps the office up to date by
+itself while you work as usual, and places new conversations with the right person.
+
+Later, you can make a freelancer an **agent**: you pick one AI for it, and it works there by its
+own rules (see [Agents](#agents)).
 
 ## What else it can do
 
