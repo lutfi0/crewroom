@@ -51,4 +51,6 @@ jobs:
             gh release view "$RELEASE_TAG" >/dev/null 2>&1 && break
             sleep 30
           done
-          gh release upload "$RELEASE_TAG" target/universal-apple-darwin/release/bundle/dmg/*.dmg --clobber
+          cd target/universal-apple-darwin/release/bundle/dmg
+          for f in *.dmg; do shasum -a 256 "$f" > "$f.sha256"; done
+          gh release upload "$RELEASE_TAG" *.dmg *.dmg.sha256 --clobber
