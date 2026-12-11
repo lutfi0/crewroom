@@ -1,6 +1,6 @@
 {
   "name": "crewroom-ui",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "private": true,
   "description": "Crewroom pixel-office UI, served by the Tauri app.",
   "scripts": {
