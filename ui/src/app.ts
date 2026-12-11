@@ -1,8 +1,8 @@
 import type { MemberView, OfficeState, SessionRef } from "@crewroom/core";
 import { demoApi } from "./demo.js";
 import { type DeskRow, type DeskTalk, initDesk, type TermApi } from "./desk.js";
-import { ago, aiName, appName, busyText, day, lang, setLang, t, time, toolName, where } from "./i18n.js";
-import { currentTheme, draw, drawLoading, type Hit, portrait, roomTint, SCALE, sceneHeight, setAgentInfo, setCompanyName, setRooms, setSceneLanguage, setTheme, setVisits, signIcon, toolColor } from "./office.js";
+import { ago, aiName, appName, busyText, day, type Key, lang, setLang, t, time, toolName, where } from "./i18n.js";
+import { currentTheme, draw, drawLoading, type Hit, portrait, roomTint, SCALE, sceneHeight, setAgentInfo, setCompanyName, setJobs, setRooms, setSceneLanguage, setTheme, setVisits, signIcon, toolColor } from "./office.js";
 import { shade } from "./pixel.js";
 import { CATEGORIES, THEMES, type ThemeCustom } from "./themes.js";
 
@@ -68,11 +68,20 @@ export interface View {
   recent: Recent[];
   rooms?: Room[];
   visits?: Visit[];
+  /** The manager's jobs, newest last. */
+  jobs?: Job[];
   busy?: string;
   error?: string;
   /** A newer version that can be installed. */
   update?: string;
   health?: Health;
+}
+
+/** Work the crew's manager asked someone to do. It waits for the person to start it. */
+export interface Job {
+  id: string; at: string; from: string; to: string; task: string; folder?: string; why?: string;
+  state: "asked" | "running" | "ended" | "refused" | "withdrawn" | "stopping" | "stopped" | "failed";
+  key?: string; updated: string; note?: string;
 }
 
 /** People in one room share their work; a member in none of them is in the common area. */
@@ -117,6 +126,10 @@ export interface Api {
   moveSession: Fn<[string, string], { memberId?: string }>;
   hideSession: Fn<[string, boolean?]>;
   termNew: Fn<[string | undefined, string, number, number, string?], { key: string; pasted?: boolean }>;
+  leadAdd: Fn<[], string>;
+  jobStart: Fn<[string, number, number], { key: string; pasted?: boolean }>;
+  jobRefuse: Fn<[string]>;
+  jobStop: Fn<[string]>;
   connect: Fn<[boolean], { tool: string; ok: boolean }[]>;
   connectTest: Fn<[], ConnCheck>;
   current: Fn<[string], { key: string; elsewhere: boolean }>;
@@ -303,6 +316,9 @@ function explain(e: unknown): string {
   if (msg === "open-elsewhere") return t("deskElsewhere");
   if (msg === "open-here") return t("errOpenHere");
   if (msg === "not-terminal") return t("errNotTerminal");
+  if (msg === "lead-exists") return t("errLeadExists");
+  if (msg === "job-not-waiting" || msg === "unknown-job" || msg.startsWith("job-is-")) return t("errJobGone");
+  if (msg.startsWith("no-prompt:")) return t("errNoPrompt", { tool: msg.slice(10) });
   if (msg === "close-first") return t("errCloseFirst");
   if (msg === "cannot-delete-original") return t("errNoOriginal");
   if (msg.startsWith("original-stays:")) return t("errOriginalStays");
@@ -352,6 +368,7 @@ const desk = initDesk({
     return own && view?.agentCapable.includes(own) ? cli.filter((tl) => tl.id === own) : cli;
   },
   newTerm: (memberId, tool, cols, rows, cwd) => api.termNew(memberId, tool, cols, rows, cwd),
+  jobStart: (id, cols, rows) => api.jobStart(id, cols, rows),
   openLink: (url) => void act(() => api.openLink(url)),
   folders: (memberId) => api.folders(memberId),
   remove: removeTalk,
@@ -877,7 +894,7 @@ function homeHtml(): string {
   const waiting = members().filter((m) => m.activity.presence === "waiting" && !m.limit);
   const working = members().filter((m) => m.activity.presence === "working");
   const done = members().filter((m) => m.activity.presence === "done" && !m.limit);
-  const parts: string[] = [`<h2>${esc(t("homeTitle"))}</h2>`, updateHtml(), healthHtml()];
+  const parts: string[] = [`<h2>${esc(t("homeTitle"))}</h2>`, updateHtml(), healthHtml(), leadCardHtml()];
   if (!introSeen()) {
     parts.push(`<div class="card intro"><b>${esc(t("introTitle"))}</b>
       <ul class="legend">
@@ -1201,6 +1218,7 @@ function personHtml(m: MemberView): string {
       render(true);
     });
   }
+  parts.push(leadHtml(m));
   const seat = roomIdOf(m);
   parts.push(`<h3>${esc(t("seatTitle"))}</h3><p class="small muted">${esc(t("seatWhy", { name: m.name }))}</p>
     ${roomsNow().length
@@ -1231,6 +1249,117 @@ function personHtml(m: MemberView): string {
   }
   return parts.join("");
 }
+
+const isLead = (m?: MemberView) => !!(m as unknown as { lead?: boolean } | undefined)?.lead;
+
+const leadNow = () => members().find((m) => isLead(m));
+/** The AI tools a manager conversation can be started in; the first installed one is used. */
+const LEAD_TOOLS = ["claude", "codex", "agy", "gemini", "qwen", "cursor-agent", "devin"];
+const leadTool = () => LEAD_TOOLS.find((id) => view?.tools.some((tl) => tl.id === id));
+
+/** Starts a new conversation with the manager on the desk. */
+function talkToLead(): void {
+  const m = leadNow();
+  const tool = leadTool();
+  if (!m) return;
+  if (!tool) return toast(t("leadNoTool"));
+  if (overPerson) closeOver();
+  desk.startNew(m.id, tool);
+}
+
+/** The manager on the home page: add one, or talk to it. */
+function leadCardHtml(): string {
+  const m = leadNow();
+  if (!m) {
+    return `<div class="card lead"><b>${esc(t("leadTitle"))}</b><p class="small muted">${esc(t("leadWhy"))}</p>
+      <button class="btn small" data-act="leadAdd">${esc(t("leadAdd"))}</button></div>`;
+  }
+  const waiting = (view?.jobs ?? []).filter((j) => j.state === "asked").length;
+  return `<div class="card lead"><div class="lead-row"><img alt="" data-portrait="${esc(m.id)}" data-agent="0"/><span class="grow"><b>${esc(m.name)}</b><br/><span class="small muted">${esc(waiting ? t("leadWaiting", { n: waiting }) : m.role)}</span></span>
+    <button class="btn small" data-act="leadTalk">${esc(t("leadTalk", { name: m.name }))}</button></div>
+    ${view?.settings.connected ? "" : `<p class="small warn">${esc(t("leadNeedsConnect"))}</p>`}</div>`;
+}
+
+/** The manager part of its own card: what it does, and the jobs it handed out. */
+function leadHtml(m: MemberView): string {
+  if (!isLead(m)) return "";
+  const parts = [`<h3>${esc(t("leadTitle"))}</h3><p class="small muted">${esc(t("leadWhy"))}</p>
+    <div class="row"><button class="btn small" data-act="leadTalk">${esc(t("leadTalk", { name: m.name }))}</button></div>`];
+  if (!view?.settings.connected) parts.push(`<p class="small warn">${esc(t("leadNeedsConnect"))}</p>`);
+  const mine = (view?.jobs ?? []).filter((j) => j.from === m.id).reverse().slice(0, 8);
+  parts.push(`<h4>${esc(t("leadJobs", { name: m.name }))}</h4>`);
+  if (!mine.length) return parts.join("") + `<p class="small muted">${esc(t("leadNoJobs", { name: m.name }))}</p>`;
+  parts.push(`<ul class="items jobs-list">${mine.map((j) => {
+    const live = j.key && !j.key.startsWith("new:") ? j.key : undefined;
+    const acts = [
+      live ? `<button class="link" data-act="openSession" data-key="${esc(live)}">${esc(t("jobOpen"))}</button>` : "",
+      j.state === "running" ? `<button class="link danger" data-act="jobStop" data-id="${esc(j.id)}">${esc(t("jobStop"))}</button>` : "",
+    ].join("");
+    return `<li><span class="tag job-${esc(j.state)}">${esc(t(`jobState_${j.state}` as Key))}</span><span class="grow"><b>${esc(memberById(j.to)?.name ?? j.to)}</b> · ${esc(j.task.length > 140 ? j.task.slice(0, 140) + "…" : j.task)}
+      ${j.state === "failed" && j.note ? `<br/><span class="small warn">${esc(j.note)}</span>` : ""}<br/><span class="small muted">${esc(ago(j.at))}</span> ${acts}</span></li>`;
+  }).join("")}</ul>`);
+  return parts.join("");
+}
+
+// ---------- the manager's jobs, waiting for the person ----------
+
+const jobsEl = document.createElement("div");
+jobsEl.className = "jobs";
+jobsEl.hidden = true;
+document.body.append(jobsEl);
+/** Jobs whose whole task is shown. */
+const jobOpen = new Set<string>();
+/** Jobs being started, so a second click does not start them twice. */
+const jobStarting = new Set<string>();
+let lastJobs = "";
+
+/** One card per job the manager asked for, until the person starts it or declines it. */
+function renderJobs(): void {
+  const waiting = (view?.jobs ?? []).filter((j) => j.state === "asked" && view?.onboarded);
+  const html = waiting.map((j) => {
+    const from = memberById(j.from)?.name ?? j.from;
+    const to = memberById(j.to)?.name ?? j.to;
+    const long = j.task.length > 320;
+    const text = long && !jobOpen.has(j.id) ? j.task.slice(0, 320) + "…" : j.task;
+    const busy = jobStarting.has(j.id) ? "disabled" : "";
+    return `<div class="job card" role="alert"><div class="job-h"><b>${esc(t("jobTitle", { from, to }))}</b><span class="small muted">${esc(ago(j.at))}</span></div>
+      ${j.why ? `<div class="small muted">${esc(j.why)}</div>` : ""}
+      <div class="job-task">${esc(text)}</div>
+      ${long ? `<button class="link small" data-act="jobMore" data-id="${esc(j.id)}">${esc(t(jobOpen.has(j.id) ? "jobLess" : "jobMore"))}</button>` : ""}
+      ${j.folder ? `<div class="small muted">${esc(t("jobFolder", { f: j.folder }))}</div>` : ""}
+      <p class="small muted">${esc(t("jobWhy", { to }))}</p>
+      <div class="row"><button class="btn small" data-act="jobStart" data-id="${esc(j.id)}" ${busy}>${esc(t("jobStart"))}</button><button class="btn small secondary" data-act="jobRefuse" data-id="${esc(j.id)}" ${busy}>${esc(t("jobRefuse"))}</button></div></div>`;
+  }).join("");
+  if (html === lastJobs) return;
+  lastJobs = html;
+  jobsEl.innerHTML = html;
+  jobsEl.hidden = !waiting.length;
+}
+
+jobsEl.addEventListener("click", (e) => {
+  const el = (e.target as HTMLElement).closest<HTMLElement>("[data-act]");
+  const id = el?.dataset.id;
+  if (!el || !id) return;
+  const j = view?.jobs?.find((x) => x.id === id);
+  switch (el.dataset.act) {
+    case "jobMore":
+      if (jobOpen.has(id)) jobOpen.delete(id);
+      else jobOpen.add(id);
+      return renderJobs();
+    case "jobRefuse":
+      void act(() => api.jobRefuse(id)).then((r) => r !== undefined && toast(t("jobRefused", { from: memberById(j?.from)?.name ?? "" })));
+      return;
+    case "jobStart":
+      if (!j || jobStarting.has(id)) return;
+      jobStarting.add(id);
+      renderJobs();
+      void desk.startJob(id, j.to).finally(() => {
+        jobStarting.delete(id);
+        renderJobs();
+      });
+      return;
+  }
+});
 
 function visitorHtml(key: string): string {
   const vis = view?.office?.visitors.find((x) => x.key === key);
@@ -1549,6 +1678,14 @@ function panelClick(e: MouseEvent): void {
     case "openSession":
       if (overPerson) closeOver();
       return desk.open(el.dataset.key!);
+    case "leadAdd":
+      return void act(() => api.leadAdd()).then((id) => {
+        if (id) toast(t("leadAdded", { name: memberById(id)?.name ?? "" }));
+      });
+    case "leadTalk":
+      return talkToLead();
+    case "jobStop":
+      return void act(() => api.jobStop(el.dataset.id!)).then((r) => r !== undefined && toast(t("jobStopped")));
     case "allChats":
       if (overPerson) closeOver();
       return desk.openMember(el.dataset.id!);
@@ -1812,7 +1949,7 @@ document.addEventListener("keydown", (e) => {
 });
 
 /** Who sits where: when it changes, the floor is laid out again. */
-const seating = (v?: View) => JSON.stringify([(v?.rooms ?? []).map((r) => r.id), (v?.office?.members ?? []).map((m) => (m as unknown as { room?: string }).room ?? "")]);
+const seating = (v?: View) => JSON.stringify([(v?.rooms ?? []).map((r) => r.id), (v?.office?.members ?? []).map((m) => `${(m as unknown as { room?: string }).room ?? ""}${(m as unknown as { lead?: boolean }).lead ? "*" : ""}`)]);
 
 function apply(v: View): void {
   const before = seating(view);
@@ -1826,8 +1963,10 @@ function apply(v: View): void {
         : { at: x.at, from: x.from, room: x.room ?? "", text: x.read ? (chatTitle(x.read) ?? "") : x.query ? `"${x.query}"` : "", reading: !!x.read },
     ),
   );
+  setJobs(v.jobs ?? []);
   if (seating(v) !== before) resize();
   render();
+  renderJobs();
   desk.update();
 }
 

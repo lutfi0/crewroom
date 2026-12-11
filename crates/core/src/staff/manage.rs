@@ -114,6 +114,50 @@ pub fn merge_members(crew: &Crew, from_id: &str, into_id: &str, now: Option<&str
     Ok(next)
 }
 
+/// What the crew's manager is called and does, in the person's language.
+pub struct LeadWords<'a> {
+    pub name: &'a str,
+    pub role: &'a str,
+    pub summary: &'a str,
+}
+
+/// Adds the crew's manager: one member above the jobs, whose conversations hand out work. It has no job
+/// of its own; `folder` is where its conversations are opened, so every conversation there is its own.
+/// There is only one: a second one errors with `lead-exists`. Returns the crew and the manager's id.
+pub fn add_lead(crew: &Crew, words: &LeadWords, folder: &str, now: Option<&str>) -> Result<(Crew, String)> {
+    if crew.members.iter().any(CrewMember::is_lead) {
+        return Err(anyhow!("lead-exists"));
+    }
+    let now = now.map(str::to_string).unwrap_or_else(now_iso);
+    let mut next = copy(crew);
+    let base = slug(words.name);
+    let base = if base.is_empty() { "manager".to_string() } else { base };
+    let mut id = base.clone();
+    let mut n = 2;
+    while next.members.iter().any(|m| m.id == id) {
+        id = format!("{base}-{n}");
+        n += 1;
+    }
+    let mut m = CrewMember {
+        id: id.clone(),
+        name: words.name.to_string(),
+        role: words.role.to_string(),
+        summary: words.summary.to_string(),
+        confidence: Confidence::High,
+        reason: String::new(),
+        sessions: vec![],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        profile: None,
+        extra: Map::new(),
+    };
+    m.set_lead(true);
+    m.set_work_folders(&[folder.to_string()]);
+    next.members.insert(0, m);
+    next.updated_at = now;
+    Ok((next, id))
+}
+
 /// Removes a member; their conversations are kept as "left out" so they are not placed again.
 pub fn remove_member(crew: &Crew, id: &str, now: Option<&str>) -> Result<Crew> {
     let now = now.map(str::to_string).unwrap_or_else(now_iso);
@@ -262,6 +306,20 @@ pub fn hide_session(crew: &Crew, key: &str, sessions: &[Session], now: Option<&s
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_crew_gets_one_manager_with_a_folder_of_its_own() {
+        let crew = empty_crew(Some("t"));
+        let w = LeadWords { name: "Yönetici", role: "Ekip yöneticisi", summary: "Ekibe iş dağıtır." };
+        let (crew, id) = add_lead(&crew, &w, "C:/data/manager", Some("t")).unwrap();
+        assert_eq!(id, "yonetici");
+        let m = &crew.members[0];
+        assert!(m.is_lead() && m.profile.is_none() && m.sessions.is_empty());
+        assert_eq!(m.work_folders(), vec!["C:/data/manager".to_string()]);
+        assert_eq!(add_lead(&crew, &w, "C:/x", None).unwrap_err().to_string(), "lead-exists");
+        let back: Crew = serde_json::from_value(serde_json::to_value(&crew).unwrap()).unwrap();
+        assert!(back.members[0].is_lead());
+    }
+
     use super::*;
     use crate::model::{Limit, ToolId};
     use crate::office::office_state;

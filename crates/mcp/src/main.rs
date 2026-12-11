@@ -1,5 +1,6 @@
 //! Crewroom's MCP server over stdio (newline-delimited JSON-RPC). AI tools start it themselves once
-//! the person turns on "Connect conversations" in Crewroom. Read-only. The tool logic lives in
+//! the person turns on "Connect conversations" in Crewroom. It reads; it writes down only visits and the
+//! manager's job requests, which wait for the person. The tool logic lives in
 //! `crewroom_core::mcp`.
 use crewroom_core::mcp::{handle_line, Caller, Ctx};
 use crewroom_core::store::data_dir;

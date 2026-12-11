@@ -32,6 +32,9 @@ pub fn view_now(app: &AppHandle) -> Value {
     let mut v = build_view(&g, &s.version, &s.home.to_string_lossy(), s.locale.as_deref(), now_ms());
     // Trips into closed rooms, as the AI tools' own Crewroom connection wrote them down.
     v["visits"] = serde_json::json!(crewroom_core::rooms::recent_visits(&s.dir, 40));
+    // The manager's jobs, newest last.
+    let jobs = crewroom_core::jobs::all_jobs(&s.dir);
+    v["jobs"] = serde_json::json!(jobs[jobs.len().saturating_sub(30)..]);
     v
 }
 
@@ -268,6 +271,7 @@ fn refresh_inner(app: &AppHandle) {
         g.last = Some(Arc::new(Last { sessions: r.sessions, live: r.live }));
     }
     notify_changes(app);
+    crate::commands::sync_jobs(app);
     push(app);
     crate::commands::adopt_new_terms(app);
     claim_launches_now(app);

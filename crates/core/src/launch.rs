@@ -575,6 +575,17 @@ pub fn agent_start_command(launcher_id: &str, a: &AgentRun) -> Result<String> {
     Ok(start(a))
 }
 
+/// Starts a tool as one of Crewroom's agents with `prompt` as its first message, in place of the
+/// usual hello. Errors when the tool cannot be handed a first message as an agent.
+pub fn agent_start_with(launcher_id: &str, a: &AgentRun, prompt: &str) -> Result<String> {
+    let line = agent_start_command(launcher_id, a)?;
+    let hello = format!("\"{HELLO}\"");
+    if !SAFE.is_match(prompt) || !line.ends_with(&hello) {
+        return Err(anyhow!("no-prompt:{}", launcher(launcher_id).map(|l| l.label).unwrap_or(launcher_id)));
+    }
+    Ok(format!("{}\"{prompt}\"", &line[..line.len() - hello.len()]))
+}
+
 /// A command that resumes a conversation as an agent, and whether the first message went with it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentResume {
@@ -752,6 +763,18 @@ mod tests {
         assert_eq!(path_from_shell_output("Last login...
 __CREWROOM_PATH__/a:/b__CREWROOM_PATH__"), Some("/a:/b".to_string()));
         assert_eq!(path_from_shell_output("no markers"), None);
+    }
+
+    #[test]
+    fn an_agent_can_start_on_a_task_instead_of_the_hello() {
+        let a = AgentRun { id: "kerem".into(), plugin_dir: "C:/p".into(), file: "C:/p/kerem.md".into(), brief: "C:/p/kerem.txt".into(), agy_dir: "C:/a".into(), installed: Some(true) };
+        let task = "Your manager Ada gave you a task. Read it in C:/d/jobs/j1.md and do it.";
+        assert_eq!(agent_start_with("claude", &a, task).unwrap(), format!("claude --agent kerem \"{task}\""));
+        assert_eq!(agent_start_with("agy", &a, task).unwrap(), format!("agy --agent kerem -i \"{task}\""));
+        assert!(agent_start_with("codex", &a, task).unwrap().ends_with(&format!("\"{task}\"")));
+        assert!(!agent_start_with("codex", &a, task).unwrap().contains(HELLO));
+        assert_eq!(agent_start_with("kimi", &a, task).unwrap_err().to_string(), "no-prompt:Kimi Code");
+        assert!(agent_start_with("claude", &a, "say \"hi\"").is_err());
     }
 
     #[test]

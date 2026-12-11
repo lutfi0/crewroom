@@ -94,6 +94,10 @@ rules every time.
   conversations. Another room is closed; an AI that needs something from it goes there, or asks a
   colleague at their desk, and you watch the trip. **Lock** a room to keep it to its own people: no
   AI outside it can look in or ask anyone in it.
+- **A manager.** Add one manager above the crew and tell it what needs doing; it hands each task to
+  the right person. Each job comes to you as a card, and nothing runs until you press
+  **Start**. The job then opens as a conversation on your desk, in that colleague's own AI tool,
+  which still asks you before anything risky. You can decline a job, and stop one that is running.
 - **Tells you when you are needed.** A notification appears when an AI is waiting for your answer.
 - **Keeps your history.** Some tools delete old conversations. Crewroom saves its own readable copy
   as plain notes, one per conversation, that you can open in any notes app.
@@ -233,7 +237,8 @@ does it from the command line.
   project folders you tick for an agent, its own marked section of `CLAUDE.md` or `AGENTS.md` (in a
   git repository those files are added to `.gitignore`).
 - "Connect conversations" also changes your AI tools' own settings, and "Disconnect" undoes every
-  one of these. It registers the read-only `crewroom` MCP server, adds the rule `mcp__crewroom`
+  one of these. It registers the `crewroom` MCP server, which reads and writes down only two things: visits,
+  and the manager's job requests. A job request starts nothing until you press Start. The setup adds the rule `mcp__crewroom`
   to Claude Code's `permissions.allow` (and approves the four tools in Codex's `config.toml`) so
   they run without asking each time, and adds one block, between `<!-- crewroom:start -->` and
   `<!-- crewroom:end -->`, to Claude Code's user-level `~/.claude/CLAUDE.md` and Codex's
@@ -328,7 +333,7 @@ members, and names or roles you edited in `crew.json` are kept.
 | Path | What |
 |---|---|
 | `crates/core` | `crewroom-core`: history readers, staffing, agents, handoff, archive, office state, MCP tools |
-| `crates/mcp` | `crewroom-mcp`: the read-only MCP server (stdio) that lets a chat read the same member's other chats |
+| `crates/mcp` | `crewroom-mcp`: the MCP server (stdio) that lets a chat read the same member's other chats, and lets the manager ask for work |
 | `crates/cli` | `crewroom-cli`: the command line |
 | `src-tauri` | `crewroom-app`: the desktop app (commands, scan loop, notifications) |
 | `ui` | The pixel-office interface (TypeScript, bundled with esbuild into `ui/dist`) |

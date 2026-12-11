@@ -108,6 +108,19 @@ impl CrewMember {
         };
     }
 
+    /// The crew's manager: its conversations can hand work to the others, each job started by the person.
+    pub fn is_lead(&self) -> bool {
+        self.extra.get("lead") == Some(&Value::Bool(true))
+    }
+
+    pub fn set_lead(&mut self, on: bool) {
+        if on {
+            self.extra.insert("lead".into(), Value::Bool(true));
+        } else {
+            self.extra.remove("lead");
+        }
+    }
+
     pub fn set_work_folders(&mut self, folders: &[String]) {
         if folders.is_empty() {
             self.extra.remove("workFolders");

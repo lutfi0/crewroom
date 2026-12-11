@@ -1219,13 +1219,17 @@ function roomIdOf(m: MemberView, known: RoomInfo[]): string | undefined {
  * The areas of the floor, top to bottom: one walled room for each room the person opened, then the common
  * area, the open floor for everyone who sits in no room. Only a room the person opened ever gets walls.
  */
-function zoneList(members: MemberView[], known: RoomInfo[]): Zone[] {
+function zoneList(members: MemberView[], known: RoomInfo[], live = false): Zone[] {
   const words = ZONE_WORDS[lang];
   const staffFirst = (list: MemberView[]) => [...list.filter((m) => m.profile), ...list.filter((m) => !m.profile)];
   const z = (key: string, label: string, empty: string, list: MemberView[], tint = "", locked = false): Zone => ({ key, label, empty, members: list, headY: 0, y: 0, end: 0, x: 6, cols: 1, room: !!tint, tint, locked, back: false });
+  // The crew's manager has an office of its own, before every room, whatever room it was seated in.
+  const lead = live ? members.find(isLeadMember) : undefined;
+  const rest = lead ? members.filter((m) => m !== lead) : members;
   return [
-    ...known.map((r, i) => z(`room:${r.id}`, r.name.toLocaleUpperCase(lang).slice(0, 18), words.emptyRoom, staffFirst(members.filter((m) => roomIdOf(m, known) === r.id)), roomTint(i), !!r.locked)),
-    z("common", words.common, words.nobody, staffFirst(members.filter((m) => !roomIdOf(m, known)))),
+    ...(lead ? [z("lead", words.lead, "", [lead], LEAD_TINT)] : []),
+    ...known.map((r, i) => z(`room:${r.id}`, r.name.toLocaleUpperCase(lang).slice(0, 18), words.emptyRoom, staffFirst(rest.filter((m) => roomIdOf(m, known) === r.id)), roomTint(i), !!r.locked)),
+    z("common", words.common, words.nobody, staffFirst(rest.filter((m) => !roomIdOf(m, known)))),
   ];
 }
 
@@ -1843,13 +1847,17 @@ export function drawLoading(c: Ctx, t: number): void {
 /** Scene height needed to show these members' desks at scene width `w`. */
 export function sceneHeight(w: number, members: MemberView[]): number {
   // 46 = the lobby row (visitors and the HI sign) under the last desk's name tags.
-  return layout(w, 0, zoneList(members, rooms)).end + 46;
+  return layout(w, 0, zoneList(members, rooms, true)).end + 46;
 }
 
 const ZONE_WORDS = {
-  en: { common: "COMMON AREA", emptyRoom: "EMPTY ROOM", nobody: "NOBODY HERE" },
-  tr: { common: "ORTAK ALAN", emptyRoom: "BOŞ ODA", nobody: "KİMSE YOK" },
+  en: { common: "COMMON AREA", emptyRoom: "EMPTY ROOM", nobody: "NOBODY HERE", lead: "MANAGER", task: "Task" },
+  tr: { common: "ORTAK ALAN", emptyRoom: "BOŞ ODA", nobody: "KİMSE YOK", lead: "YÖNETİCİ", task: "Görev" },
 };
+
+/** The carpet of the manager's office. */
+const LEAD_TINT = "#8c3a55";
+const isLeadMember = (m: MemberView) => !!(m as unknown as { lead?: boolean }).lead;
 
 /** One room: its carpet, four walls with a face to them, an open door at the front and the sign with its name. */
 function roomBox(c: Ctx, z: Zone): void {
@@ -1915,6 +1923,12 @@ function roomBox(c: Ctx, z: Zone): void {
     text(c, z.empty, z.x + 12, z.y + 12, INK);
     return;
   }
+  if (z.key === "lead") {
+    const fx = z.x + (n % z.cols) * CELL_W, fy = z.y + Math.floor(n / z.cols) * CELL_H;
+    jobBoard(c, fx + 8, fy + 6);
+    plant(c, fx + 46, fy + 6);
+    return;
+  }
   // The free place gets a rug and a plant: this is where a guest from another room stands.
   if (n % z.cols !== 0) {
     const fx = z.x + (n % z.cols) * CELL_W, fy = z.y + Math.floor(n / z.cols) * CELL_H;
@@ -1926,6 +1940,56 @@ function roomBox(c: Ctx, z: Zone): void {
     px(c, trim, fx + 13, fy + 34, 1, 8);
     px(c, trim, fx + 50, fy + 34, 1, 8);
     plant(c, fx + 44, fy + 6);
+  }
+}
+
+/** The manager's jobs, as the board in its office shows them. */
+let board = { waiting: 0, running: 0 };
+/** Jobs already seen at work, so each hand-over is walked once. Undefined until the first list arrives. */
+let jobsSeen: Set<string> | undefined;
+
+export interface JobNote { id: string; from: string; to: string; state: string; task: string }
+
+/**
+ * The manager's jobs as the app reports them. The board in its office shows the ones waiting for the person
+ * and the ones at work; a job that has just started sends the manager to that colleague's desk with it.
+ */
+export function setJobs(list: JobNote[]): void {
+  board = { waiting: list.filter((j) => j.state === "asked").length, running: list.filter((j) => j.state === "running").length };
+  const running = list.filter((j) => j.state === "running");
+  if (!jobsSeen) {
+    jobsSeen = new Set(running.map((j) => j.id));
+    return;
+  }
+  const now = performance.now();
+  for (const j of running) {
+    if (jobsSeen.has(j.id)) continue;
+    jobsSeen.add(j.id);
+    const free = trips.filter((x) => x.from === j.from).reduce((a, x) => Math.max(a, x.stayUntil + WALK_MS), now);
+    const task = j.task.replace(/\s+/g, " ").trim();
+    trips.push({ from: j.from, room: "", to: j.to, id: `job:${j.id}`, start: free, stayUntil: free + WALK_MS + STAY_MS, text: task.length > 60 ? task.slice(0, 60) + "…" : task, reading: false, job: true });
+  }
+}
+
+/** A cork board, 34 by 24 pixels: a yellow note for each job waiting for the person, a white one for each at work. */
+function jobBoard(c: Ctx, x: number, y: number): void {
+  obox(c, x, y, 34, 24, "#a8743f", { glint: false });
+  px(c, "#bf8a52", x + 2, y + 2, 30, 20);
+  const notes = [...Array<string>(Math.min(board.waiting, 4)).fill("#ffe680"), ...Array<string>(Math.min(board.running, 6)).fill(CREAM)].slice(0, 6);
+  notes.forEach((color, i) => {
+    const nx = x + 4 + (i % 3) * 9, ny = y + 4 + Math.floor(i / 3) * 9;
+    px(c, INK, nx, ny, 8, 8);
+    px(c, color, nx + 1, ny + 1, 6, 6);
+    px(c, shade(color, -0.25), nx + 2, ny + 3, 4, 1);
+    px(c, shade(color, -0.25), nx + 2, ny + 5, 3, 1);
+    px(c, "#e0605a", nx + 3, ny, 2, 1);
+  });
+  if (board.waiting) {
+    // Something waits for the person: a red tab on the board's corner.
+    px(c, INK, x + 27, y - 3, 8, 8);
+    px(c, "#e0605a", x + 28, y - 2, 6, 6);
+    px(c, CREAM, x + 30, y - 1, 2, 3);
+    px(c, CREAM, x + 30, y + 3, 2, 1);
   }
 }
 
@@ -1963,7 +2027,7 @@ function zones(c: Ctx, L: Layout): void {
  * One walk across the office. A look goes to a room and stands on its rug; a question (`to`) goes to that
  * colleague's desk and waits there until the answer is in.
  */
-interface Trip { from?: string; room: string; start: number; stayUntil: number; text: string; reading: boolean; to?: string; id?: string; answered?: number; failed?: boolean }
+interface Trip { from?: string; room: string; start: number; stayUntil: number; text: string; reading: boolean; to?: string; id?: string; answered?: number; failed?: boolean; job?: boolean }
 const trips: Trip[] = [];
 /** The newest visit already handled; undefined until the first list arrives, whose history is not replayed. */
 let visitsSeen: string | undefined;
@@ -2032,7 +2096,7 @@ function awayNow(t: number): Set<string> {
 function askedNow(t: number): Map<string, "working" | "done"> {
   const out = new Map<string, "working" | "done">();
   for (const tr of trips) {
-    if (!tr.to || t < tr.start + WALK_MS || t >= tr.stayUntil) continue;
+    if (!tr.to || tr.job || t < tr.start + WALK_MS || t >= tr.stayUntil) continue;
     // Someone asked twice at once keeps working until the last answer is out.
     const state = tr.answered !== undefined && t >= tr.answered && !tr.failed ? "done" : "working";
     if (out.get(tr.to) !== "working") out.set(tr.to, state);
@@ -2122,6 +2186,13 @@ function walkers(c: Ctx, L: Layout, deskAt: Map<string, [number, number]>, t: nu
     if (who?.profile) badge(c, x, y);
     const answered = tr.answered !== undefined && t >= tr.answered;
     probe.walkers.push({ from: tr.from, room: tr.room, to: tr.to, phase: going ? "going" : there ? "there" : "back", x, y, text: tr.text, answered });
+    if (host && tr.job) {
+      // A job: the manager carries the task to the colleague's desk and leaves it there.
+      if (going) labels.push({ text: `→ ${host.name}`, x: x + 7, y: y + 24, maxW: 96 });
+      else if (there && tr.text) labels.push({ text: `${ZONE_WORDS[lang].task}: ${tr.text}`, x: hostDesk![0] + 32, y: hostDesk![1] + 74, maxW: 150 });
+      if (going) sign(c, "book", x + 3, y - 11);
+      continue;
+    }
     if (host) {
       // A question: the visitor asks until the colleague has answered. The answer hangs under the colleague's desk.
       if (there && !answered) bubble(c, x + 7, y - 12, "?", t);
@@ -2138,7 +2209,7 @@ function walkers(c: Ctx, L: Layout, deskAt: Map<string, [number, number]>, t: nu
 
 /** `live` is the real office: it shows the rooms and the visits. Without it (a theme preview) everyone is on the open floor. */
 export function draw(c: Ctx, w: number, h: number, state: OfficeState | undefined, selected: string | undefined, t: number, live = false): DrawResult {
-  const L = layout(w, h, state ? zoneList(state.members, live ? rooms : []) : []);
+  const L = layout(w, h, state ? zoneList(state.members, live ? rooms : [], live) : []);
   const hits: Hit[] = [];
   const labels: Label[] = [];
   room(c, L, t);

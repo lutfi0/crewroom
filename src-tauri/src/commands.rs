@@ -10,13 +10,14 @@ use crate::state::*;
 use crewroom_core::focus::{focus_request, focus_session};
 use crewroom_core::handoff::{write_handoff, HandoffMember, HandoffOpts, ReadTurnsOpts};
 use crewroom_core::talk::read_talk;
+use crewroom_core::jobs::{self, JobState};
 use crewroom_core::launch::{
-    agent_resume_command, agent_start_command, app_path, launcher, open_app, open_terminal, resume_command, resume_with_prompt, save_handoff, start_with_handoff, start_work, suggested_launcher, AgentResume,
+    agent_resume_command, agent_start_command, agent_start_with, is_safe_text, profile_prompt, app_path, launcher, open_app, open_terminal, resume_command, resume_with_prompt, save_handoff, start_with_handoff, start_work, suggested_launcher, AgentResume,
     Launcher, LauncherKind, LAUNCHERS,
 };
 use crewroom_core::redact::{redact, RedactOpts};
 use crewroom_core::staff::crew::{empty_crew, now_iso, project_folder, ref_key, session_key, session_ref, Crew, CrewMember, MemberProfile, PlacedBy, Unplaced};
-use crewroom_core::staff::manage::{hide_session, hire_for_session, mark_placed, merge_members, move_session, remove_member, HireOpts};
+use crewroom_core::staff::manage::{add_lead, LeadWords, hide_session, hire_for_session, mark_placed, merge_members, move_session, remove_member, HireOpts};
 use crewroom_core::staff::native::{accepts_tool, agent_tool, bound_tool};
 use crewroom_core::staff::persona::clean_persona;
 use crewroom_core::staff::placement::{folder_staff, pending_sessions};
@@ -576,6 +577,8 @@ pub fn adopt_new_terms(app: &AppHandle) {
         if let Some(s) = hit {
             let to = session_key(s);
             if crate::term::rename(app, &key, &to) {
+                // A job started in this terminal follows its conversation to the real key.
+                let _ = jobs::rekey(&st(app).dir, &key, &to);
                 taken.insert(to);
             }
         }
@@ -602,7 +605,14 @@ fn new_uuid() -> String {
 /// with their brief), or for nobody yet. Returns the terminal and the key it is listed under.
 #[tauri::command]
 pub async fn term_new(app: AppHandle, member: Option<String>, tool: String, cols: u16, rows: u16, cwd: Option<String>) -> CmdResult {
-    run(app, move |app| {
+    run(app, move |app| new_term(app, member, tool, cols, rows, cwd, None)).await
+}
+
+/// Starts a new conversation in a terminal here: for a member (in their own AI tool when `tool` is
+/// empty) or for nobody yet. `prompt` is its first message, for a job; a tool that cannot be handed
+/// one errors with `no-prompt:<tool>`.
+fn new_term(app: &AppHandle, member: Option<String>, tool: String, cols: u16, rows: u16, cwd: Option<String>, prompt: Option<String>) -> CmdResult {
+    {
         let (crew, last, tools) = snapshot(app);
         let ids: Vec<String> = tools.iter().map(|t| t.id.to_string()).collect();
         let empty = vec![];
@@ -625,15 +635,39 @@ pub async fn term_new(app: AppHandle, member: Option<String>, tool: String, cols
             Some("~") => None,
             Some(c) if Path::new(c).is_dir() => Some(c.to_string()),
             Some(c) => return Err(format!("not-a-folder:{c}")),
-            None => m.as_ref().and_then(|m| start_folder(&m.sessions, sessions, None)),
+            // The manager always works in its own folder; others where they worked last, else in a folder assigned to them.
+            None => m.as_ref().and_then(|m| {
+                let own = m.work_folders().into_iter().find(|f| Path::new(f).is_dir());
+                if m.is_lead() {
+                    own
+                } else {
+                    start_folder(&m.sessions, sessions, None).or(own)
+                }
+            }),
         };
         let mut paste: Option<String> = None;
         let mut with_rules = false;
+        let no_prompt = || format!("no-prompt:{}", l.label);
         let mut line = match &m {
             Some(m) if m.profile.is_some() && agent_tool(l.id).is_some() => {
                 let a = agent_run(app, m)?.ok_or("This member has no agent files.")?;
                 with_rules = true;
-                agent_start_command(l.id, &a).map_err(es)?
+                match &prompt {
+                    Some(p) => agent_start_with(l.id, &a, p).map_err(es)?,
+                    None => agent_start_command(l.id, &a).map_err(es)?,
+                }
+            }
+            Some(m) if prompt.is_some() => {
+                let profile = save_profile_file(&st(app).dir, m).map_err(es)?.map(|p| path_str(&p));
+                with_rules = profile.is_some();
+                let first = match &profile {
+                    Some(p) => format!("{} {}", profile_prompt(p).split(" Then ").next().unwrap_or_default(), prompt.as_deref().unwrap_or_default()),
+                    None => prompt.clone().unwrap_or_default(),
+                };
+                match l.start {
+                    Some(start) if is_safe_text(&first) => start(&first),
+                    _ => return Err(no_prompt()),
+                }
             }
             Some(m) => {
                 let profile = save_profile_file(&st(app).dir, m).map_err(es)?.map(|p| path_str(&p));
@@ -680,8 +714,159 @@ pub async fn term_new(app: AppHandle, member: Option<String>, tool: String, cols
         opened["pasted"] = json!(paste.is_some());
         opened["withRules"] = json!(with_rules);
         Ok(opened)
+    }
+}
+
+// ---------- the manager's jobs ----------
+
+/// Adds the crew's manager: one member above the jobs, whose conversations hand out work. Its
+/// conversations open in a folder of its own inside Crewroom's, so each one there is the manager's.
+#[tauri::command]
+pub async fn lead_add(app: AppHandle) -> CmdResult {
+    run(app, move |app| {
+        let folder = st(app).dir.join("manager");
+        std::fs::create_dir_all(&folder).map_err(es)?;
+        let words = if lang_of(app) == "tr" {
+            LeadWords { name: "Yönetici", role: "Ekip yöneticisi", summary: "Ekibe iş dağıtır, işleri takip eder ve sana özetler." }
+        } else {
+            LeadWords { name: "Manager", role: "Crew manager", summary: "Hands out work to the crew, follows it and sums it up for you." }
+        };
+        let id = update_crew(app, |c| {
+            let (next, id) = add_lead(c, &words, &path_str(&folder), None).map_err(es)?;
+            *c = next;
+            Ok(id)
+        })?;
+        push(app);
+        Ok(json!(id))
     })
     .await
+}
+
+/// What the person reads when a job could not be started.
+fn job_failure(e: &str) -> String {
+    match e.strip_prefix("no-prompt:") {
+        Some(tool) => format!("{tool} cannot be started with a task from Crewroom"),
+        None => e.chars().take(200).collect(),
+    }
+}
+
+/// The person starts a job the manager asked for: the worker's conversation opens in a terminal on
+/// the desk, with the task as its first message.
+#[tauri::command]
+pub async fn job_start(app: AppHandle, id: String, cols: u16, rows: u16) -> CmdResult {
+    run(app, move |app| {
+        let dir = st(app).dir.clone();
+        let j = jobs::get(&dir, &id).ok_or("unknown-job")?;
+        if j.state != JobState::Asked {
+            return Err("job-not-waiting".into());
+        }
+        let crew = snapshot(app).0;
+        let worker = member_of(&crew, &j.to)?.name.clone();
+        let manager = crew.members.iter().find(|m| m.id == j.from).map(|m| m.name.clone()).unwrap_or_default();
+        let file = jobs::write_task_file(&dir, &j, &manager, &worker).map_err(es)?;
+        let prompt = jobs::job_prompt(&manager, &path_str(&file));
+        match new_term(app, Some(j.to.clone()), String::new(), cols, rows, j.folder.clone(), Some(prompt)) {
+            Ok(opened) => {
+                jobs::advance(&dir, &id, &[JobState::Asked], JobState::Running, opened["key"].as_str(), None).map_err(es)?;
+                push(app);
+                Ok(opened)
+            }
+            Err(e) => {
+                let _ = jobs::advance(&dir, &id, &[JobState::Asked], JobState::Failed, None, Some(&job_failure(&e)));
+                push(app);
+                Err(e)
+            }
+        }
+    })
+    .await
+}
+
+/// The person declines a job the manager asked for.
+#[tauri::command]
+pub async fn job_refuse(app: AppHandle, id: String) -> CmdResult {
+    run(app, move |app| {
+        jobs::advance(&st(app).dir, &id, &[JobState::Asked], JobState::Refused, None, None).map_err(es)?;
+        push(app);
+        Ok(Value::Null)
+    })
+    .await
+}
+
+/// The person stops a job at work: its terminal is closed, the conversation stays.
+#[tauri::command]
+pub async fn job_stop(app: AppHandle, id: String) -> CmdResult {
+    run(app, move |app| {
+        let dir = st(app).dir.clone();
+        let j = jobs::advance(&dir, &id, &[JobState::Running, JobState::Stopping], JobState::Stopped, None, None).map_err(es)?;
+        if let Some(k) = &j.key {
+            crate::term::close(k);
+        }
+        push(app);
+        Ok(Value::Null)
+    })
+    .await
+}
+
+/// Keeps the jobs in step with their terminals: a job whose terminal closed has ended, one the manager
+/// asked to stop is stopped. Says whether anything changed, and tells the person about new jobs.
+pub fn sync_jobs(app: &AppHandle) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<Option<HashSet<String>>>> = OnceLock::new();
+    let dir = st(app).dir.clone();
+    let all = jobs::all_jobs(&dir);
+    let mut changed = false;
+    let mut fresh = vec![];
+    {
+        let mut seen = SEEN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        // The jobs already waiting when Crewroom starts are on the screen; only later ones are announced.
+        let first = seen.is_none();
+        let seen = seen.get_or_insert_with(HashSet::new);
+        for j in all.iter().filter(|j| j.state == JobState::Asked) {
+            if seen.insert(j.id.clone()) && !first {
+                fresh.push(j.clone());
+            }
+        }
+    }
+    for j in &all {
+        match j.state {
+            JobState::Stopping => {
+                if let Some(k) = &j.key {
+                    crate::term::close(k);
+                }
+                changed |= jobs::advance(&dir, &j.id, &[JobState::Stopping], JobState::Stopped, None, None).is_ok();
+            }
+            JobState::Running if !j.key.as_deref().map_or(false, crate::term::is_open) => {
+                changed |= jobs::advance(&dir, &j.id, &[JobState::Running], JobState::Ended, None, None).is_ok();
+            }
+            _ => {}
+        }
+    }
+    if !fresh.is_empty() {
+        changed = true;
+        notify_jobs(app, &fresh);
+    }
+    changed
+}
+
+fn notify_jobs(app: &AppHandle, fresh: &[jobs::Job]) {
+    use tauri::Manager;
+    use tauri_plugin_notification::NotificationExt;
+    let (crew, notify, lang) = {
+        let s = st(app);
+        let g = s.lock();
+        (g.crew.clone(), g.settings.notify, s.lang(&g))
+    };
+    let focused = app.get_webview_window("main").and_then(|w| w.is_focused().ok()).unwrap_or(false);
+    if !notify || focused {
+        return;
+    }
+    let name = |id: &str| crew.members.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_default();
+    for j in fresh {
+        let title = if lang == "tr" { format!("{} bir iş vermek istiyor", name(&j.from)) } else { format!("{} wants to hand out a job", name(&j.from)) };
+        let task: String = j.task.chars().take(120).collect();
+        let body = if lang == "tr" { format!("{} için: {task}. Başlatmak Crewroom'da senin elinde.", name(&j.to)) } else { format!("For {}: {task}. It starts only when you start it in Crewroom.", name(&j.to)) };
+        let _ = app.notification().builder().title(title).body(body).show();
+    }
 }
 
 /// The files a tool keeps one conversation in, for the tools that keep each conversation in files of

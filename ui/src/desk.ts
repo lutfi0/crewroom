@@ -79,6 +79,8 @@ export interface DeskDeps {
   resume(key: string): void;
   /** The terminal tools a new conversation can be started in: for this member, or for nobody yet. */
   tools(memberId?: string): DeskTool[];
+  /** Starts a job the manager asked for, in a terminal here, and says which key it is listed under. */
+  jobStart?(id: string, cols: number, rows: number): Promise<{ key: string; pasted?: boolean }>;
   /** Starts a new conversation in a clean terminal here and says which key it is listed under. */
   newTerm(memberId: string | undefined, tool: string, cols: number, rows: number, cwd?: string): Promise<{ key: string; pasted?: boolean }>;
   /** The folders a member's conversations were opened in, the one used last first. */
@@ -114,6 +116,8 @@ export interface Desk {
   counts(): Record<string, number>;
   /** Starts a new conversation in a clean terminal here, for a member or for nobody yet, and shows it. */
   startNew(memberId: string | undefined, tool: string): void;
+  /** Starts a job the manager asked for, in its worker's terminal here, and shows it. */
+  startJob(id: string, memberId: string): Promise<boolean>;
   /** Shows the desk with one member's conversations unfolded. */
   openMember(id: string): void;
   close(): void;
@@ -565,9 +569,14 @@ export function initDesk(d: DeskDeps): Desk {
   }
 
   function startNew(memberId: string | undefined, tool: string, cwd?: string): void {
+    void begin(memberId, (cols, rows) => d.newTerm(memberId, tool, cols, rows, cwd), tool);
+  }
+
+  /** Opens a new conversation's terminal here, started by `start`, and shows it. */
+  function begin(memberId: string | undefined, start: (cols: number, rows: number) => Promise<{ key: string; pasted?: boolean }>, tool = ""): Promise<boolean> {
     show(true);
     const size = openKey ? terms.get(openKey)?.fit.proposeDimensions() : undefined;
-    void d.newTerm(memberId, tool, size?.cols || 120, size?.rows || 32, cwd).then(
+    return start(size?.cols || 120, size?.rows || 32).then(
       async (r) => {
         modeOf.set(r.key, true);
         wantStart.add(r.key);
@@ -577,8 +586,12 @@ export function initDesk(d: DeskDeps): Desk {
         if (r.pasted) d.toast(t("startedPaste", { tool: d.tools(memberId).find((x) => x.id === tool)?.label ?? tool }));
         render();
         await refresh();
+        return true;
       },
-      (e) => d.toast(d.explain(e)),
+      (e) => {
+        d.toast(d.explain(e));
+        return false;
+      },
     );
   }
 
@@ -608,7 +621,8 @@ export function initDesk(d: DeskDeps): Desk {
       by.set(id, [...(by.get(id) ?? []), r]);
     }
     // People who are at work come first, then whoever talked last. Rows already come newest first.
-    const rank = (m: MemberView) => (m.activity.presence === "off" ? 1 : 0);
+    // The crew's manager stays on top: it is where work is handed out.
+    const rank = (m: MemberView) => ((m as unknown as { lead?: boolean }).lead ? -1 : m.activity.presence === "off" ? 1 : 0);
     const people = d.members().filter((m) => by.has(m.id)).sort((a, b) => rank(a) - rank(b) || (by.get(b.id)![0]!.lastAt ?? "").localeCompare(by.get(a.id)![0]!.lastAt ?? ""));
     order = [];
     // What is going on right now, across everyone: who needs an answer, who is at work, who just finished.
@@ -733,8 +747,7 @@ export function initDesk(d: DeskDeps): Desk {
         const r = rowOf(k);
         const title = r ? (r.isNew ? t("deskNew") : r.title || t("deskUntitled")) : t("deskUntitled");
         const p = r ? presenceOf(r) : undefined;
-        const short = title.length > 26 ? `${title.slice(0, 25)}…` : title;
-        return `<span class="dtab ${k === openKey ? "on" : ""}"><button role="tab" aria-selected="${k === openKey}" data-tab="${esc(k)}" title="${esc(`${title}${i < 9 ? ` (Ctrl+${i + 1})` : ""}`)}">${p ? `<span class="dot ${p}"></span>` : ""}${esc(short)}${runsHere(k) ? ` <span class="here">&gt;_</span>` : ""}</button><button class="dtab-x" data-untab="${esc(k)}" title="${esc(t("deskTabClose"))}" aria-label="${esc(t("deskTabClose"))}">×</button></span>`;
+        return `<span class="dtab ${k === openKey ? "on" : ""}"><button role="tab" aria-selected="${k === openKey}" data-tab="${esc(k)}" title="${esc(`${title}${i < 9 ? ` (Ctrl+${i + 1})` : ""}`)}">${p ? `<span class="dot ${p}"></span>` : ""}<span class="dtab-t">${esc(title)}</span>${runsHere(k) ? ` <span class="here">&gt;_</span>` : ""}</button><button class="dtab-x" data-untab="${esc(k)}" title="${esc(t("deskTabClose"))}" aria-label="${esc(t("deskTabClose"))}">×</button></span>`;
       })
       .join("");
   }
@@ -745,6 +758,7 @@ export function initDesk(d: DeskDeps): Desk {
     last.tabs = html;
     tabsEl.innerHTML = html;
     tabsEl.hidden = !html;
+    tabsEl.querySelector(".dtab.on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
 
   function addTab(key: string): void {
@@ -1383,6 +1397,16 @@ export function initDesk(d: DeskDeps): Desk {
     if (el?.dataset.untab) return closeTab(el.dataset.untab);
     if (el?.dataset.tab) select(el.dataset.tab);
   });
+  // The tabs scroll sideways with the mouse wheel, since their scrollbar is hidden.
+  tabsEl.addEventListener(
+    "wheel",
+    (e) => {
+      if (tabsEl.scrollWidth <= tabsEl.clientWidth || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+      tabsEl.scrollLeft += e.deltaY;
+      e.preventDefault();
+    },
+    { passive: false },
+  );
   // A middle click closes a tab, as in a browser.
   tabsEl.addEventListener("auxclick", (e) => {
     const k = (e.target as HTMLElement).closest<HTMLElement>("[data-tab]")?.dataset.tab;
@@ -1761,6 +1785,7 @@ export function initDesk(d: DeskDeps): Desk {
       return n;
     },
     startNew,
+    startJob: (id, memberId) => (d.jobStart ? begin(memberId, (cols, rows) => d.jobStart!(id, cols, rows)) : Promise.resolve(false)),
     openMember(id) {
       show(true);
       query = "";

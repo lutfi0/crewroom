@@ -1,7 +1,8 @@
 //! Crewroom's shared memory, offered to AI tools over MCP. A conversation asks which crew member it
 //! belongs to and reads that member's other conversations, in any tool, and those of the member's room.
-//! Another room is closed: looking there is a visit, and the visit log is the only thing written here.
-//! Nothing else writes to Crewroom or to the tools.
+//! Another room is closed: looking there is a visit, written down in the visit log. The crew's manager
+//! can also ask for work to be done (`crew_assign`): the job is written down and waits for the person
+//! to start it in Crewroom. Nothing else writes to Crewroom, and nothing here writes to the tools.
 use crate::archive::{archive_dir, fold_text, tool_name, IndexEntry};
 use crate::paths::home_dir;
 use crate::rooms::{can_reach, closed_rooms, locked_out, mates, reach, room_of, Room, Visit};
@@ -263,6 +264,10 @@ pub fn crew_context(ctx: &Ctx, caller: &Caller, member: Option<&str>) -> Result<
     lines.push(format!("## Their other conversations, newest first ({})", m.sessions.len()));
     lines.push("Use crew_search to find something in them and crew_read with an id in [brackets] to read one.".into());
     lines.extend(list_conversations(m, &index, &hidden));
+    if m.is_lead() && !*STARTED_ASKED {
+        lines.push(String::new());
+        lines.extend(lead_brief(ctx, &crew, m));
+    }
     let closed = closed_rooms(&crew, Some(m));
     if !closed.is_empty() {
         lines.push(String::new());
@@ -786,6 +791,221 @@ pub fn crew_ask(ctx: &Ctx, caller: &Caller, ask: &AskMember, runner_for: &dyn Fn
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// The manager: handing work to the crew
+// ---------------------------------------------------------------------------------------------
+
+/// What the manager is told about its part, in crew_context.
+fn lead_brief(ctx: &Ctx, crew: &Crew, m: &CrewMember) -> Vec<String> {
+    let mut lines = vec![
+        format!("## {} is the crew's manager", m.name),
+        "You can hand work to the people below with crew_assign. The person sees every job and starts it, or declines it, in Crewroom: nothing runs before they do. Once started, the colleague works in their own AI tool, in a conversation on the person's desk, and that tool asks the person before anything risky.".into(),
+        "Give one clear task per job, with what the colleague needs to know and what done looks like. Follow the jobs with crew_jobs and read a colleague's conversation with crew_read. Tell the person what you handed out and to whom.".into(),
+        String::new(),
+        "Who can take work:".into(),
+    ];
+    for x in crew.members.iter().filter(|x| x.id != m.id) {
+        let note = if locked_out(crew, Some(m), x).is_some() { " (in a locked room: cannot be given work)" } else { "" };
+        lines.push(format!("- {} \u{b7} {}{note}", x.name, x.role));
+    }
+    let open: Vec<_> = crate::jobs::all_jobs(&ctx.data_dir).into_iter().filter(|j| j.from == m.id && j.state.is_open()).collect();
+    if !open.is_empty() {
+        lines.push(String::new());
+        lines.push(format!("Open jobs: {} (at most {} at once). crew_jobs shows them.", open.len(), crate::jobs::MAX_OPEN));
+    }
+    lines
+}
+
+fn name_of(crew: &Crew, id: &str) -> String {
+    crew.members.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_else(|| id.to_string())
+}
+
+/// The caller as the crew's manager, or the words that say why it is not one.
+fn as_lead<'a>(ctx: &Ctx, caller: &Caller, crew: &'a Crew) -> std::result::Result<&'a CrewMember, String> {
+    if *STARTED_ASKED {
+        return Err("You are answering a colleague's question right now, so you cannot hand out work.".into());
+    }
+    match detect_member(crew, caller, ctx.home.as_deref()).member {
+        Some(m) if m.is_lead() => Ok(m),
+        Some(m) => Err(format!("Only the crew's manager hands out work, and {} is not the manager. The person makes someone the manager in Crewroom, on that member's card.", m.name)),
+        None => Err("Crewroom could not tell which crew member this conversation belongs to, so it cannot hand out work from here.".into()),
+    }
+}
+
+pub struct AssignJob<'a> {
+    pub member: &'a str,
+    pub task: &'a str,
+    pub folder: Option<&'a str>,
+    pub why: Option<&'a str>,
+}
+
+/// Asks for a job to be done by someone on the crew. It is written down and waits: the person starts
+/// it in Crewroom, or declines it.
+pub fn crew_assign(ctx: &Ctx, caller: &Caller, ask: &AssignJob) -> Result<String> {
+    use crate::jobs::{new_id, open_count, write, write_task_file, Job, JobState, MAX_OPEN, MAX_TASK, MIN_TASK};
+    let crew = load_crew(&ctx.data_dir)?;
+    let me = match as_lead(ctx, caller, &crew) {
+        Ok(m) => m,
+        Err(why) => return Ok(why),
+    };
+    let Some(target) = find_member(&crew, Some(ask.member)) else {
+        return Ok(format!("Nobody on the crew is called \"{}\". The crew:\n{}", ask.member, crew.members.iter().filter(|m| m.id != me.id).map(|m| format!("- {} ({})", m.name, m.role)).collect::<Vec<_>>().join("\n")));
+    };
+    if target.id == me.id {
+        return Ok("That is you. Do the work yourself, or hand it to someone else on the crew.".into());
+    }
+    if let Some(room) = locked_out(&crew, Some(me), target) {
+        return Ok(format!("{} works in {}, which is locked: nobody outside it can give them work.", target.name, room.name));
+    }
+    let task = ask.task.trim();
+    let n = task.chars().count();
+    if n < MIN_TASK {
+        return Ok("Say what is to be done: one clear task, with what the colleague needs to know and what done looks like.".into());
+    }
+    if n > MAX_TASK {
+        return Ok(format!("The task is {n} characters long; a job holds at most {MAX_TASK}. Shorten it, or split it into jobs."));
+    }
+    let folder = match ask.folder.map(str::trim).filter(|f| !f.is_empty()) {
+        Some(f) if Path::new(f).is_absolute() && Path::new(f).is_dir() => Some(f.to_string()),
+        Some(f) => return Ok(format!("\"{f}\" is not a folder on this computer. Give the full path of an existing folder, or leave it out to use the one {} worked in last.", target.name)),
+        None => None,
+    };
+    if open_count(&ctx.data_dir, &me.id) >= MAX_OPEN {
+        return Ok(format!("You have {MAX_OPEN} jobs waiting or at work already, which is as many as you can have. Wait for one to finish (crew_jobs), or take one back with crew_stop."));
+    }
+    let now = now_iso();
+    let job = Job {
+        id: new_id(),
+        at: now.clone(),
+        from: me.id.clone(),
+        to: target.id.clone(),
+        task: task.to_string(),
+        folder,
+        why: ask.why.and_then(crate::rooms::tidy),
+        state: JobState::Asked,
+        key: None,
+        updated: now,
+        note: None,
+    };
+    write_task_file(&ctx.data_dir, &job, &me.name, &target.name).map_err(|e| anyhow!("The task could not be written down, so it was not handed out: {e}"))?;
+    write(&ctx.data_dir, &job).map_err(|e| anyhow!("The job could not be written down, so it was not handed out: {e}"))?;
+    Ok(format!(
+        "Job {id} for {name} is written down and waits for the person: Crewroom shows it to them, and {name} starts only when they press Start. Tell the person you handed it to {name}. Follow it with crew_jobs.",
+        id = job.id,
+        name = target.name
+    ))
+}
+
+/// The manager's jobs, newest first, with where each one stands.
+pub fn crew_jobs(ctx: &Ctx, caller: &Caller) -> Result<String> {
+    use crate::jobs::JobState;
+    let crew = load_crew(&ctx.data_dir)?;
+    let me = match as_lead(ctx, caller, &crew) {
+        Ok(m) => m,
+        Err(why) => return Ok(why),
+    };
+    let mut mine: Vec<_> = crate::jobs::all_jobs(&ctx.data_dir).into_iter().filter(|j| j.from == me.id).collect();
+    if mine.is_empty() {
+        return Ok("You have not handed out any work yet. crew_assign does.".into());
+    }
+    mine.reverse();
+    let mut lines = vec!["Your jobs, newest first:".to_string()];
+    for j in mine.iter().take(15) {
+        let conv = j.key.as_deref().filter(|k| !k.starts_with("new:"));
+        let state = match (j.state, conv) {
+            (JobState::Asked, _) => "waiting for the person to start it".to_string(),
+            (JobState::Running, Some(k)) => format!("at work; crew_read [{k}] shows how far it got"),
+            (JobState::Running, None) => "just started; its conversation is not written yet".to_string(),
+            (JobState::Ended, Some(k)) => format!("its terminal was closed; crew_read [{k}] has the outcome"),
+            (JobState::Ended, None) => "its terminal was closed before the conversation was written".to_string(),
+            (JobState::Refused, _) => "the person declined it".to_string(),
+            (JobState::Withdrawn, _) => "you took it back".to_string(),
+            (JobState::Stopping, _) => "being stopped".to_string(),
+            (JobState::Stopped, Some(k)) => format!("stopped; crew_read [{k}] shows what was done"),
+            (JobState::Stopped, None) => "stopped".to_string(),
+            (JobState::Failed, _) => format!("could not be started: {}", j.note.as_deref().unwrap_or("no reason given")),
+        };
+        lines.push(format!("- {} \u{b7} {} \u{b7} {} \u{b7} {}: {}", j.id, name_of(&crew, &j.to), date10(Some(&j.at)), state, char_slice(&j.task.replace('\n', " "), 0, 120)));
+    }
+    Ok(lines.join("\n"))
+}
+
+/// Takes back a job that has not started, or asks the app to stop one at work.
+pub fn crew_stop(ctx: &Ctx, caller: &Caller, id: &str) -> Result<String> {
+    use crate::jobs::{advance, get, JobState};
+    let crew = load_crew(&ctx.data_dir)?;
+    let me = match as_lead(ctx, caller, &crew) {
+        Ok(m) => m,
+        Err(why) => return Ok(why),
+    };
+    let id = id.trim();
+    let Some(j) = get(&ctx.data_dir, id).filter(|j| j.from == me.id) else {
+        return Ok(format!("You have no job {id}. crew_jobs lists yours."));
+    };
+    let who = name_of(&crew, &j.to);
+    match j.state {
+        JobState::Asked => {
+            advance(&ctx.data_dir, id, &[JobState::Asked], JobState::Withdrawn, None, None)?;
+            Ok(format!("Job {id} is taken back before {who} started it."))
+        }
+        JobState::Running => {
+            advance(&ctx.data_dir, id, &[JobState::Running], JobState::Stopping, None, None)?;
+            Ok(format!("Crewroom stops {who}'s work on job {id} and closes its terminal. What was done so far stays in the conversation. Tell the person you stopped it."))
+        }
+        _ => Ok(format!("Job {id} is not at work any more; nothing to stop.")),
+    }
+}
+
+/// Whether this conversation belongs to the crew's manager, so it is offered the job tools.
+fn caller_is_lead(ctx: &Ctx, caller: &Caller) -> bool {
+    if *STARTED_ASKED {
+        return false;
+    }
+    let Ok(crew) = load_crew(&ctx.data_dir) else { return false };
+    detect_member(&crew, caller, ctx.home.as_deref()).member.map_or(false, |m| m.is_lead())
+}
+
+/// The tools the crew's manager gets on top of everyone's.
+pub fn lead_tools() -> Value {
+    json!([
+        {
+            "name": "crew_assign",
+            "description": "Hands a job to someone on the crew. The job waits until the person starts it in Crewroom (or declines it); then that colleague works on it in their own AI tool, in a conversation on the person's desk. One clear task per job.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["member", "task"],
+                "properties": {
+                    "member": { "type": "string", "description": "Who is to do it: a crew member's name." },
+                    "task": { "type": "string", "description": "What to do, with what they need to know and what done looks like. At most 4000 characters." },
+                    "folder": { "type": "string", "description": "The full path of the folder to work in. Leave it out to use the one they worked in last." },
+                    "why": { "type": "string", "description": "One short line the person will see: what this is needed for." }
+                }
+            }
+        },
+        {
+            "name": "crew_jobs",
+            "description": "Lists the jobs you handed out, newest first: waiting, at work or done, with the conversation that holds each one's work.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "crew_stop",
+            "description": "Takes back a job that has not started, or stops one at work (its terminal is closed; what was done stays).",
+            "inputSchema": { "type": "object", "required": ["job"], "properties": { "job": { "type": "string", "description": "The job's id from crew_jobs or crew_assign." } } }
+        }
+    ])
+}
+
+/// The tools this conversation is offered: everyone's, plus the manager's to the crew's manager.
+pub fn tools_for(lead: bool) -> Value {
+    let mut all = tools();
+    if lead {
+        if let (Some(a), Some(b)) = (all.as_array_mut(), lead_tools().as_array()) {
+            a.extend(b.iter().cloned());
+        }
+    }
+    all
+}
+
 /// The tool list as the MCP server reports it.
 pub fn tools() -> Value {
     json!([
@@ -903,6 +1123,9 @@ pub fn call_tool(ctx: &Ctx, caller: &Caller, name: &str, args: &Value) -> Result
                 ask_runner(&ctx.data_dir, tool)
             },
         ),
+        "crew_assign" => crew_assign(ctx, caller, &AssignJob { member: &str_or_empty(arg("member")), task: &str_or_empty(arg("task")), folder: opt_str("folder"), why: opt_str("why") }),
+        "crew_jobs" => crew_jobs(ctx, caller),
+        "crew_stop" => crew_stop(ctx, caller, &str_or_empty(arg("job"))),
         _ => Err(anyhow!("Unknown tool: {name}")),
     }
 }
@@ -937,7 +1160,7 @@ pub fn handle_request(ctx: &Ctx, caller: &Caller, req: &Value) -> Option<Value> 
             )
         }
         Some("ping") => reply(id, json!({})),
-        Some("tools/list") => reply(id, json!({ "tools": tools() })),
+        Some("tools/list") => reply(id, json!({ "tools": tools_for(caller_is_lead(ctx, caller)) })),
         Some("tools/call") => {
             let name = str_or_empty(params_v.get("name"));
             let args = match params_v.get("arguments") {
@@ -1300,6 +1523,92 @@ mod tests {
     }
 
     /// The fixture with Bo seated in a room of his own; Ada stays in the common area.
+    fn make_lead(f: &Fixture, id: &str) {
+        let mut crew = load_crew(&f.ctx.data_dir).unwrap();
+        crew.members.iter_mut().find(|m| m.id == id).unwrap().set_lead(true);
+        save_crew(&f.ctx.data_dir, &crew).unwrap();
+    }
+
+    fn assign(f: &Fixture, who: &Caller, member: &str, task: &str, folder: Option<&str>) -> String {
+        crew_assign(&f.ctx, who, &AssignJob { member, task, folder, why: Some("the menu needs it") }).unwrap()
+    }
+
+    #[test]
+    fn only_the_manager_is_offered_and_can_use_the_job_tools() {
+        let f = fixture();
+        let names = |caller: &Caller| -> Vec<String> {
+            let list = handle_request(&f.ctx, caller, &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
+            list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+        };
+        assert!(!names(&f.caller).iter().any(|n| n == "crew_assign"));
+        let t = assign(&f, &f.caller, "Bo", "Fix the menu buttons on the start screen", None);
+        assert!(t.starts_with("Only the crew's manager hands out work, and Ada is not the manager."), "{t}");
+        assert!(crate::jobs::all_jobs(&f.ctx.data_dir).is_empty());
+        assert!(!crew_context(&f.ctx, &f.caller, None).unwrap().contains("crew's manager"));
+
+        make_lead(&f, "ada");
+        assert_eq!(names(&f.caller)[6..], ["crew_assign", "crew_jobs", "crew_stop"]);
+        let ctx = crew_context(&f.ctx, &f.caller, None).unwrap();
+        assert!(ctx.contains("## Ada is the crew's manager") && ctx.contains("- Bo \u{b7} Game Programmer"), "{ctx}");
+        let bo = Caller { ppid: 1, cwd: r"D:\Projects\game".into(), session: None };
+        assert!(!names(&bo).iter().any(|n| n == "crew_assign"));
+    }
+
+    #[test]
+    fn the_manager_asks_and_the_job_waits_for_the_person() {
+        let f = fixture();
+        make_lead(&f, "ada");
+        assert_eq!(assign(&f, &f.caller, "Nobody", "Fix the menu buttons", None).lines().next().unwrap(), "Nobody on the crew is called \"Nobody\". The crew:");
+        assert!(assign(&f, &f.caller, "Ada", "Fix the menu buttons", None).starts_with("That is you."));
+        assert!(assign(&f, &f.caller, "Bo", "fix", None).starts_with("Say what is to be done"));
+        assert!(assign(&f, &f.caller, "Bo", &"x".repeat(crate::jobs::MAX_TASK + 1), None).contains("at most 4000"));
+        assert!(assign(&f, &f.caller, "Bo", "Fix the menu buttons", Some(r"relative\folder")).contains("is not a folder on this computer"));
+
+        let folder = f.ctx.home.clone().unwrap();
+        let t = assign(&f, &f.caller, "bo", "Fix the menu buttons on the start screen", Some(&folder.to_string_lossy()));
+        assert!(t.contains("for Bo is written down and waits for the person"), "{t}");
+        let jobs = crate::jobs::all_jobs(&f.ctx.data_dir);
+        assert_eq!(jobs.len(), 1);
+        let j = &jobs[0];
+        assert_eq!((j.from.as_str(), j.to.as_str(), j.state), ("ada", "bo", crate::jobs::JobState::Asked));
+        assert_eq!(j.why.as_deref(), Some("the menu needs it"));
+        let file = fs::read_to_string(crate::jobs::task_file(&f.ctx.data_dir, &j.id)).unwrap();
+        assert!(file.contains("# Task from Ada") && file.contains("Fix the menu buttons on the start screen"));
+        let list = crew_jobs(&f.ctx, &f.caller).unwrap();
+        assert!(list.contains(&format!("- {} \u{b7} Bo \u{b7}", j.id)) && list.contains("waiting for the person to start it"), "{list}");
+
+        // At most a few open at once.
+        assign(&f, &f.caller, "Bo", "Second job for the menu", None);
+        assign(&f, &f.caller, "Bo", "Third job for the menu", None);
+        assert!(assign(&f, &f.caller, "Bo", "Fourth job for the menu", None).contains("as many as you can have"));
+
+        // Taking one back frees a place; a job at work is asked to stop.
+        assert!(crew_stop(&f.ctx, &f.caller, &j.id).unwrap().contains("taken back"));
+        assert!(crew_stop(&f.ctx, &f.caller, &j.id).unwrap().contains("not at work any more"));
+        assert!(crew_stop(&f.ctx, &f.caller, "j-none").unwrap().contains("You have no job"));
+        let second = crate::jobs::all_jobs(&f.ctx.data_dir)[1].id.clone();
+        crate::jobs::advance(&f.ctx.data_dir, &second, &[crate::jobs::JobState::Asked], crate::jobs::JobState::Running, Some("codex:b1"), None).unwrap();
+        assert!(crew_stop(&f.ctx, &f.caller, &second).unwrap().contains("closes its terminal"));
+        assert_eq!(crate::jobs::get(&f.ctx.data_dir, &second).unwrap().state, crate::jobs::JobState::Stopping);
+        assert!(crew_jobs(&f.ctx, &f.caller).unwrap().contains("being stopped"));
+
+        // Bo cannot stop or list Ada's jobs.
+        let bo = Caller { ppid: 1, cwd: r"D:\Projects\game".into(), session: None };
+        assert!(crew_stop(&f.ctx, &bo, &second).unwrap().starts_with("Only the crew's manager"));
+    }
+
+    #[test]
+    fn a_locked_room_cannot_be_given_work() {
+        let (f, _) = with_room();
+        let crew = load_crew(&f.ctx.data_dir).unwrap();
+        let crew = crate::rooms::lock_room(&crew, "game-studio", true, None).unwrap();
+        save_crew(&f.ctx.data_dir, &crew).unwrap();
+        make_lead(&f, "ada");
+        assert!(assign(&f, &f.caller, "Bo", "Fix the menu buttons", None).contains("which is locked"));
+        assert!(crew_context(&f.ctx, &f.caller, None).unwrap().contains("- Bo \u{b7} Game Programmer (in a locked room: cannot be given work)"));
+        assert!(crate::jobs::all_jobs(&f.ctx.data_dir).is_empty());
+    }
+
     fn with_room() -> (Fixture, Caller) {
         let f = fixture();
         let crew = load_crew(&f.ctx.data_dir).unwrap();

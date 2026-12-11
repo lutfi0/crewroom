@@ -3,6 +3,7 @@ pub mod agent_marks;
 pub mod archive;
 pub mod focus;
 pub mod handoff;
+pub mod jobs;
 pub mod launch;
 pub mod office;
 pub mod staff;

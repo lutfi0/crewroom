@@ -28,10 +28,13 @@ export function demoApi(): Api {
   members[1]!.profile = { rules: ["Keep polygon counts low."], notes: "", approvedAt: iso(1) };
   members[5]!.profile = { rules: ["Report every bug with steps."], notes: "", approvedAt: iso(1) };
   members[1]!.helpers = 1;
+  // #jobs adds the crew's manager, with a job waiting for the person and one at work.
+  const withJobs = location.hash.includes("jobs");
   Object.assign(members[0]!, { usage: { conversations: 4, messages: 96, tokens: 1_840_000, tokensUnknown: 1, models: ["claude-opus-5-5", "claude-sonnet-5-5"] } });
   Object.assign(members[4]!, { idleDays: 6, usage: { conversations: 0, messages: 0, tokensUnknown: 0, models: [] } });
   Object.assign(members[5]!, { idleDays: 9, usage: { conversations: 0, messages: 0, tokensUnknown: 0, models: [] } });
   members[2]!.limit = { tool: "claude-code", sessionId: "c1", at: iso(0), text: "You've hit your session limit · resets 4pm" };
+  if (withJobs) members.unshift(Object.assign(m("manager", "Manager", "Crew manager", "Hands out work to the crew, follows it and sums it up for you.", "off", []), { lead: true }));
   const office: OfficeState = {
     members,
     visitors: [
@@ -50,6 +53,12 @@ export function demoApi(): Api {
   const view: View = {
     rooms: withRooms ? [{ id: "game", name: "Game Studio" }, { id: "writing", name: "Writing", locked: true }, { id: "research", name: "Research" }] : [],
     visits: withRooms ? [visit(0.2, "drew", "game", { fromRoom: "writing", query: "harbor level story", found: ["claude-code:a1"], why: "The blog post needs the level's name." }), visit(0.1, "riley", "game", { read: "codex:b1" })] : [],
+    jobs: withJobs
+      ? [
+          { id: "j2", at: iso(0.3), from: "manager", to: "avery", task: "Run the regression suite on the new menu build and list every failing case with steps to reproduce.", state: "running", key: "claude-code:i1", updated: iso(0.2) },
+          { id: "j1", at: iso(0.01), from: "manager", to: "jamie", task: "Make three low-poly wooden crates for the harbor level: small, medium and large, under 300 triangles each. Export them as FBX into Assets/Props/Harbor and say which file is which.", why: "The harbor level needs props before the playtest.", folder: "D:\\Games\\Harbor", state: "asked", updated: iso(0.01) },
+        ]
+      : [],
     version: "demo",
     ready: !location.search.includes("loading"),
     onboarded: !firstRun,
@@ -89,6 +98,7 @@ export function demoApi(): Api {
   return {
     get: async () => view,
     onboardBuild: async () => ({ members: 12, mode: "ai" }), onboardFinish: no, sort: no, updateMember: no, mergeMember: no, removeMember: no, moveSession: no, openSite: no, openLink: no, hideSession: no, connect: no, connectTest: no, ack: no, deskAck: async (keys: string[]) => { for (const r of rows as { key: string; state?: string; recent?: boolean }[]) if (keys.includes(r.key)) { r.recent = false; if (r.state !== "working") r.state = "off"; } }, peek: no, openSession: no,
+    leadAdd: no, jobStart: no, jobRefuse: no, jobStop: no,
     open: no, start: no, startHandoff: no, rulesSave: no, rulesRemove: no, setTool: no, setPersona: no, setFolders: no, workFolders: async () => [], setWorkFolders: no, addRoom: no, renameRoom: no, removeRoom: no, lockRoom: no, seatMember: no, roomNotes: no, folders: async () => [], suggestTool: async () => "claude", setSettings: no, reset: no, openData: no, updateInstall: no, openArchive: no, openObsidian: no,
     handoff: async () => ({ path: "demo.md", title: "Finish the character controller", note: "## Goal\nDemo note.", fromTool: "claude-code" }),
     rulesDraft: async () => ({ rules: ["Never commit or push."], notes: "Demo." }),
@@ -101,6 +111,13 @@ export function demoApi(): Api {
     termNew: no,
     onClose: () => undefined,
     onUpdate: (fn) => {
+      // #jobs&start: the waiting job starts, and the manager carries it to Jamie's desk.
+      if (withJobs && location.hash.includes("start")) {
+        setTimeout(() => {
+          view.jobs = (view.jobs ?? []).map((j) => (j.id === "j1" ? { ...j, state: "running", key: "claude-code:new" } : j));
+          fn({ ...view });
+        }, 2500);
+      }
       if (!location.hash.includes("visit")) return;
       const go = (from: string | undefined, room: string, more: object) => {
         view.visits = [...(view.visits ?? []), { at: new Date().toISOString(), from, room, ...more }];

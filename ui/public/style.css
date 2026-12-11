@@ -443,12 +443,17 @@ body.desk #officeWrap, body.desk #panel { display: none; }
 .dr-ok:hover { background: var(--accent); color: var(--on-accent); }
 
 /* Desk: tabs above the open conversation. */
-.desk-tabs { display: flex; gap: 0; padding: 6px 18px 0; background: var(--paper-2); border-bottom: 2px solid var(--line); overflow-x: auto; scrollbar-width: thin; }
+.desk-tabs { display: flex; gap: 0; padding: 6px 18px 0; background: var(--paper-2); border-bottom: 2px solid var(--line); overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+.desk-tabs::-webkit-scrollbar { display: none; }
 .desk-tabs[hidden] { display: none; }
-.dtab { display: inline-flex; align-items: stretch; flex-shrink: 0; margin-right: -2px; border: 2px solid var(--line); border-bottom: 0; background: var(--paper-2); }
+.dtab { display: inline-flex; align-items: stretch; flex: 0 1 auto; min-width: 96px; margin-right: -2px; border: 2px solid var(--line); border-bottom: 0; background: var(--paper-2); }
 .dtab.on { background: var(--paper); position: relative; top: 2px; }
 .dtab button { font: inherit; font-size: 12px; background: none; border: 0; color: var(--ink); cursor: pointer; }
-.dtab [data-tab] { padding: 4px 4px 4px 10px; max-width: 240px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dtab [data-tab] { display: flex; align-items: center; gap: 4px; flex: 1 1 auto; min-width: 0; padding: 4px 4px 4px 10px; max-width: 240px; white-space: nowrap; text-align: left; }
+.dtab [data-tab] .dot { flex-shrink: 0; margin-right: 2px; }
+.dtab-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.dtab .here { flex-shrink: 0; }
+.dtab-x { flex-shrink: 0; }
 .dtab.on [data-tab] { font-weight: 700; }
 .dtab .here { font-size: 10px; color: var(--muted); }
 .dtab-x { padding: 0 8px; color: var(--muted); }
@@ -524,3 +529,15 @@ body.desk #officeWrap, body.desk #panel { display: none; }
 .nc-btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
 .nc-btns .btn { min-width: 88px; }
 .turn-url { word-break: break-all; text-align: left; }
+
+/* The manager's jobs waiting for the person: cards in the corner, over every page. */
+.jobs { position: fixed; right: 16px; bottom: 16px; z-index: 90; display: flex; flex-direction: column; gap: 10px; width: min(420px, calc(100vw - 32px)); max-height: calc(100vh - 32px); overflow-y: auto; }
+.jobs .job { margin: 0; box-shadow: 4px 4px 0 var(--ink); border: 2px solid var(--ink); background: var(--card); }
+.jobs .job-h { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+.jobs .job-task { white-space: pre-wrap; word-break: break-word; margin: 8px 0 4px; max-height: 40vh; overflow-y: auto; }
+.jobs .row { margin-top: 6px; }
+.jobs-list .tag.job-running { background: var(--accent); color: var(--on-accent); }
+.jobs-list .tag.job-failed { color: var(--danger); }
+.jobs-list .link + .link { margin-left: 12px; }
+.card.lead .lead-row { display: flex; align-items: center; gap: 10px; }
+.card.lead .lead-row img { width: 32px; height: 32px; image-rendering: pixelated; }
