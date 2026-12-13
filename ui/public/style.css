@@ -272,6 +272,7 @@ h4 { margin: 12px 0 2px; font-size: 13px; }
 .askbtns .btn:focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
 
 /* connection test, quiet-failure banner, week usage, idle note */
+.remoteqr svg { display: block; width: 220px; height: 220px; border-radius: 6px; margin: 8px 0; }
 .conncheck { list-style: none; padding: 0; margin: 6px 0; }
 .conncheck li { position: relative; padding-left: 18px; margin: 2px 0; }
 .conncheck li::before { position: absolute; left: 0; font-weight: 700; }

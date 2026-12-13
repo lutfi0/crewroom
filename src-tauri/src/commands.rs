@@ -30,7 +30,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_opener::OpenerExt;
 
@@ -611,7 +611,7 @@ pub async fn term_new(app: AppHandle, member: Option<String>, tool: String, cols
 /// Starts a new conversation in a terminal here: for a member (in their own AI tool when `tool` is
 /// empty) or for nobody yet. `prompt` is its first message, for a job; a tool that cannot be handed
 /// one errors with `no-prompt:<tool>`.
-fn new_term(app: &AppHandle, member: Option<String>, tool: String, cols: u16, rows: u16, cwd: Option<String>, prompt: Option<String>) -> CmdResult {
+pub(crate) fn new_term(app: &AppHandle, member: Option<String>, tool: String, cols: u16, rows: u16, cwd: Option<String>, prompt: Option<String>) -> CmdResult {
     {
         let (crew, last, tools) = snapshot(app);
         let ids: Vec<String> = tools.iter().map(|t| t.id.to_string()).collect();
@@ -754,37 +754,62 @@ fn job_failure(e: &str) -> String {
 /// the desk, with the task as its first message.
 #[tauri::command]
 pub async fn job_start(app: AppHandle, id: String, cols: u16, rows: u16) -> CmdResult {
-    run(app, move |app| {
-        let dir = st(app).dir.clone();
-        let j = jobs::get(&dir, &id).ok_or("unknown-job")?;
-        if j.state != JobState::Asked {
-            return Err("job-not-waiting".into());
+    run(app, move |app| start_job(app, &id, cols, rows, false)).await
+}
+
+/// Starts a waiting job: in a new conversation of the worker's, or in the one of theirs it carries
+/// on. `unattended` says no window is waiting to draw the terminal (the phone, or a time budget).
+pub(crate) fn start_job(app: &AppHandle, id: &str, cols: u16, rows: u16, unattended: bool) -> CmdResult {
+    let dir = st(app).dir.clone();
+    let j = jobs::get(&dir, id).ok_or("unknown-job")?;
+    if j.state != JobState::Asked {
+        return Err("job-not-waiting".into());
+    }
+    let (crew, _, tools) = snapshot(app);
+    let to = member_of(&crew, &j.to)?;
+    let worker = to.name.clone();
+    let manager = crew.members.iter().find(|m| m.id == j.from).map(|m| m.name.clone()).unwrap_or_default();
+    let failed = |e: String| {
+        let _ = jobs::advance(&dir, id, &[JobState::Asked, JobState::Running], JobState::Failed, None, Some(&job_failure(&e)));
+        push(app);
+        e
+    };
+    if let Some(session) = j.session.clone() {
+        let was_open = crate::term::is_open(&session);
+        let mut opened = if was_open { json!({}) } else { open_talk(app, &session, cols, rows).map_err(&failed)? };
+        jobs::advance(&dir, id, &[JobState::Asked], JobState::Running, Some(&session), None).map_err(es)?;
+        if unattended && !was_open {
+            crate::term::set_unattended(&session);
         }
-        let (crew, _, tools) = snapshot(app);
-        let to = member_of(&crew, &j.to)?;
-        let worker = to.name.clone();
-        // An agent works in its own AI; anyone else needs one picked here.
-        let tool = match to.profile.as_ref().and_then(|p| p.tool.as_deref()) {
-            Some(_) => String::new(),
-            None => job_tool(to, &tools.iter().map(|t| t.id.to_string()).collect::<Vec<_>>()).unwrap_or_default().to_string(),
-        };
-        let manager = crew.members.iter().find(|m| m.id == j.from).map(|m| m.name.clone()).unwrap_or_default();
-        let file = jobs::write_task_file(&dir, &j, &manager, &worker).map_err(es)?;
-        let prompt = jobs::job_prompt(&manager, &path_str(&file));
-        match new_term(app, Some(j.to.clone()), tool, cols, rows, j.folder.clone(), Some(prompt)) {
-            Ok(opened) => {
-                jobs::advance(&dir, &id, &[JobState::Asked], JobState::Running, opened["key"].as_str(), None).map_err(es)?;
-                push(app);
-                Ok(opened)
+        let prompt = crate::remote::chat::clean(&jobs::session_prompt(&manager, &j));
+        opened["key"] = json!(session);
+        let (app_t, dir_t, id) = (app.clone(), dir.clone(), id.to_string());
+        // The tool takes a while to be ready; the window joins it meanwhile.
+        std::thread::spawn(move || {
+            let typed = if was_open { Ok(()) } else { crate::remote::chat::settle(&session) };
+            if let Err(e) = typed.and_then(|_| crate::remote::chat::type_into(&session, &prompt)) {
+                let why = if e == "asking" { "a question was waiting on that conversation's screen".to_string() } else { job_failure(&e) };
+                let _ = jobs::advance(&dir_t, &id, &[JobState::Running], JobState::Failed, None, Some(&why));
+                push(&app_t);
             }
-            Err(e) => {
-                let _ = jobs::advance(&dir, &id, &[JobState::Asked], JobState::Failed, None, Some(&job_failure(&e)));
-                push(app);
-                Err(e)
-            }
-        }
-    })
-    .await
+        });
+        push(app);
+        return Ok(opened);
+    }
+    // An agent works in its own AI; anyone else needs one picked here.
+    let tool = match to.profile.as_ref().and_then(|p| p.tool.as_deref()) {
+        Some(_) => String::new(),
+        None => job_tool(to, &tools.iter().map(|t| t.id.to_string()).collect::<Vec<_>>()).unwrap_or_default().to_string(),
+    };
+    let file = jobs::write_task_file(&dir, &j, &manager, &worker).map_err(es)?;
+    let prompt = jobs::job_prompt(&manager, &path_str(&file));
+    let opened = new_term(app, Some(j.to.clone()), tool, cols, rows, j.folder.clone(), Some(prompt)).map_err(&failed)?;
+    jobs::advance(&dir, id, &[JobState::Asked], JobState::Running, opened["key"].as_str(), None).map_err(es)?;
+    if let Some(key) = opened["key"].as_str().filter(|_| unattended) {
+        crate::term::set_unattended(key);
+    }
+    push(app);
+    Ok(opened)
 }
 
 /// The person declines a job the manager asked for.
@@ -803,7 +828,7 @@ pub async fn job_refuse(app: AppHandle, id: String) -> CmdResult {
 pub async fn job_stop(app: AppHandle, id: String) -> CmdResult {
     run(app, move |app| {
         let dir = st(app).dir.clone();
-        let j = jobs::advance(&dir, &id, &[JobState::Running, JobState::Stopping], JobState::Stopped, None, None).map_err(es)?;
+        let j = jobs::advance(&dir, &id, &[JobState::Running, JobState::Stopping, JobState::Stuck], JobState::Stopped, None, None).map_err(es)?;
         if let Some(k) = &j.key {
             crate::term::close(k);
         }
@@ -1046,37 +1071,39 @@ fn open_elsewhere(s: &Session, live: &[crewroom_core::LiveSession]) -> bool {
 /// Opens the conversation's terminal inside Crewroom, starting its tool there when it is not running yet.
 #[tauri::command]
 pub async fn term_open(app: AppHandle, key: String, cols: u16, rows: u16) -> CmdResult {
-    run(app, move |app| {
-        if crate::term::is_open(&key) {
-            return crate::term::open(app, &key, "", Path::new(""), cols, rows);
-        }
-        let (crew, last, tools) = snapshot(app);
-        let s = last.as_ref().and_then(|l| l.sessions.iter().find(|x| session_key(x) == key)).ok_or("gone")?;
-        // Open in another window: starting it here too would have two writers on one conversation.
-        if open_elsewhere(s, last.as_ref().map(|l| l.live.as_slice()).unwrap_or(&[])) {
-            return Err("open-elsewhere".to_string());
-        }
-        let plan = carry_on(app, &crew, &tools, s)?;
-        let home = st(app).home.clone();
-        let cwd = cwd_path(s).filter(|c| c.exists()).unwrap_or(&home);
-        let opened = crate::term::open(app, &key, &plan.line, cwd, cols, rows)?;
-        if let Some(id) = plan.member.filter(|_| opened["fresh"] == true) {
-            // Carrying a conversation on counts as dealing with it, and the brief that went with it is noted.
-            if plan.brief_sent {
-                update_crew(app, |crew| {
-                    for m in crew.members.iter_mut().filter(|m| m.id == id) {
-                        for r in m.sessions.iter_mut().filter(|r| ref_key(r) == key) {
-                            r.brief_at = Some(now_iso());
-                        }
+    run(app, move |app| open_talk(app, &key, cols, rows)).await
+}
+
+/// Joins the conversation's terminal, resuming it in its tool when it is not running here.
+pub(crate) fn open_talk(app: &AppHandle, key: &str, cols: u16, rows: u16) -> CmdResult {
+    if crate::term::is_open(key) {
+        return crate::term::open(app, key, "", Path::new(""), cols, rows);
+    }
+    let (crew, last, tools) = snapshot(app);
+    let s = last.as_ref().and_then(|l| l.sessions.iter().find(|x| session_key(x) == key)).ok_or("gone")?;
+    // Open in another window: starting it here too would have two writers on one conversation.
+    if open_elsewhere(s, last.as_ref().map(|l| l.live.as_slice()).unwrap_or(&[])) {
+        return Err("open-elsewhere".to_string());
+    }
+    let plan = carry_on(app, &crew, &tools, s)?;
+    let home = st(app).home.clone();
+    let cwd = cwd_path(s).filter(|c| c.exists()).unwrap_or(&home);
+    let opened = crate::term::open(app, key, &plan.line, cwd, cols, rows)?;
+    if let Some(id) = plan.member.filter(|_| opened["fresh"] == true) {
+        // Carrying a conversation on counts as dealing with it, and the brief that went with it is noted.
+        if plan.brief_sent {
+            update_crew(app, |crew| {
+                for m in crew.members.iter_mut().filter(|m| m.id == id) {
+                    for r in m.sessions.iter_mut().filter(|r| ref_key(r) == key) {
+                        r.brief_at = Some(now_iso());
                     }
-                    Ok(())
-                })?;
-            }
-            mark_seen(app, &id);
+                }
+                Ok(())
+            })?;
         }
-        Ok(opened)
-    })
-    .await
+        mark_seen(app, &id);
+    }
+    Ok(opened)
 }
 
 #[tauri::command]
@@ -1794,6 +1821,76 @@ pub async fn open_link(app: AppHandle, url: String) -> CmdResult {
             return Err("not-a-link".into());
         }
         app.opener().open_url(u.as_str(), None::<&str>).map_err(es)?;
+        Ok(Value::Null)
+    })
+    .await
+}
+
+/// The PIN the phone asks for before anything is allowed or started from it.
+#[tauri::command]
+pub async fn remote_set_pin(app: AppHandle, pin: String) -> CmdResult {
+    run(app, move |app| {
+        let remote = app.state::<crate::remote::Remote>();
+        remote.set_pin(&pin)?;
+        Ok(remote.view())
+    })
+    .await
+}
+
+/// Lets the manager's jobs start by themselves, or stops that.
+#[tauri::command]
+pub async fn away_set(app: AppHandle, on: bool) -> CmdResult {
+    run(app, move |app| {
+        let dir = st(app).dir.clone();
+        if on {
+            crate::away::begin(&dir);
+        } else {
+            crate::away::end(&dir);
+        }
+        Ok(app.state::<crate::remote::Remote>().view())
+    })
+    .await
+}
+
+/// Phone access as the settings page shows it.
+#[tauri::command]
+pub async fn remote_get(app: AppHandle) -> CmdResult {
+    run(app, |app| Ok(app.state::<crate::remote::Remote>().view())).await
+}
+
+#[tauri::command]
+pub async fn remote_set(app: AppHandle, patch: Value) -> CmdResult {
+    run(app, move |app| {
+        let remote = app.state::<crate::remote::Remote>();
+        remote.configure(app, &patch)?;
+        Ok(remote.view())
+    })
+    .await
+}
+
+/// A one-time code and QR code for adding a phone.
+#[tauri::command]
+pub async fn remote_pair(app: AppHandle) -> CmdResult {
+    run(app, |app| app.state::<crate::remote::Remote>().pairing()).await
+}
+
+#[tauri::command]
+pub async fn remote_revoke(app: AppHandle, id: String) -> CmdResult {
+    run(app, move |app| {
+        let remote = app.state::<crate::remote::Remote>();
+        remote.revoke(&id)?;
+        Ok(remote.view())
+    })
+    .await
+}
+
+/// Opens the Tailscale page that setting up phone access is waiting on.
+#[tauri::command]
+pub async fn remote_open(app: AppHandle) -> CmdResult {
+    run(app, |app| {
+        if let Some(url) = app.state::<crate::remote::Remote>().setup_link() {
+            app.opener().open_url(url, None::<&str>).map_err(es)?;
+        }
         Ok(Value::Null)
     })
     .await

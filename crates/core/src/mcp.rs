@@ -834,7 +834,7 @@ pub fn crew_ask(ctx: &Ctx, caller: &Caller, ask: &AskMember, runner_for: &dyn Fn
 fn lead_brief(ctx: &Ctx, crew: &Crew, m: &CrewMember) -> Vec<String> {
     let mut lines = vec![
         format!("## {} is the crew's manager", m.name),
-        "You can hand work to the people below with crew_assign. The person sees every job and starts it, or declines it, in Crewroom: nothing runs before they do. Once started, the colleague works in their own AI tool, in a conversation on the person's desk, and that tool asks the person before anything risky.".into(),
+        "You can hand work to the people below with crew_assign. The person sees every job and starts it, or declines it, in Crewroom; when they have switched on working without them, jobs start by themselves. When they give you several things, keep the list, work through all of it in order and do not stop to ask between steps; ask only what you cannot decide. When the request continues work a colleague already has in a conversation, pass that conversation's id as session, so it is written there. Crewroom writes to you when a job is done or stuck: then check it, hand out the next step, or sum up for the person. You cannot answer a tool's permission question; only the person can.".into(),
         "Give one clear task per job, with what the colleague needs to know and what done looks like. Follow the jobs with crew_jobs and read a colleague's conversation with crew_read. Tell the person what you handed out and to whom.".into(),
         "What you know goes one way: you read the others, nobody can search, read or ask you. Keep it that way: a job's text is the only thing that passes to a colleague, so put in it only what that job needs, never what you learned from another colleague or room unless the person asked you to pass it on. Do not write any of it to global memory or to files outside your own folder.".into(),
         String::new(),
@@ -873,6 +873,8 @@ pub struct AssignJob<'a> {
     pub task: &'a str,
     pub folder: Option<&'a str>,
     pub why: Option<&'a str>,
+    /// A conversation of theirs to carry on.
+    pub session: Option<&'a str>,
 }
 
 /// Asks for a job to be done by someone on the crew. It is written down and waits: the person starts
@@ -909,6 +911,18 @@ pub fn crew_assign(ctx: &Ctx, caller: &Caller, ask: &AssignJob) -> Result<String
     if open_count(&ctx.data_dir, &me.id) >= MAX_OPEN {
         return Ok(format!("You have {MAX_OPEN} jobs waiting or at work already, which is as many as you can have. Wait for one to finish (crew_jobs), or take one back with crew_stop."));
     }
+    let session = match ask.session.map(|s| s.trim().trim_matches(['[', ']'])).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            let Some(key) = target.sessions.iter().map(ref_key).find(|k| k == s) else {
+                return Ok(format!("[{s}] is not one of {}'s conversations. crew_search and crew_read show theirs with their ids; leave session out to start a new one.", target.name));
+            };
+            if crate::jobs::all_jobs(&ctx.data_dir).iter().any(|j| j.state.is_open() && j.session.as_deref() == Some(key.as_str())) {
+                return Ok("That conversation already has a job waiting or at work. Wait for it (crew_jobs), or take it back with crew_stop.".into());
+            }
+            Some(key)
+        }
+        None => None,
+    };
     let now = now_iso();
     let job = Job {
         id: new_id(),
@@ -918,6 +932,9 @@ pub fn crew_assign(ctx: &Ctx, caller: &Caller, ask: &AssignJob) -> Result<String
         task: task.to_string(),
         folder,
         why: ask.why.and_then(crate::rooms::tidy),
+        session,
+        report: None,
+        told: false,
         state: JobState::Asked,
         key: None,
         updated: now,
@@ -926,7 +943,7 @@ pub fn crew_assign(ctx: &Ctx, caller: &Caller, ask: &AssignJob) -> Result<String
     write_task_file(&ctx.data_dir, &job, &me.name, &target.name).map_err(|e| anyhow!("The task could not be written down, so it was not handed out: {e}"))?;
     write(&ctx.data_dir, &job).map_err(|e| anyhow!("The job could not be written down, so it was not handed out: {e}"))?;
     Ok(format!(
-        "Job {id} for {name} is written down and waits for the person: Crewroom shows it to them, and {name} starts only when they press Start. Tell the person you handed it to {name}. Follow it with crew_jobs.",
+        "Job {id} for {name} is written down. Crewroom shows it to the person, and {name} starts when they press Start, or by itself when they have switched on working without them. Tell the person you handed it to {name}. Crewroom writes to you here when it is done or stuck.",
         id = job.id,
         name = target.name
     ))
@@ -960,10 +977,42 @@ pub fn crew_jobs(ctx: &Ctx, caller: &Caller) -> Result<String> {
             (JobState::Stopped, Some(k)) => format!("stopped; crew_read [{k}] shows what was done"),
             (JobState::Stopped, None) => "stopped".to_string(),
             (JobState::Failed, _) => format!("could not be started: {}", j.note.as_deref().unwrap_or("no reason given")),
+            (JobState::Done, Some(k)) => format!("done; crew_read [{k}] has the outcome"),
+            (JobState::Done, None) => "done".to_string(),
+            (JobState::Stuck, Some(k)) => format!("stuck; crew_read [{k}] shows where"),
+            (JobState::Stuck, None) => "stuck".to_string(),
+        };
+        let state = match &j.report {
+            Some(r) => format!("{state} (they say: {r})"),
+            None => state,
         };
         lines.push(format!("- {} \u{b7} {} \u{b7} {} \u{b7} {}: {}", j.id, name_of(&crew, &j.to), date10(Some(&j.at)), state, char_slice(&j.task.replace('\n', " "), 0, 120)));
     }
     Ok(lines.join("\n"))
+}
+
+/// Whoever was given a job says how it went. The manager is told by the app.
+pub fn crew_report(ctx: &Ctx, caller: &Caller, id: &str, stuck: bool, summary: &str) -> Result<String> {
+    use crate::jobs::{get, write, JobState};
+    if caller_is_lead(ctx, caller) {
+        return Ok("crew_report is for whoever was given a job.".into());
+    }
+    let Some(mut j) = get(&ctx.data_dir, id.trim()) else {
+        return Ok(format!("There is no job {}. The id is in the task you were given.", id.trim()));
+    };
+    if !matches!(j.state, JobState::Running | JobState::Stuck | JobState::Done) {
+        return Ok(format!("Job {} is not at work, so there is nothing to report.", j.id));
+    }
+    let flat = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return Ok("Say in a few sentences what came of it.".into());
+    }
+    j.report = Some(char_slice(&flat, 0, 1500).to_string());
+    j.state = if stuck { JobState::Stuck } else { JobState::Done };
+    j.told = false;
+    j.updated = now_iso();
+    write(&ctx.data_dir, &j)?;
+    Ok("Your manager is told. Nothing more to do with crew_report for this job.".into())
 }
 
 /// Takes back a job that has not started, or asks the app to stop one at work.
@@ -1014,7 +1063,8 @@ pub fn lead_tools() -> Value {
                     "member": { "type": "string", "description": "Who is to do it: a crew member's name." },
                     "task": { "type": "string", "description": "What to do, with what they need to know and what done looks like. At most 4000 characters." },
                     "folder": { "type": "string", "description": "The full path of the folder to work in. Leave it out to use the one they worked in last." },
-                    "why": { "type": "string", "description": "One short line the person will see: what this is needed for." }
+                    "why": { "type": "string", "description": "One short line the person will see: what this is needed for." },
+                    "session": { "type": "string", "description": "The id of a conversation of theirs to carry on, such as claude-code:1234. Use it when the request continues work they already have in a conversation: what you ask is written into it. Leave it out for new work." }
                 }
             }
         },
@@ -1109,6 +1159,19 @@ pub fn tools() -> Value {
                     "why": { "type": "string", "description": "One short line the person will see: what this is needed for." }
                 }
             }
+        },
+        {
+            "name": "crew_report",
+            "description": "Tells your manager how a job you were given went. Call it once you are done with it, or when you cannot go on without the person. Only for a job whose id you were given.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["job", "status", "summary"],
+                "properties": {
+                    "job": { "type": "string", "description": "The job's id, from the task you were given." },
+                    "status": { "type": "string", "enum": ["done", "stuck"] },
+                    "summary": { "type": "string", "description": "What you did and what is left, or what you need from the person. A few sentences." }
+                }
+            }
         }
     ])
 }
@@ -1159,7 +1222,8 @@ pub fn call_tool(ctx: &Ctx, caller: &Caller, name: &str, args: &Value) -> Result
                 ask_runner(&ctx.data_dir, tool)
             },
         ),
-        "crew_assign" => crew_assign(ctx, caller, &AssignJob { member: &str_or_empty(arg("member")), task: &str_or_empty(arg("task")), folder: opt_str("folder"), why: opt_str("why") }),
+        "crew_assign" => crew_assign(ctx, caller, &AssignJob { member: &str_or_empty(arg("member")), task: &str_or_empty(arg("task")), folder: opt_str("folder"), why: opt_str("why"), session: opt_str("session") }),
+        "crew_report" => crew_report(ctx, caller, &str_or_empty(arg("job")), arg("status").and_then(Value::as_str) == Some("stuck"), &str_or_empty(arg("summary"))),
         "crew_jobs" => crew_jobs(ctx, caller),
         "crew_stop" => crew_stop(ctx, caller, &str_or_empty(arg("job"))),
         _ => Err(anyhow!("Unknown tool: {name}")),
@@ -1539,7 +1603,7 @@ mod tests {
 
         let list = call(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"})).unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["crew_context", "crew_search", "crew_read", "crew_members", "crew_visit", "crew_ask"]);
+        assert_eq!(names, ["crew_context", "crew_search", "crew_read", "crew_members", "crew_visit", "crew_ask", "crew_report"]);
         assert_eq!(list["result"]["tools"][1]["inputSchema"]["required"], json!(["query"]));
 
         let ok = call(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"crew_members","arguments":{}}})).unwrap();
@@ -1611,7 +1675,7 @@ mod tests {
     }
 
     fn assign(f: &Fixture, who: &Caller, member: &str, task: &str, folder: Option<&str>) -> String {
-        crew_assign(&f.ctx, who, &AssignJob { member, task, folder, why: Some("the menu needs it") }).unwrap()
+        crew_assign(&f.ctx, who, &AssignJob { member, task, folder, why: Some("the menu needs it"), session: None }).unwrap()
     }
 
     #[test]
@@ -1628,11 +1692,45 @@ mod tests {
         assert!(!crew_context(&f.ctx, &f.caller, None).unwrap().contains("crew's manager"));
 
         make_lead(&f, "ada");
-        assert_eq!(names(&f.caller)[6..], ["crew_assign", "crew_jobs", "crew_stop"]);
+        assert_eq!(names(&f.caller)[7..], ["crew_assign", "crew_jobs", "crew_stop"]);
         let ctx = crew_context(&f.ctx, &f.caller, None).unwrap();
         assert!(ctx.contains("## Ada is the crew's manager") && ctx.contains("- Bo \u{b7} Game Programmer"), "{ctx}");
         let bo = Caller { ppid: 1, cwd: r"D:\Projects\game".into(), session: None };
         assert!(!names(&bo).iter().any(|n| n == "crew_assign"));
+    }
+
+    #[test]
+    fn a_job_can_carry_on_a_conversation_and_its_worker_reports_back() {
+        use crate::jobs::{advance, all_jobs, session_prompt, JobState};
+        let f = fixture();
+        make_lead(&f, "ada");
+        let crew = load_crew(&f.ctx.data_dir).unwrap();
+        let key = ref_key(&crew.members.iter().find(|m| m.id == "bo").unwrap().sessions[0]);
+        let ask = |session: &str| {
+            crew_assign(&f.ctx, &f.caller, &AssignJob { member: "Bo", task: "Add the Start button to the phone page", folder: None, why: None, session: Some(session) }).unwrap()
+        };
+        assert!(ask("claude-code:nobodys").contains("is not one of Bo's conversations"));
+        assert!(ask(&format!("[{key}]")).contains("is written down"));
+        assert!(ask(&key).contains("already has a job"));
+        let j = all_jobs(&f.ctx.data_dir)[0].clone();
+        assert_eq!(j.session.as_deref(), Some(key.as_str()));
+        let typed = session_prompt("Ada", &j);
+        assert!(typed.starts_with("Ada (your manager) passes this on") && typed.contains("Add the Start button") && typed.contains(&j.id), "{typed}");
+
+        let bo = Caller { ppid: 1, cwd: r"D:\Projects\game".into(), session: None };
+        let report = |who: &Caller, id: &str, stuck, text: &str| crew_report(&f.ctx, who, id, stuck, text).unwrap();
+        assert!(report(&bo, &j.id, false, "done").contains("not at work"), "not started yet");
+        advance(&f.ctx.data_dir, &j.id, &[JobState::Asked], JobState::Running, Some(&key), None).unwrap();
+        assert!(report(&bo, "j-none", false, "done").contains("There is no job"));
+        assert!(report(&f.caller, &j.id, false, "done").contains("whoever was given a job"), "not the manager");
+        assert!(report(&bo, &j.id, false, "  ").contains("what came of it"));
+        assert!(report(&bo, &j.id, true, "I need the\nsigning key.").starts_with("Your manager is told"));
+        let now = all_jobs(&f.ctx.data_dir)[0].clone();
+        assert_eq!((now.state, now.report.as_deref(), now.told), (JobState::Stuck, Some("I need the signing key."), false));
+        assert!(report(&bo, &j.id, false, "Button added, tests pass.").starts_with("Your manager is told"));
+        assert_eq!(all_jobs(&f.ctx.data_dir)[0].state, JobState::Done);
+        let list = crew_jobs(&f.ctx, &f.caller).unwrap();
+        assert!(list.contains("done; crew_read") && list.contains("Button added, tests pass."), "{list}");
     }
 
     #[test]
@@ -1647,7 +1745,7 @@ mod tests {
 
         let folder = f.ctx.home.clone().unwrap();
         let t = assign(&f, &f.caller, "bo", "Fix the menu buttons on the start screen", Some(&folder.to_string_lossy()));
-        assert!(t.contains("for Bo is written down and waits for the person"), "{t}");
+        assert!(t.contains("for Bo is written down. Crewroom shows it to the person"), "{t}");
         let jobs = crate::jobs::all_jobs(&f.ctx.data_dir);
         assert_eq!(jobs.len(), 1);
         let j = &jobs[0];

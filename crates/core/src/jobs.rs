@@ -37,6 +37,10 @@ pub enum JobState {
     Stopped,
     /// It could not be started.
     Failed,
+    /// Whoever did it says it is finished, or its turn ended.
+    Done,
+    /// Whoever does it says it cannot go on without the person.
+    Stuck,
 }
 
 impl JobState {
@@ -64,6 +68,15 @@ pub struct Job {
     /// One short line for the person: why this is needed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// A conversation of the worker's to carry on, instead of starting a new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// What the worker said came of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
+    /// The manager has been told how it went.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub told: bool,
     pub state: JobState,
     /// The conversation doing it (`tool:id`), once started. A new conversation's key is a placeholder
     /// (`new:…`) until the tool has written it.
@@ -173,7 +186,7 @@ pub fn write_task_file(data_dir: &Path, j: &Job, manager: &str, worker: &str) ->
     if let Some(w) = &j.why {
         text.push_str(&format!("Why: {w}\n"));
     }
-    text.push_str(&format!("\n## The task\n\n{}\n\n## When you are done\n\nEnd with a short summary: what you did, what you changed, and anything left open. {manager} reads it.\n", j.task.trim()));
+    text.push_str(&format!("\n## The task\n\n{}\n\n## When you are done\n\nEnd with a short summary: what you did, what you changed, and anything left open. Then tell {manager} with the crew_report tool (job {}); call it too when you cannot go on without the person.\n", j.task.trim(), j.id));
     fs::write(&file, text)?;
     Ok(file)
 }
@@ -185,12 +198,21 @@ pub fn job_prompt(manager: &str, task_file: &str) -> String {
     format!("{who} gave you a task. Read it in {task_file} and do it. When you are done, end with a short summary of what you did and what is left.")
 }
 
+/// What is typed into a conversation the job carries on, so the person finds there what was asked.
+pub fn session_prompt(manager: &str, j: &Job) -> String {
+    format!(
+        "{manager} (your manager) passes this on from the person:\n\n{}\n\nWhen you are done, or cannot go on without the person, tell {manager} with the crew_report tool (job {}).",
+        j.task.trim(),
+        j.id
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn job(id: &str, from: &str, state: JobState) -> Job {
-        Job { id: id.into(), at: "t".into(), from: from.into(), to: "kerem".into(), task: "Fix the failing test".into(), folder: None, why: None, state, key: None, updated: "t".into(), note: None }
+        Job { id: id.into(), at: "t".into(), from: from.into(), to: "kerem".into(), task: "Fix the failing test".into(), folder: None, why: None, session: None, report: None, told: false, state, key: None, updated: "t".into(), note: None }
     }
 
     #[test]

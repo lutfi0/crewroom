@@ -146,7 +146,7 @@ pub fn connect(data_dir: &Path) -> Result<Vec<(String, bool)>, String> {
 }
 
 /// The four read-only tools the helper offers; none of them writes anything.
-pub const HELPER_TOOLS: [&str; 4] = ["crew_members", "crew_context", "crew_search", "crew_read"];
+pub const HELPER_TOOLS: [&str; 5] = ["crew_members", "crew_context", "crew_search", "crew_read", "crew_report"];
 
 /// Claude Code: adds (or removes) the rule `mcp__crewroom` to `permissions.allow`, which lets that server's
 /// tools run without asking each time. Everything else in the file is kept as it is. None: not a JSON object.

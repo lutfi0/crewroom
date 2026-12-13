@@ -272,6 +272,7 @@ fn refresh_inner(app: &AppHandle) {
     }
     notify_changes(app);
     crate::commands::sync_jobs(app);
+    crate::away::tick(app);
     push(app);
     crate::commands::adopt_new_terms(app);
     claim_launches_now(app);

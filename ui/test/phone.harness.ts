@@ -1,0 +1,282 @@
+// The phone's page (ui/remote) with a made-up computer behind it: what it draws, what it sends and
+// what it does when the computer says no. Run by test/run.mjs like the other harnesses.
+type Json = Record<string, unknown>;
+interface Sent { url: string; body: Json }
+
+const w = window as unknown as Record<string, unknown>;
+const sent: Sent[] = [];
+const computer: { paired: boolean; offline: boolean; refuse?: string; locked?: boolean; chat: Json; status: Json } = {
+  paired: true,
+  offline: false,
+  chat: { manager: "Yönetici", turns: [], open: true, question: null, sending: null },
+  status: { jobs: [], members: [] },
+};
+
+window.fetch = (async (url: string, init?: RequestInit) => {
+  if (computer.offline) throw new Error("offline");
+  const reply = (status: number, body: Json) => ({ ok: status < 300, status, json: async () => structuredClone(body) });
+  if (init?.method === "POST") {
+    const body = JSON.parse(String(init.body)) as Json;
+    sent.push({ url, body });
+    if (url === "/api/pair") {
+      if (body.code !== "GOODCODE") return reply(401, { error: "bad-code" });
+      computer.paired = true;
+      return reply(200, {});
+    }
+    if (url === "/api/unlock") {
+      if (body.pin !== "2580") return reply(403, { error: "wrong-pin" });
+      computer.locked = false;
+      return reply(200, {});
+    }
+    if (url === "/api/act" && computer.locked && !["refuse", "stop", "stopAll", "awayStop"].includes(String(body.kind))) return reply(423, { error: "locked" });
+    return computer.refuse ? reply(409, { error: computer.refuse }) : reply(200, {});
+  }
+  if (!computer.paired) return reply(401, { error: "not-paired" });
+  return reply(200, url === "/api/manager" ? computer.chat : computer.status);
+}) as typeof fetch;
+
+// This page is opened from a file: there are no pictures behind the addresses and its own address
+// cannot be changed. Both work when the computer serves it.
+let picturesGone = false;
+window.addEventListener("error", (e) => {
+  if (!picturesGone && e.target instanceof HTMLImageElement) e.stopImmediatePropagation();
+}, true);
+history.replaceState = () => undefined;
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const one = <T extends Element = HTMLElement>(q: string) => document.querySelector<T & HTMLElement>(q);
+const all = (q: string) => [...document.querySelectorAll<HTMLElement>(q)];
+const problems: string[] = [];
+const check = (ok: unknown, what: string) => {
+  if (!ok) problems.push(what);
+};
+/** Waits for the page to get there; the page asks the computer every couple of seconds. */
+async function until(ready: () => unknown, what: string): Promise<boolean> {
+  for (let i = 0; i < 60; i++) {
+    if (ready()) return true;
+    await sleep(200);
+  }
+  problems.push(`never happened: ${what}`);
+  return false;
+}
+const says = (role: "person" | "assistant", text: string, more: Json = {}) => ({ role, text, steps: 0, pictures: [], ...more });
+const chat = (turns: Json[], more: Json = {}) => (computer.chat = { manager: "Yönetici", turns, open: true, question: null, sending: null, ...more });
+const type = (text: string) => {
+  one<HTMLTextAreaElement>("#message")!.value = text;
+  one<HTMLButtonElement>("#composer button")!.click();
+};
+/** A phone's width: nothing may push the page sideways. */
+const fitsWidth = () => {
+  const main = one("#main")!;
+  return main.scrollWidth <= main.clientWidth + 1;
+};
+
+const SCENARIOS: Record<string, { what: string; before?: () => void; run: () => Promise<void> }> = {
+  phoneMarkdown: {
+    what: "An answer with a heading, lists, a table, code and links is drawn as such and fits a phone",
+    async run() {
+      chat([
+        says("person", "**bunu** olduğu gibi göster"),
+        says(
+          "assistant",
+          "## Durum\nUnity **bitirdi**, `npm test` geçti.\n\n- birinci madde\n  devamı\n- ikinci\n  - içteki\n1. sıralı\n\n| İş | Kim | Açıklama |\n|---|:--:|---|\n| Kapı | Unity | çok uzun bir açıklama çok uzun bir açıklama çok uzun bir açıklama |\n\n```js\nconst veryLongLine = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';\n```\n> not\n\nBak: https://example.com/a_b. [rapor](https://example.com/r) ve [dosya](C:\\x\\y.md)",
+          { steps: 3 },
+        ),
+      ]);
+      if (!(await until(() => one(".msg.assistant table"), "the table is drawn"))) return;
+      const answer = one(".msg.assistant")!;
+      check(one(".msg.person")!.textContent === "**bunu** olduğu gibi göster", "what the person wrote is shown as written");
+      check(answer.querySelector(".h")?.textContent === "Durum", "heading");
+      check([...answer.querySelectorAll("b")].some((b) => b.textContent === "bitirdi"), "bold");
+      check(answer.querySelector("p code")?.textContent === "npm test", "inline code");
+      check(answer.querySelectorAll(".item").length === 4, `four list items, got ${answer.querySelectorAll(".item").length}`);
+      check(answer.querySelector(".item")?.textContent === "•birinci madde devamı", "a wrapped item stays one");
+      check(answer.querySelector(".item.d1")?.textContent === "•içteki", "a nested item is indented");
+      check(answer.querySelectorAll("th").length === 3 && answer.querySelectorAll("td").length === 3, "table cells");
+      check(answer.querySelector("pre code")?.textContent?.startsWith("const veryLongLine"), "code block, without its fence");
+      check(answer.querySelector("blockquote")?.textContent === "not", "quote");
+      const links = [...answer.querySelectorAll("a")].map((a) => a.getAttribute("href"));
+      check(links.join() === "https://example.com/a_b,https://example.com/r", `links: ${links.join()}`);
+      check(answer.textContent!.includes("dosya") && !answer.textContent!.includes("y.md"), "a file link shows its name only");
+      check(!/```|\*\*|\|---/.test(answer.textContent!), "no marks left over");
+      check(answer.querySelector(".steps")?.textContent?.includes("3"), "step count");
+      check(fitsWidth(), "the page does not scroll sideways");
+    },
+  },
+  phoneHostile: {
+    what: "Markup and script addresses in a conversation stay plain text",
+    async run() {
+      chat([says("assistant", '<img src=x onerror="window.hit=1"> [tıkla](javascript:window.hit=1)\n\n| <b>a</b> |\n|---|\n| <script>window.hit=1</script> |')]);
+      if (!(await until(() => one(".msg table"), "drawn"))) return;
+      check(!one(".msg img, .msg script, .msg a, .msg td b"), "no element was made from the text");
+      check(one(".msg")!.textContent!.includes("<img src=x"), "the markup is readable as text");
+      check(w.hit === undefined, "nothing ran");
+    },
+  },
+  phonePictures: {
+    what: "Pictures are fetched by their id, shown within the screen and enlarged on a tap",
+    async run() {
+      chat([says("assistant", "Ekran görüntüsü:", { pictures: [{ id: "aa11", name: "shot.png" }, { id: "bb22", name: "" }] })]);
+      if (!(await until(() => all(".pic img").length === 2, "two pictures"))) return;
+      check(all(".pic img").map((i) => i.getAttribute("src")).join() === "/api/picture/aa11,/api/picture/bb22", "addresses");
+      check(one(".pic small")?.textContent === "shot.png", "the file's name");
+      const pic = one(".pic")!;
+      pic.click();
+      check(pic.classList.contains("big"), "enlarged");
+      chat([says("assistant", "Ekran görüntüsü:", { pictures: [{ id: "aa11", name: "shot.png" }, { id: "bb22", name: "" }] }), says("assistant", "Başka bir şey.")]);
+      await until(() => all(".msg").length === 2, "the next answer");
+      check(one(".pic")!.classList.contains("big"), "stays enlarged when the page is redrawn");
+      check(fitsWidth(), "the page does not scroll sideways");
+      picturesGone = true;
+      chat([says("assistant", "Silinmiş görsel:", { pictures: [{ id: "cc33", name: "gone.png" }] })]);
+      await until(() => one(".msg")?.textContent?.includes("Silinmiş") && !one(".pic"), "a picture that is gone leaves no broken frame");
+    },
+  },
+  phoneQuestion: {
+    what: "A permission question is shown line by line; the person answers it with the PIN, lasting answers stay at the computer",
+    async run() {
+      computer.locked = true;
+      chat([], { asks: [{ id: "q1", who: "Unity", lines: ["Bash command", "npm test", "Do you want to proceed?"], options: [{ text: "Yes", here: true }, { text: "Yes, and don't ask again", here: false }, { text: "No", here: true }] }] });
+      if (!(await until(() => one(".card .answer"), "the question"))) return;
+      check(one(".card b")?.textContent?.startsWith("Unity"), "who asks");
+      check(one(".card .said")?.textContent === "Bash command\nnpm test\nDo you want to proceed?", "the lines");
+      check(getComputedStyle(one(".card .said")!).whiteSpace === "pre-wrap", "each on its own line");
+      const answers = () => all(".card .answer") as HTMLButtonElement[];
+      check(answers().map((b) => b.disabled).join() === "false,true,false", "the lasting answer cannot be tapped");
+      answers()[2]!.click();
+      if (!(await until(() => !one("#pinbox")!.hidden, "the PIN is asked for"))) return;
+      const pin = one<HTMLInputElement>("#pinbox input")!;
+      const ok = one<HTMLButtonElement>("#pinbox button")!;
+      pin.value = "1111";
+      ok.click();
+      await until(() => one("#pinbox p")!.textContent, "a wrong PIN is said");
+      check(!one("#pinbox")!.hidden, "still asking");
+      pin.value = "2580";
+      ok.click();
+      await until(() => one("#pinbox")!.hidden && sent.filter((s) => s.url === "/api/act").length === 2, "answered after the PIN");
+      const done = sent.at(-1)!.body;
+      check(done.kind === "answer" && done.id === "q1" && done.option === 2, `answered: ${JSON.stringify(done)}`);
+    },
+  },
+  phoneJobs: {
+    what: "A waiting job is started or declined, working without them is switched on and off, work is stopped on a second tap",
+    async run() {
+      computer.locked = false;
+      chat([], { waiting: [{ id: "j1", to: "Unity", task: "Add the button.", why: "for the phone", folder: null, carriesOn: true }], away: { active: false } });
+      if (!(await until(() => one(".card.job"), "the job"))) return;
+      const acts = () => sent.filter((s) => s.url === "/api/act").map((s) => s.body);
+      one<HTMLButtonElement>(".card.job .go")!.click();
+      await until(() => acts().length === 1, "started");
+      one<HTMLButtonElement>(".card.job .plain")!.click();
+      await until(() => acts().length === 2, "declined");
+      one<HTMLButtonElement>(".away button")!.click();
+      await until(() => acts().length === 3, "switched on");
+      check(JSON.stringify(acts()) === JSON.stringify([{ kind: "start", id: "j1" }, { kind: "refuse", id: "j1" }, { kind: "away" }]), JSON.stringify(acts()));
+      chat([], { away: { active: true } });
+      if (!(await until(() => one(".away span"), "shown as on"))) return;
+      one<HTMLButtonElement>(".away button")!.click();
+      await until(() => acts().at(-1)!.kind === "awayStop", "switched off");
+      check(fitsWidth(), "fits the screen");
+      computer.status = { jobs: [{ id: "j2", to: "Priso", task: "Long work", state: "running" }], members: [] };
+      one<HTMLButtonElement>('#tabs [data-tab="status"]')!.click();
+      if (!(await until(() => one(".row button"), "a stop button"))) return;
+      const before = acts().length;
+      one<HTMLButtonElement>(".row button")!.click();
+      await sleep(400);
+      check(acts().length === before, "one tap only asks");
+      one<HTMLButtonElement>(".row button")!.click();
+      await until(() => acts().length === before + 1, "stopped");
+      one<HTMLButtonElement>(".wide-button")!.click();
+      one<HTMLButtonElement>(".wide-button")!.click();
+      await until(() => acts().at(-1)!.kind === "stopAll", "all stopped");
+    },
+  },
+  phoneSend: {
+    what: "A message is sent once; it stays in the box when the computer refuses it or cannot be reached",
+    async run() {
+      chat([]);
+      if (!(await until(() => !one("#composer")!.hidden, "the box"))) return;
+      const box = one<HTMLTextAreaElement>("#message")!;
+      computer.refuse = "asking";
+      type("  merhaba\nikinci satır ");
+      await until(() => one("main .error"), "why it was refused");
+      check(box.value.includes("merhaba"), "kept when refused");
+      computer.refuse = undefined;
+      computer.offline = true;
+      type(box.value);
+      await until(() => one("#state.bad"), "offline is said");
+      check(box.value.includes("merhaba"), "kept when offline");
+      computer.offline = false;
+      type(box.value);
+      await until(() => !box.value, "cleared once taken");
+      check(!one("main .error"), "the old reason is gone");
+      const last = sent.at(-1)!;
+      check(last.url === "/api/manager" && last.body.text === "merhaba\nikinci satır" && last.body.new === false, `sent: ${JSON.stringify(last.body)}`);
+      const count = sent.length;
+      type("   ");
+      await sleep(500);
+      check(sent.length === count, "an empty message is not sent");
+    },
+  },
+  phoneStates: {
+    what: "A message on its way, why it failed, and a new conversation",
+    async run() {
+      chat([says("person", "önceki")], { sending: { text: "yolda", typed: false, error: null } });
+      if (!(await until(() => one(".msg.pending"), "the message on its way"))) return;
+      chat([says("person", "önceki")], { sending: { text: "yolda", typed: false, error: "open-elsewhere" } });
+      await until(() => one("main .error")?.textContent?.length, "the reason");
+      check(!/open-elsewhere/.test(one("main .error")!.textContent!), "in words, not a code");
+      chat([says("person", "önceki")]);
+      await until(() => !one(".msg.pending"), "gone once it arrived");
+      one<HTMLButtonElement>("button.link")!.click();
+      await sleep(400);
+      type("yeni iş");
+      await until(() => sent.length, "sent");
+      check(sent.at(-1)!.body.new === true, "asks for a new conversation");
+    },
+  },
+  phonePairing: {
+    what: "A phone that is not paired pairs with the code, and a wrong code says so",
+    before: () => (computer.paired = false),
+    async run() {
+      if (!(await until(() => one("#pairing"), "the pairing screen"))) return;
+      check(one("#composer")!.hidden && one("#tabs")!.hidden, "nothing else is offered");
+      const code = one<HTMLInputElement>("#pairing input")!;
+      code.value = "WRONG";
+      one<HTMLButtonElement>("#pairing button")!.click();
+      await until(() => one("main .error"), "a wrong code is said");
+      one<HTMLInputElement>("#pairing input")!.value = "GOODCODE";
+      one<HTMLButtonElement>("#pairing button")!.click();
+      await until(() => !one("#pairing") && !one("#tabs")!.hidden, "in");
+    },
+  },
+  phoneStatus: {
+    what: "The status tab shows the open jobs and the crew",
+    async run() {
+      computer.status = { jobs: [{ id: "1", to: "Unity", task: "x".repeat(200), state: "asked" }], members: [{ name: "Priso", lead: false, presence: "waiting", label: null, limited: true }] };
+      chat([]);
+      if (!(await until(() => !one("#tabs")!.hidden, "the tabs"))) return;
+      one<HTMLButtonElement>('#tabs [data-tab="status"]')!.click();
+      await until(() => all(".row").length === 2, "a job and a person");
+      check(one("#composer")!.hidden, "no message box here");
+      check(fitsWidth(), "a long unbroken task wraps");
+    },
+  },
+};
+
+const name = new URLSearchParams(location.search).get("s") ?? "";
+const scenario = SCENARIOS[name];
+const result = (r: Json) => {
+  const pre = document.getElementById("result") ?? document.body.appendChild(Object.assign(document.createElement("pre"), { id: "result", hidden: true }));
+  pre.textContent = JSON.stringify(r);
+};
+if (!scenario) result({ names: Object.keys(SCENARIOS) });
+else {
+  scenario.before?.();
+  window.addEventListener("load", () => {
+    void scenario
+      .run()
+      .catch((e) => problems.push(`threw: ${e}`))
+      .then(() => result({ name, what: scenario.what, ok: !problems.length, problems, log: sent.map((s) => `${s.url} ${JSON.stringify(s.body)}`) }));
+  });
+}

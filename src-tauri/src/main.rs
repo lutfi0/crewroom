@@ -3,7 +3,9 @@
 
 mod commands;
 mod connect;
+mod away;
 mod engine;
+mod remote;
 mod state;
 mod term;
 mod update;
@@ -155,6 +157,11 @@ fn main() {
             if !test_run {
                 update::start(handle.clone());
             }
+            app.manage(remote::Remote::new(&handle.state::<state::AppState>().dir));
+            // Test runs leave phone access alone: the person's own Crewroom may be holding it.
+            if !test_run {
+                handle.state::<remote::Remote>().apply(&handle);
+            }
             engine::start_background(handle);
             Ok(())
         })
@@ -219,6 +226,13 @@ fn main() {
             commands::open_archive,
             commands::open_obsidian,
             commands::debug_log,
+            commands::remote_get,
+            commands::remote_set,
+            commands::remote_pair,
+            commands::remote_revoke,
+            commands::remote_open,
+            commands::remote_set_pin,
+            commands::away_set,
             update::update_install,
         ])
         .run(tauri::generate_context!())

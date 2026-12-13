@@ -49,6 +49,56 @@ struct Term {
     writer: Box<dyn Write + Send>,
     killer: Box<dyn ChildKiller + Send + Sync>,
     back: Arc<Mutex<Back>>,
+    shown: Arc<Mutex<Shown>>,
+}
+
+/// The screen as the tool has drawn it, for reading it where no window does.
+struct Shown {
+    screen: vt100::Parser,
+    last: Option<std::time::Instant>,
+    /// No window is drawing this terminal, so the questions a tool asks of its screen are answered here.
+    unattended: bool,
+}
+
+/// What a tool's screen says now.
+pub struct Screen {
+    pub lines: Vec<String>,
+    /// The tool takes pasted text as one piece: its input box is on.
+    pub pastes: bool,
+    /// How long since it last printed anything. None before the first output.
+    pub quiet: Option<std::time::Duration>,
+}
+
+/// Where the cursor is, the question Windows asks before a program in a terminal prints anything.
+const WHERE_IS_THE_CURSOR: &str = "\x1b[6n";
+
+fn cursor_report(s: &vt100::Parser) -> String {
+    let (row, col) = s.screen().cursor_position();
+    format!("\x1b[{};{}R", row + 1, col + 1)
+}
+
+pub fn screen(key: &str) -> Option<Screen> {
+    let shown = lock(terms()).get(key)?.shown.clone();
+    let s = lock(&shown);
+    let (_, cols) = s.screen.screen().size();
+    Some(Screen {
+        lines: s.screen.screen().rows(0, cols).collect(),
+        pastes: s.screen.screen().bracketed_paste(),
+        quiet: s.last.map(|l| l.elapsed()),
+    })
+}
+
+/// Says that no window draws this terminal, until one joins it.
+pub fn set_unattended(key: &str) {
+    let answer = lock(terms()).get(key).and_then(|t| {
+        let mut s = lock(&t.shown);
+        s.unattended = true;
+        let asked = lock(&t.back).text.contains(WHERE_IS_THE_CURSOR);
+        asked.then(|| cursor_report(&s.screen))
+    });
+    if let Some(a) = answer {
+        let _ = write(key, &a);
+    }
 }
 
 fn terms() -> &'static Mutex<HashMap<String, Term>> {
@@ -220,6 +270,8 @@ pub fn open(app: &AppHandle, key: &str, command_line: &str, cwd: &Path, cols: u1
 /// `open`, saying the terminal is for a conversation that is new.
 pub fn open_as(app: &AppHandle, key: &str, command_line: &str, cwd: &Path, cols: u16, rows: u16, new: Option<NewTalk>) -> Result<Value, String> {
     if let Some(t) = lock(terms()).get(key) {
+        // A window is joining: it answers for the screen from now on.
+        lock(&t.shown).unattended = false;
         return Ok(snapshot(&t.back, false));
     }
     if !is_safe_command(command_line) {
@@ -234,6 +286,8 @@ pub fn open_as(app: &AppHandle, key: &str, command_line: &str, cwd: &Path, cols:
     let back = Arc::new(Mutex::new(Back { id, ..Default::default() }));
     let started = back.clone();
     let shared = Arc::new(Mutex::new(key.to_string()));
+    let pty = size(cols, rows);
+    let shown = Arc::new(Mutex::new(Shown { screen: vt100::Parser::new(pty.rows, pty.cols, 0), last: None, unattended: false }));
 
     {
         let mut all = lock(terms());
@@ -242,7 +296,7 @@ pub fn open_as(app: &AppHandle, key: &str, command_line: &str, cwd: &Path, cols:
             let _ = child.kill();
             return Ok(snapshot(&t.back, false));
         }
-        all.insert(key.to_string(), Term { key: shared.clone(), new, master, writer, killer, back: back.clone() });
+        all.insert(key.to_string(), Term { key: shared.clone(), new, master, writer, killer, back: back.clone(), shown: shown.clone() });
     }
 
     let (app_r, key_r, back_r) = (app.clone(), shared.clone(), back.clone());
@@ -265,6 +319,15 @@ pub fn open_as(app: &AppHandle, key: &str, command_line: &str, cwd: &Path, cols:
                 b.end
             };
             let key = lock(&key_r).clone();
+            let answer = {
+                let mut s = lock(&shown);
+                s.screen.process(text.as_bytes());
+                s.last = Some(std::time::Instant::now());
+                (s.unattended && text.contains(WHERE_IS_THE_CURSOR)).then(|| cursor_report(&s.screen))
+            };
+            if let Some(a) = answer {
+                let _ = write(&key, &a);
+            }
             let _ = app_r.emit("term:data", json!({ "key": key, "data": text, "end": end, "id": id }));
         }
     });
@@ -294,7 +357,11 @@ pub fn write(key: &str, data: &str) -> Result<(), String> {
 
 pub fn resize(key: &str, cols: u16, rows: u16) -> Result<(), String> {
     match lock(terms()).get(key) {
-        Some(t) => t.master.resize(size(cols, rows)).map_err(|e| e.to_string()),
+        Some(t) => {
+            let s = size(cols, rows);
+            lock(&t.shown).screen.screen_mut().set_size(s.rows, s.cols);
+            t.master.resize(s).map_err(|e| e.to_string())
+        }
         None => Ok(()),
     }
 }

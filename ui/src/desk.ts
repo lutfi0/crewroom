@@ -235,16 +235,19 @@ export function choiceOnScreen(screen: string[]): Choice | undefined {
   if (lastAt < 0) return undefined;
   const found: { n: number; text: string; mark: boolean }[] = [];
   let i = lastAt;
+  // What is left of an answer too long for one line; it is met before the answer it belongs to.
+  let more = "";
   while (i >= 0) {
     const m = OPTION.exec(lines[i]!);
     if (m) {
-      found.unshift({ n: Number(m[2]), text: m[3]!.trim(), mark: !!m[1] });
+      found.unshift({ n: Number(m[2]), text: `${m[3]!.trim()}${more}`, mark: !!m[1] });
+      more = "";
       i--;
       continue;
     }
     // An answer too long for one line goes on below it.
     if (lines[i] && i > 0 && OPTION.test(lines[i - 1]!) && found.length) {
-      found[0]!.text += ` ${lines[i]!.trim()}`;
+      more = ` ${lines[i]!.trim()}${more}`;
       i--;
       continue;
     }

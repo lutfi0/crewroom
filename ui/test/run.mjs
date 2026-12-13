@@ -1,5 +1,6 @@
 // Runs the scenarios of the desk (desk.harness.ts) and of the office's rooms, visits and questions
-// (office.harness.ts) in a headless browser and prints what each one found.
+// (office.harness.ts) and of the phone's page (phone.harness.ts) in a headless browser and prints what
+// each one found.
 //   node test/run.mjs            every scenario
 //   node test/run.mjs quick -v   one scenario, with its timeline
 // The browser's clock is run fast, so the waits inside the window (up to 90 seconds) take a moment.
@@ -14,7 +15,7 @@ import { pathToFileURL } from "node:url";
 const out = resolve("test/out");
 await rm(out, { recursive: true, force: true });
 await mkdir(out, { recursive: true });
-for (const [entry, file] of [["test/desk.harness.ts", "harness.js"], ["test/office.harness.ts", "office.js"]]) {
+for (const [entry, file] of [["test/desk.harness.ts", "harness.js"], ["test/office.harness.ts", "office.js"], ["test/phone.harness.ts", "phone.js"]]) {
   await build({ entryPoints: [entry], outfile: join(out, file), bundle: true, logLevel: "warning", target: "es2022", platform: "browser", format: "iife" });
 }
 await cp("public/style.css", join(out, "style.css"));
@@ -31,6 +32,14 @@ await writeFile(
   appPage.replace(/<meta http-equiv="Content-Security-Policy"[^>]*>/, "").replace('<script src="app.js"></script>', '<pre id="result" hidden></pre><script src="office.js"></script>'),
 );
 
+// The phone's page as it is served, at a phone's width, with the harness in place of the computer.
+await cp("remote", join(out, "phone"), { recursive: true });
+const phonePage = await readFile("remote/index.html", "utf8");
+await writeFile(
+  join(out, "phone", "index.html"),
+  phonePage.replace("</head>", "<style>body { max-width: 390px; }</style></head>").replace('<script src="format.js"></script>', '<script src="../phone.js"></script><script src="format.js"></script>'),
+);
+
 const browser = [
   process.env.CREWROOM_TEST_BROWSER,
   "C:/Program Files/Google/Chrome/Application/chrome.exe",
@@ -44,7 +53,7 @@ if (!browser) {
   process.exit(2);
 }
 
-const pages = { desk: pathToFileURL(join(out, "index.html")).href, office: pathToFileURL(join(out, "office.html")).href };
+const pages = { desk: pathToFileURL(join(out, "index.html")).href, office: pathToFileURL(join(out, "office.html")).href, phone: pathToFileURL(join(out, "phone", "index.html")).href };
 /** Loads one scenario of a suite (or, with no name, the suite's list of scenarios). */
 function load(suite, name) {
   const page = pages[suite];

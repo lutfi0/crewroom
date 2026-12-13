@@ -80,7 +80,7 @@ export interface View {
 /** Work the crew's manager asked someone to do. It waits for the person to start it. */
 export interface Job {
   id: string; at: string; from: string; to: string; task: string; folder?: string; why?: string;
-  state: "asked" | "running" | "ended" | "refused" | "withdrawn" | "stopping" | "stopped" | "failed";
+  state: "asked" | "running" | "ended" | "refused" | "withdrawn" | "stopping" | "stopped" | "failed" | "done" | "stuck";
   key?: string; updated: string; note?: string;
 }
 
@@ -162,6 +162,13 @@ export interface Api {
   setSettings: Fn<[Partial<Settings>]>;
   reset: Fn<[]>;
   openData: Fn<[]>;
+  remoteGet: Fn<[], RemoteInfo>;
+  remoteSet: Fn<[Partial<RemoteInfo["config"]>], RemoteInfo>;
+  remotePair: Fn<[], RemotePairing>;
+  remoteRevoke: Fn<[string], RemoteInfo>;
+  remoteOpen: Fn<[]>;
+  remoteSetPin: Fn<[string], RemoteInfo>;
+  awaySet: Fn<[boolean], RemoteInfo>;
   updateInstall: Fn<[]>;
   openArchive: Fn<[]>;
   openObsidian: Fn<[]>;
@@ -646,6 +653,7 @@ $("settingsBtn").addEventListener("click", () => {
   desk.close();
   mode = mode === "settings" ? "home" : "settings";
   render(true);
+  void watchRemote();
 });
 
 // ---------- onboarding ----------
@@ -1307,7 +1315,7 @@ function leadHtml(m: MemberView): string {
     const live = j.key && !j.key.startsWith("new:") ? j.key : undefined;
     const acts = [
       live ? `<button class="link" data-act="openSession" data-key="${esc(live)}">${esc(t("jobOpen"))}</button>` : "",
-      j.state === "running" ? `<button class="link danger" data-act="jobStop" data-id="${esc(j.id)}">${esc(t("jobStop"))}</button>` : "",
+      j.state === "running" || j.state === "stuck" ? `<button class="link danger" data-act="jobStop" data-id="${esc(j.id)}">${esc(t("jobStop"))}</button>` : "",
     ].join("");
     return `<li><span class="tag job-${esc(j.state)}">${esc(t(`jobState_${j.state}` as Key))}</span><span class="grow"><b>${esc(memberById(j.to)?.name ?? j.to)}</b> · ${esc(j.task.length > 140 ? j.task.slice(0, 140) + "…" : j.task)}
       ${j.state === "failed" && j.note ? `<br/><span class="small warn">${esc(j.note === "no-tool" ? t("jobNoTool") : explain(j.note))}</span>` : ""}<br/><span class="small muted">${esc(ago(j.at))}</span> ${acts}</span></li>`;
@@ -1413,6 +1421,94 @@ function visitorHtml(key: string): string {
       <button class="pick" data-act="move" data-key="${esc(key)}" data-to="none">${esc(t("nobody"))}</button></div>`;
 }
 
+// ---------- phone access ----------
+
+interface RemoteInfo {
+  config: { enabled: boolean; keepAwake: boolean; onlyOnPower: boolean };
+  needsLogin: boolean;
+  needsHttps: boolean;
+  url: string | null;
+  error: string | null;
+  awake: boolean;
+  devices: { id: string; name: string; added: number; seen: number }[];
+  hasPin: boolean;
+  away: { active: boolean };
+}
+interface RemotePairing {
+  code: string;
+  url: string;
+  svg: string;
+  until: number;
+}
+let remoteInfo: RemoteInfo | undefined;
+let remotePairing: (RemotePairing & { devices: number }) | undefined;
+let remoteTimer: ReturnType<typeof setTimeout> | undefined;
+
+function remoteHtml(): string {
+  const r = remoteInfo;
+  if (!r) return "";
+  const box = (k: keyof RemoteInfo["config"], label: string) =>
+    `<label class="check"><input type="checkbox" data-remote="${k}" ${r.config[k] ? "checked" : ""}/> ${esc(label)}</label>`;
+  const step = (text: string) => `<div class="row"><span class="small">${esc(text)}</span><button class="btn small" data-act="remoteOpen">${esc(t("remoteOpenPage"))}</button></div>`;
+  let now = "";
+  if (r.config.enabled) {
+    if (r.error) now = `<p class="small">${esc(r.error === "no-helper" ? t("remoteNoHelper") : t("remoteError", { why: r.error }))}</p>`;
+    else if (r.needsLogin) now = step(t("remoteLogin"));
+    else if (r.needsHttps) now = step(t("remoteHttps"));
+    else if (!r.url) now = `<p class="small muted">${esc(t("remoteStarting"))}</p>`;
+    else {
+      const add = remotePairing
+        ? `<div class="remoteqr">${remotePairing.svg}</div><p class="small">${esc(t("remoteScan", { url: remotePairing.url, code: remotePairing.code }))}</p>`
+        : `<button class="btn small" data-act="remotePair">${esc(t("remoteAdd"))}</button>`;
+      const phones = r.devices.length
+        ? r.devices.map((d) => `<div class="row"><span class="small">${esc(t("remoteDevice", { name: d.name, when: ago(new Date(d.seen).toISOString()) }))}</span><button class="link" data-act="remoteRemove" data-id="${esc(d.id)}">${esc(t("remoteRemove"))}</button></div>`).join("")
+        : `<p class="small muted">${esc(t("remoteNoDevices"))}</p>`;
+      const pin = `<p class="small">${esc(t(r.hasPin ? "remotePinSet" : "remotePinNone"))}</p>
+        <div class="row"><input id="remotePin" type="password" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="${esc(t("remotePinHint"))}"/><button class="btn small secondary" data-act="remotePinSave">${esc(t("remotePinSave"))}</button></div>`;
+      now = `<p class="small">${esc(t("remoteReady", { url: r.url }))}</p>${phones}${add}${pin}`;
+    }
+  }
+  return `${box("enabled", t("remoteEnable"))}
+    ${r.config.enabled ? `${box("keepAwake", t("remoteAwake"))}${r.config.keepAwake ? box("onlyOnPower", t("remoteOnPower")) : ""}${r.awake ? `<p class="small muted">${esc(t("remoteAwakeNow"))}</p>` : ""}` : ""}
+    ${now}`;
+}
+
+/** Letting the manager's jobs start by themselves; it needs no phone. */
+function awayHtml(): string {
+  const a = remoteInfo?.away;
+  if (!a) return "";
+  return a.active
+    ? `<div class="row"><span class="small">${esc(t("awayOn"))}</span><button class="btn small secondary" data-act="awayStop">${esc(t("awayStop"))}</button></div>`
+    : `<div class="row"><button class="btn small" data-act="awayStart">${esc(t("awayStart"))}</button></div>`;
+}
+
+/** Redraws the phone access part only, so what is being typed elsewhere on the page stays. */
+function paintRemote(info: RemoteInfo | undefined): void {
+  if (!info) return;
+  remoteInfo = info;
+  // The code is used up once a new phone appears, and is gone when its time is.
+  if (remotePairing && (info.devices.length > remotePairing.devices || Date.now() > remotePairing.until || !info.url)) remotePairing = undefined;
+  const paint = (id: string, html: string) => {
+    const box = panel.querySelector(id);
+    // Left alone while the person is choosing or typing in it.
+    if (box && box.innerHTML !== html && !box.contains(document.activeElement)) box.innerHTML = html;
+  };
+  paint("#remoteBox", remoteHtml());
+  paint("#awayBox", awayHtml());
+}
+
+/** Keeps the section current while the settings page is open: signing in and pairing happen elsewhere. */
+async function watchRemote(): Promise<void> {
+  clearTimeout(remoteTimer);
+  if (mode !== "settings") return void (remotePairing = undefined);
+  try {
+    paintRemote(await api.remoteGet());
+  } catch {
+    /* tried again shortly */
+  }
+  remoteTimer = setTimeout(() => void watchRemote(), 2000);
+}
+
 function settingsHtml(): string {
   const s = view!.settings;
   const ai = view!.aiFound.length ? view!.aiFound.map(aiName).join(", ") : "";
@@ -1440,6 +1536,12 @@ function settingsHtml(): string {
       <button class="btn small ${s.connected ? "secondary" : ""}" data-act="${s.connected ? "disconnect" : "connect"}" ${view!.busy ? "disabled" : ""}>${esc(s.connected ? t("connectOff") : t("connectOn"))}</button>
       ${s.connected ? `<button class="btn small secondary" data-act="connectTest" ${view!.busy ? "disabled" : ""}>${esc(t("connTest"))}</button>` : ""}</div>
     ${s.connected ? `<p class="small muted">${esc(t("connTestWhy"))}</p>${connCheckHtml()}` : ""}
+    <h3>${esc(t("remoteTitle"))}</h3>
+    <p class="small">${esc(t("remoteWhy"))}</p>
+    <div id="remoteBox">${remoteHtml()}</div>
+    <h3>${esc(t("awayTitle"))}</h3>
+    <p class="small">${esc(t("awayWhy"))}</p>
+    <div id="awayBox">${awayHtml()}</div>
     <h3>${esc(t("setAutoTitle"))}</h3>
     ${check("autoPlace", t("setAuto"))}
     ${check("notify", t("setNotify"))}
@@ -1618,6 +1720,10 @@ function panelChange(e: Event): void {
     void act(() => api.setTool(selected!, id)).then(() => m && toast(t("toolChanged", { name: m.name, tool: toolLabel(id) })));
     return render(true);
   }
+  if (el instanceof HTMLInputElement && el.dataset.remote) {
+    void act(() => api.remoteSet({ [el.dataset.remote!]: el.checked })).then(paintRemote);
+    return;
+  }
   const key = el.dataset.set as keyof Settings | undefined;
   if (!key) return;
   const value = el instanceof HTMLInputElement && el.type === "checkbox" ? el.checked : el.value;
@@ -1679,6 +1785,33 @@ function panelClick(e: MouseEvent): void {
         /* the card just comes back next time */
       }
       return render(true);
+    case "remoteOpen":
+      return void act(() => api.remoteOpen());
+    case "remotePair":
+      return void act(() => api.remotePair()).then((p) => {
+        if (!p) return;
+        remotePairing = { ...p, devices: remoteInfo?.devices.length ?? 0 };
+        paintRemote(remoteInfo);
+      });
+    case "remotePinSave": {
+      const box = panel.querySelector<HTMLInputElement>("#remotePin");
+      const pin = box?.value ?? "";
+      box?.blur();
+      return void act(() => api.remoteSetPin(pin)).then((r) => {
+        if (!r) return;
+        if (box) box.value = "";
+        paintRemote(r);
+        toast(t("remotePinSaved"));
+      });
+    }
+    case "awayStart":
+    case "awayStop": {
+      const on = el.dataset.act === "awayStart";
+      el.blur();
+      return void act(() => api.awaySet(on)).then(paintRemote);
+    }
+    case "remoteRemove":
+      return void act(() => api.remoteRevoke(el.dataset.id!)).then(paintRemote);
     case "themeReset":
       if (view) view.settings = { ...view.settings, themeCustom: {} };
       render(true);

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+<meta name="theme-color" content="#1e1b22">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Crewroom">
+<title>Crewroom</title>
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><h1>Crewroom</h1><span id="state"></span></header>
+<main id="main"></main>
+<form id="pinbox" hidden><b></b><input type="password" inputmode="numeric" maxlength="8" autocomplete="off"><button></button><button type="button" class="link"></button><p class="error"></p></form>
+<form id="composer" hidden><textarea id="message" rows="1" maxlength="4000"></textarea><button></button></form>
+<nav id="tabs" hidden><button type="button" data-tab="manager"></button><button type="button" data-tab="status"></button></nav>
+<script src="format.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
