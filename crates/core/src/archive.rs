@@ -9,13 +9,13 @@
 //!   `index.json`                                what has been archived, so unchanged sessions are skipped
 use crate::handoff::{read_turns, ReadTurnsOpts, Turn};
 use crate::model::Session;
-use crate::staff::crew::{hidden_sessions, now_iso, ref_key, session_key, Crew, SessionRef};
+use crate::staff::crew::{folder_key, hidden_sessions, now_iso, ref_key, session_key, Crew, SessionRef};
 use crate::staff::digest::{folder_label, staffable};
 use anyhow::Result;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashSet, BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -38,6 +38,9 @@ pub struct IndexEntry {
     pub last_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actions: Option<u32>,
+    /// Held by the crew's manager at some time: only the manager is ever shown it, even if it is moved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private: bool,
 }
 
 /// Fills the activity fields of an index entry from the session.
@@ -268,6 +271,14 @@ pub fn archive(sessions: &[Session], crew: &Crew, data_dir: &Path, opts: &Archiv
         }
     }
 
+    // The manager's conversations: the ones it holds, and any opened in its own folder, sorted or not.
+    let lead_keys: HashSet<String> = crew.members.iter().filter(|m| m.is_lead()).flat_map(|m| m.sessions.iter()).map(ref_key).collect();
+    let lead_folder = folder_key(&data_dir.join("manager").to_string_lossy());
+    let leads = |s: &Session, key: &str| {
+        let cwd = s.cwd.as_deref().map(folder_key).unwrap_or_default();
+        lead_keys.contains(key) || cwd == lead_folder || cwd.starts_with(&format!("{lead_folder}/"))
+    };
+
     let mut written = 0;
     let mut unchanged = 0;
     // Deleted conversations leave the archive too.
@@ -291,6 +302,7 @@ pub fn archive(sessions: &[Session], crew: &Crew, data_dir: &Path, opts: &Archiv
                 unchanged += 1;
                 if let Some(e) = index.sessions.get_mut(&key) {
                     fill_activity(e, s);
+                    e.private |= leads(s, &key);
                 }
                 continue;
             }
@@ -326,6 +338,7 @@ pub fn archive(sessions: &[Session], crew: &Crew, data_dir: &Path, opts: &Archiv
             modified: None,
             last_prompt: None,
             actions: None,
+            private: prev.map_or(false, |p| p.private) || leads(s, &key),
         };
         fill_activity(&mut entry, s);
         index.sessions.insert(key, entry);

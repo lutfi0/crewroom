@@ -48,6 +48,7 @@ button, select, input, textarea { font: inherit; color: inherit; }
 .dot.waiting { background: var(--waiting); }
 .dot.off { background: var(--off); }
 .spacer { flex: 1; }
+#newTalkBtn { flex-shrink: 0; white-space: nowrap; }
 .lang { color: var(--muted); font-size: 12px; display: flex; gap: 6px; align-items: center; }
 select, input, textarea { background: var(--card); border: 2px solid var(--line); border-radius: 0; padding: 4px 6px; }
 .busy { font-size: 12px; font-weight: 700; }
@@ -188,7 +189,7 @@ h3.hot { color: var(--hot); }
 .swatch input { width: 34px; height: 26px; padding: 0; border: 2px solid var(--line); background: var(--card); cursor: pointer; }
 
 /* ---------- smaller windows ---------- */
-@media (max-width: 1180px) {
+@media (max-width: 1320px) {
   #top { gap: 12px; }
   .counts { gap: 10px; }
   .cnt .full { display: none; }

@@ -5,7 +5,7 @@
 //! to start it in Crewroom. Nothing else writes to Crewroom, and nothing here writes to the tools.
 use crate::archive::{archive_dir, fold_text, tool_name, IndexEntry};
 use crate::paths::home_dir;
-use crate::rooms::{can_reach, closed_rooms, locked_out, mates, reach, room_of, Room, Visit};
+use crate::rooms::{can_reach, closed_rooms, locked_out, mates, private_to_lead, reach, room_of, Room, Visit};
 use crate::staff::crew::{hidden_sessions, now_iso, ref_key, Crew, CrewMember};
 use crate::store::load_crew;
 use anyhow::{anyhow, Result};
@@ -125,6 +125,9 @@ pub fn detect_member<'a>(crew: &'a Crew, caller: &Caller, home: Option<&Path>) -
         let mut counts: Vec<(&CrewMember, usize)> = crew
             .members
             .iter()
+            // The manager is known only by its own conversations and its own folder: a folder that just
+            // has the same name must not open the manager's work to whoever is in it.
+            .filter(|m| !m.is_lead())
             .map(|m| (m, m.sessions.iter().filter(|r| r.folder.as_deref().map(|f| !f.is_empty() && norm(f) == folder).unwrap_or(false)).count()))
             .filter(|(_, n)| *n > 0)
             .collect();
@@ -143,6 +146,21 @@ fn find_member<'a>(crew: &'a Crew, name: Option<&str>) -> Option<&'a CrewMember>
         .iter()
         .find(|m| norm(&m.id) == n || norm(&m.name) == n)
         .or_else(|| crew.members.iter().find(|m| norm(&m.name).contains(&n) || norm(&m.role).contains(&n)))
+}
+
+/// The conversations `me` may not be shown: the ones deleted from the crew and, for anyone but the
+/// manager, the manager's, wherever they have ended up since.
+fn off_limits(crew: &Crew, index: &Index, me: Option<&CrewMember>) -> HashSet<String> {
+    let mut out = hidden_sessions(crew);
+    if !me.map_or(false, |m| m.is_lead()) {
+        out.extend(index.iter().filter(|(_, e)| e.private).map(|(k, _)| k.clone()));
+        out.extend(crew.members.iter().filter(|m| m.is_lead()).flat_map(|m| m.sessions.iter()).map(ref_key));
+    }
+    out
+}
+
+fn lead_text(target: &CrewMember) -> String {
+    format!("{} is the crew's manager: what the manager knows is not shared with anyone. It hands you what you need as a job.", target.name)
 }
 
 fn date10(s: Option<&str>) -> String {
@@ -207,6 +225,9 @@ pub fn crew_context(ctx: &Ctx, caller: &Caller, member: Option<&str>) -> Result<
     let me = detect_member(&crew, caller, ctx.home.as_deref());
     let found = match find_member(&crew, member) {
         Some(m) => {
+            if private_to_lead(me.member, m) {
+                return Ok(lead_text(m));
+            }
             // Naming a member does not open their room: only a conversation Crewroom itself placed there is inside.
             if let Some(room) = room_of(&crew, m).filter(|_| !can_reach(&crew, me.member, m)) {
                 return Ok(format!("{} If this conversation is {}'s own, the person can assign its folder to them in Crewroom.", closed_text(m, room), m.name));
@@ -224,7 +245,8 @@ pub fn crew_context(ctx: &Ctx, caller: &Caller, member: Option<&str>) -> Result<
         return Ok(lines.join("\n"));
     };
     let index = load_index(ctx);
-    let hidden = hidden_sessions(&crew);
+    // Only the conversation's own member is the reader here: naming someone does not make it them.
+    let hidden = off_limits(&crew, &index, Some(m));
     let mut lines = vec![format!("This conversation belongs to {} ({}).", m.name, found.how), String::new()];
     lines.extend(member_brief(m));
     if let Some(notes) = crate::archive::read_member_notes(&ctx.data_dir, &m.id) {
@@ -446,12 +468,15 @@ fn search_passages(ctx: &Ctx, scope: &[&CrewMember], index: &Index, hidden: &Has
 pub fn crew_search(ctx: &Ctx, caller: &Caller, query: &str, member: Option<&str>, everyone: bool) -> Result<String> {
     let crew = load_crew(&ctx.data_dir)?;
     let index = load_index(ctx);
-    let hidden = hidden_sessions(&crew);
     let me = detect_member(&crew, caller, ctx.home.as_deref()).member;
+    let hidden = off_limits(&crew, &index, me);
     // Without a visit a conversation reaches its own room and the common area, never another room.
     let scope: Vec<&CrewMember> = if everyone {
         reach(&crew, me)
     } else if let Some(m) = find_member(&crew, member) {
+        if private_to_lead(me, m) {
+            return Ok(lead_text(m));
+        }
         if let Some(room) = room_of(&crew, m).filter(|_| !can_reach(&crew, me, m)) {
             return Ok(closed_text(m, room));
         }
@@ -501,18 +526,18 @@ fn read_archived(ctx: &Ctx, index: &Index, key: &str, from: Option<&str>, max_ch
 pub fn crew_read(ctx: &Ctx, caller: &Caller, id: &str, from: Option<&str>, max_chars: Option<f64>) -> Result<String> {
     let crew = load_crew(&ctx.data_dir)?;
     let index = load_index(ctx);
-    let hidden = hidden_sessions(&crew);
+    let me = detect_member(&crew, caller, ctx.home.as_deref()).member;
+    let hidden = off_limits(&crew, &index, me);
     let clean = bare_id(id);
     let nid = norm(clean);
     let key = if index.contains_key(clean) {
         Some(clean.to_string())
     } else {
-        index.iter().find(|(k, e)| k.ends_with(&format!(":{clean}")) || norm(e.title.as_deref().unwrap_or("")).contains(&nid)).map(|(k, _)| k.clone())
+        index.iter().filter(|(k, _)| !hidden.contains(*k)).find(|(k, e)| k.ends_with(&format!(":{clean}")) || norm(e.title.as_deref().unwrap_or("")).contains(&nid)).map(|(k, _)| k.clone())
     };
     let Some(key) = key.filter(|k| !hidden.contains(k)) else {
         return Ok(format!("No archived conversation matches \"{id}\". Use crew_context to list ids."));
     };
-    let me = detect_member(&crew, caller, ctx.home.as_deref()).member;
     if let Some(owner) = crew.members.iter().find(|m| m.sessions.iter().any(|r| ref_key(r) == key)) {
         if let Some(room) = room_of(&crew, owner).filter(|_| !can_reach(&crew, me, owner)) {
             if room.locked {
@@ -551,6 +576,9 @@ pub fn crew_visit(ctx: &Ctx, caller: &Caller, ask: &VisitAsk) -> Result<String> 
     let target = crew.rooms.iter().find(|r| norm(&r.id) == n || norm(&r.name) == n).or_else(|| named.and_then(|m| room_of(&crew, m))).or_else(|| crew.rooms.iter().find(|r| norm(&r.name).contains(&n)));
     let Some(target) = target else {
         if let Some(m) = named {
+            if m.is_lead() {
+                return Ok(lead_text(m));
+            }
             return Ok(format!("{} is in the common area, which is open: use crew_search with member \"{}\".", m.name, m.name));
         }
         return Ok(format!("No room is called \"{}\". The rooms:\n{}", ask.room, listing()));
@@ -565,7 +593,7 @@ pub fn crew_visit(ctx: &Ctx, caller: &Caller, ask: &VisitAsk) -> Result<String> 
         return Ok(format!("The room \"{}\" is locked: only the people in it can see its work, so Crewroom does not look in there. If the task needs something from it, tell the person.", target.name));
     }
     let index = load_index(ctx);
-    let hidden = hidden_sessions(&crew);
+    let hidden = off_limits(&crew, &index, me);
     let hosts = mates(&crew, &target.id);
     let words = terms(ask.query.unwrap_or(""));
     let want = ask.read.map(bare_id).filter(|r| !r.is_empty());
@@ -728,6 +756,13 @@ pub fn crew_ask(ctx: &Ctx, caller: &Caller, ask: &AskMember, runner_for: &dyn Fn
     if me.map_or(false, |m| m.id == target.id) {
         return Ok(format!("{} is this conversation's own job: its rules and conversations are already yours (crew_context, crew_search).", target.name));
     }
+    if private_to_lead(me, target) {
+        return Ok(lead_text(target));
+    }
+    if me.map_or(false, |m| m.is_lead()) {
+        // A question carries what the asker knows to the one asked, without the person approving it first.
+        return Ok(format!("The manager does not put questions to colleagues, because a question would carry what you know to them. Read {}'s work with crew_search and crew_read (crew_visit for a room), or hand over a job with crew_assign.", target.name));
+    }
     if let Some(room) = locked_out(&crew, me, target) {
         // Their answer would come from the room's work, so the question is not put at all.
         return Ok(locked_text(target, room));
@@ -737,7 +772,7 @@ pub fn crew_ask(ctx: &Ctx, caller: &Caller, ask: &AskMember, runner_for: &dyn Fn
         Err(e) => return Ok(e.to_string()),
     };
     let index = load_index(ctx);
-    let hidden = hidden_sessions(&crew);
+    let hidden = off_limits(&crew, &index, me);
     let asker = match me {
         Some(m) => format!("{} ({}), a colleague,", m.name, m.role),
         None => "A colleague".to_string(),
@@ -801,6 +836,7 @@ fn lead_brief(ctx: &Ctx, crew: &Crew, m: &CrewMember) -> Vec<String> {
         format!("## {} is the crew's manager", m.name),
         "You can hand work to the people below with crew_assign. The person sees every job and starts it, or declines it, in Crewroom: nothing runs before they do. Once started, the colleague works in their own AI tool, in a conversation on the person's desk, and that tool asks the person before anything risky.".into(),
         "Give one clear task per job, with what the colleague needs to know and what done looks like. Follow the jobs with crew_jobs and read a colleague's conversation with crew_read. Tell the person what you handed out and to whom.".into(),
+        "What you know goes one way: you read the others, nobody can search, read or ask you. Keep it that way: a job's text is the only thing that passes to a colleague, so put in it only what that job needs, never what you learned from another colleague or room unless the person asked you to pass it on. Do not write any of it to global memory or to files outside your own folder.".into(),
         String::new(),
         "Who can take work:".into(),
     ];
@@ -1248,6 +1284,7 @@ mod tests {
             modified: Some(modified.into()),
             last_prompt: Some("restart the server".into()),
             actions: Some(7),
+            private: false,
         };
         let mut index = Index::new();
         index.insert("claude-code:a1".into(), entry("2026-11-12T11:00:00Z"));
@@ -1525,8 +1562,52 @@ mod tests {
     /// The fixture with Bo seated in a room of his own; Ada stays in the common area.
     fn make_lead(f: &Fixture, id: &str) {
         let mut crew = load_crew(&f.ctx.data_dir).unwrap();
-        crew.members.iter_mut().find(|m| m.id == id).unwrap().set_lead(true);
+        let lead = crew.members.iter_mut().find(|m| m.id == id).unwrap();
+        lead.set_lead(true);
+        // The manager is known by its own folder, never by a folder's name.
+        lead.set_work_folders(&["D:\\Projects\\storyapp".to_string()]);
         save_crew(&f.ctx.data_dir, &crew).unwrap();
+    }
+
+    #[test]
+    fn what_the_manager_knows_reaches_nobody_else() {
+        let f = fixture();
+        make_lead(&f, "ada");
+        let bo = Caller { ppid: 1, cwd: r"D:\Projects\game".into(), session: None };
+        let stranger = Caller { ppid: 1, cwd: r"D:\Elsewhere\storyapp".into(), session: None };
+        let search = |who: &Caller, member: Option<&str>, everyone| crew_search(&f.ctx, who, "paywall subscriptions", member, everyone).unwrap();
+        for who in [&bo, &stranger] {
+            for out in [
+                crew_context(&f.ctx, who, Some("Ada")).unwrap(),
+                search(who, Some("Ada"), false),
+                search(who, None, true),
+                crew_read(&f.ctx, who, "claude-code:a1", None, None).unwrap(),
+                crew_read(&f.ctx, who, "Paywall", None, None).unwrap(),
+                crew_ask(&f.ctx, who, &AskMember { member: "Ada", question: "What about the paywall?", why: None, nested: false }, &|_| unreachable!("nobody is run")).unwrap(),
+            ] {
+                assert!(!out.contains("copy about subscriptions") && !out.contains("half done") && !out.contains("Keep it short"), "{out}");
+            }
+        }
+        // It stays private after the conversation is someone else's: the archive remembers whose it was.
+        let index_file = archive_dir(&f.ctx.data_dir).join("index.json");
+        let mut index: Value = serde_json::from_str(&fs::read_to_string(&index_file).unwrap()).unwrap();
+        index["sessions"]["claude-code:a1"]["private"] = json!(true);
+        fs::write(&index_file, index.to_string()).unwrap();
+        let mut crew = load_crew(&f.ctx.data_dir).unwrap();
+        let moved = crew.members[0].sessions.remove(0);
+        crew.members[1].sessions.push(moved);
+        save_crew(&f.ctx.data_dir, &crew).unwrap();
+        assert!(!crew_read(&f.ctx, &bo, "claude-code:a1", None, None).unwrap().contains("copy about subscriptions"));
+        assert!(!search(&bo, None, false).contains("copy about subscriptions"));
+    }
+
+    #[test]
+    fn the_manager_reads_others_but_puts_no_questions_to_them() {
+        let f = fixture();
+        make_lead(&f, "ada");
+        assert!(crew_search(&f.ctx, &f.caller, "Menu", Some("Bo"), false).unwrap().contains("[codex:b1]"));
+        let asked = crew_ask(&f.ctx, &f.caller, &AskMember { member: "Bo", question: "How are the menus?", why: None, nested: false }, &|_| unreachable!("nobody is run")).unwrap();
+        assert!(asked.starts_with("The manager does not put questions"), "{asked}");
     }
 
     fn assign(f: &Fixture, who: &Caller, member: &str, task: &str, folder: Option<&str>) -> String {

@@ -1,6 +1,6 @@
 //! Starting new work for a member, as plain decisions with no side effects: which tool, what gets
 //! run, and which new conversation then belongs to the member.
-use super::crew::{project_folder, ref_key, session_key, Crew, CrewMember, PlacedBy};
+use super::crew::{project_folder, ref_key, session_key, Crew, CrewMember, PlacedBy, SessionRef};
 use super::manage::move_session;
 use super::native::agent_tool;
 use super::placement::pending_sessions;
@@ -58,6 +58,19 @@ pub fn launcher_for(member: &CrewMember, requested: Option<&str>, installed: &[S
         return Err(anyhow!("not-installed:{}", l.label));
     }
     Ok(l.clone())
+}
+
+/// The terminal tool a job opens in for someone who has no AI of their own (a freelancer): the one
+/// they were last talked to in, among those here that can be handed a task, else the first such one.
+pub fn job_tool(member: &CrewMember, installed: &[String]) -> Option<&'static str> {
+    let can = |l: &&Launcher| l.kind == LauncherKind::Cli && l.id != "ollama" && l.start.is_some() && installed.iter().any(|i| i == l.id);
+    let mut recent: Vec<&SessionRef> = member.sessions.iter().collect();
+    recent.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+    recent
+        .iter()
+        .find_map(|s| LAUNCHERS.iter().filter(can).find(|l| history_tool_of(l.id) == Some(s.tool)))
+        .or_else(|| LAUNCHERS.iter().find(can))
+        .map(|l| l.id)
 }
 
 /// What starting a tool means: a terminal command, or an app plus text to paste.
@@ -234,6 +247,17 @@ mod tests {
         assert_eq!(launcher_for(&m, Some(""), &all()).unwrap().id, "codex");
         // A freelancer can still be started anywhere.
         assert_eq!(launcher_for(&member("f", &[]), Some("claude"), &all()).unwrap().id, "claude");
+    }
+
+    #[test]
+    fn a_freelancers_job_opens_in_the_ai_they_were_last_talked_to_in() {
+        let mut m = member("f", &[]);
+        assert_eq!(job_tool(&m, &all()), Some("claude"));
+        let talk = |tool, id: &str, at: &str| SessionRef { started_at: Some(at.into()), ..serde_json::from_value(serde_json::json!({ "tool": tool, "id": id })).unwrap() };
+        m.sessions = vec![talk("claude-code", "a", "2026-11-01T00:00:00Z"), talk("codex", "b", "2026-12-01T00:00:00Z")];
+        assert_eq!(job_tool(&m, &all()), Some("codex"));
+        assert_eq!(job_tool(&m, &["claude".to_string()]), Some("claude"));
+        assert_eq!(job_tool(&m, &[]), None);
     }
 
     #[test]

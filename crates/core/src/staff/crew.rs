@@ -130,7 +130,7 @@ impl CrewMember {
     }
 }
 
-fn folder_key(p: &str) -> String {
+pub(crate) fn folder_key(p: &str) -> String {
     p.replace('\\', "/").trim_end_matches('/').to_lowercase()
 }
 

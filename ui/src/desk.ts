@@ -114,6 +114,8 @@ export interface Desk {
   open(key?: string, start?: boolean): void;
   /** How many conversations are at work, waiting for the person or just finished. */
   counts(): Record<string, number>;
+  /** Asks who, with what and where, then starts it; nobody is picked. The office stays behind until Start. */
+  newTalk(): void;
   /** Starts a new conversation in a clean terminal here, for a member or for nobody yet, and shows it. */
   startNew(memberId: string | undefined, tool: string): void;
   /** Starts a job the manager asked for, in its worker's terminal here, and shows it. */
@@ -484,17 +486,29 @@ export function initDesk(d: DeskDeps): Desk {
     return used ? launcher(used.tool) : all[0]?.id;
   }
 
-  /** Opens the new-conversation window: for a member when given, else for whoever the open conversation is
-   *  for. Everything is picked in advance, so most of the time Start is the only click. */
-  function openNew(who?: string | null): void {
-    const fromOpen = rowOf(openKey)?.memberId ?? "";
-    const id = who === undefined ? fromOpen : who ?? "";
+  /** Opens the new-conversation window: for a member when given, else a clean one for nobody yet. Everything
+   *  is picked in advance, so most of the time Start is the only click. */
+  function openNew(id = ""): void {
     nc = { who: d.members().some((m) => m.id === id) ? id : "", tool: "", dir: "", other: "" };
     nc.tool = bestTool(nc.who) ?? "";
-    show(true);
     renderNc();
     loadDirs(nc.who);
-    ncEl.querySelector<HTMLButtonElement>("[data-nc=start]")?.focus();
+    const focusStart = () => ncEl.querySelector<HTMLButtonElement>("[data-nc=start]")?.focus();
+    focusStart();
+    if (on) return;
+    // From the office the list may not have been read yet, and the suggested tool comes from it.
+    const opened = nc;
+    const first = nc.tool;
+    void d.list().then(
+      (list) => {
+        rows = list;
+        if (nc !== opened || nc.tool !== first) return;
+        nc.tool = bestTool(nc.who) ?? "";
+        renderNc();
+        focusStart();
+      },
+      () => undefined,
+    );
   }
 
   function loadDirs(who: string): void {
@@ -512,7 +526,7 @@ export function initDesk(d: DeskDeps): Desk {
   function closeNc(): void {
     nc = undefined;
     renderNc();
-    newBtn.focus();
+    if (on) newBtn.focus();
   }
 
   function renderNc(): void {
@@ -528,7 +542,7 @@ export function initDesk(d: DeskDeps): Desk {
     const m = d.members().find((x) => x.id === c.who);
     const bound = !!m?.profile?.tool && tools.length === 1;
     const opt = (v: string, label: string, on: boolean) => `<option value="${esc(v)}" ${on ? "selected" : ""}>${esc(label)}</option>`;
-    const who = [...d.members().map((x) => opt(x.id, `${x.name} · ${x.role}`, x.id === c.who)), opt("", t("deskNobody"), !c.who)].join("");
+    const who = [opt("", t("deskNobody"), !c.who), ...d.members().map((x) => opt(x.id, `${x.name} · ${x.role}`, x.id === c.who))].join("");
     const toolBtns = tools.length
       ? tools
           .map(
@@ -547,9 +561,10 @@ export function initDesk(d: DeskDeps): Desk {
           opt("other", t("ncOther"), c.dir === "other"),
         ].join("");
     ncEl.innerHTML = `<div class="nc-box" role="dialog" aria-modal="true" aria-labelledby="ncTitle">
-      <h3 id="ncTitle">${esc(t("deskNew"))}</h3>
+      <h3 id="ncTitle">${esc(m ? t("deskNewFor", { name: m.name }) : t("deskNew"))}</h3>
       <label class="nc-f"><span>${esc(t("ncWho"))}</span><select data-nc="who">${who}</select></label>
       <div class="nc-f"><span>${esc(t("ncTool"))}</span><div class="nc-tools" role="radiogroup">${toolBtns}</div></div>
+      ${m ? "" : `<p class="small muted nc-note">${esc(t("ncClean"))}</p>`}
       ${bound && m ? `<p class="small muted nc-note">${esc(t("ncBound", { name: m.name, tool: tools[0]!.label }))}</p>` : ""}
       <label class="nc-f"><span>${esc(t("ncDir"))}</span><select data-nc="dir">${dirOpts}</select></label>
       ${c.dir === "other" ? `<input class="nc-other" data-nc="other" spellcheck="false" autocomplete="off" placeholder="${esc(t("ncOtherPh"))}" value="${esc(c.other)}"/>` : ""}
@@ -1618,7 +1633,10 @@ export function initDesk(d: DeskDeps): Desk {
     const f = fold(q.trim());
     const out: PalItem[] = [];
     const hit = (s: string) => !f || fold(s).includes(f);
-    const newTalk = (id?: string) => openNew(id ?? null);
+    const newTalk = (id?: string) => {
+      show(true);
+      openNew(id);
+    };
     if (hit(t("deskNew"))) out.push({ label: `+ ${t("deskNew")}`, sub: "Ctrl+N", run: () => newTalk() });
     // With nothing typed: the open tabs, then what is going on now.
     const found = f ? rows.filter((r) => matches(r, f)) : [...tabs.map(rowOf).filter((r): r is DeskRow => !!r), ...rows.filter((r) => presenceOf(r) && !tabs.includes(r.key))];
@@ -1712,6 +1730,12 @@ export function initDesk(d: DeskDeps): Desk {
       e.preventDefault();
       return pal.hidden ? palOpen() : palClose();
     }
+    // Ctrl+N starts a new conversation from the office too; inside a terminal it is the tool's own key.
+    if (e.ctrlKey && !e.altKey && !e.shiftKey && !inTerm && e.code === "KeyN" && pal.hidden) {
+      if (!d.ready()) return;
+      e.preventDefault();
+      return openNew();
+    }
     if (!on || !pal.hidden) return;
     // Ctrl+1…9: the tabs, in order.
     const digit = /^Digit([1-9])$/.exec(e.code);
@@ -1726,15 +1750,10 @@ export function initDesk(d: DeskDeps): Desk {
       if (openKey) popout(openKey);
       return;
     }
-    // Ctrl+W and Ctrl+N are the tool's own keys inside a terminal.
+    // Ctrl+W is the tool's own key inside a terminal.
     if (e.ctrlKey && !e.altKey && !e.shiftKey && !inTerm && e.code === "KeyW") {
       e.preventDefault();
       if (openKey) closeTab(openKey);
-      return;
-    }
-    if (e.ctrlKey && !e.altKey && !e.shiftKey && !inTerm && e.code === "KeyN") {
-      e.preventDefault();
-      openNew();
       return;
     }
     if (e.ctrlKey && !e.altKey && !e.shiftKey && e.code === "Period") {
@@ -1784,6 +1803,7 @@ export function initDesk(d: DeskDeps): Desk {
       }
       return n;
     },
+    newTalk: () => openNew(),
     startNew,
     startJob: (id, memberId) => (d.jobStart ? begin(memberId, (cols, rows) => d.jobStart!(id, cols, rows)) : Promise.resolve(false)),
     openMember(id) {

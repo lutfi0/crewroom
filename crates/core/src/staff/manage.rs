@@ -69,6 +69,10 @@ const GONE: &str = "That conversation is not on this computer any more.";
 
 /// Moves a conversation to a member, or leaves it out ("none").
 pub fn move_session(crew: &Crew, key: &str, target: &str, sessions: &[Session], now: Option<&str>) -> Result<Crew> {
+    // Nothing leaves the manager: what it knows is not handed to anyone else.
+    if crew.members.iter().any(|m| m.is_lead() && m.id != target && m.sessions.iter().any(|r| ref_key(r) == key)) {
+        return Err(anyhow!("lead-private"));
+    }
     let now = now.map(str::to_string).unwrap_or_else(now_iso);
     let mut next = copy(crew);
     let found = detach(&mut next, key);
@@ -97,6 +101,9 @@ pub fn merge_members(crew: &Crew, from_id: &str, into_id: &str, now: Option<&str
     let from = next.members.iter().find(|m| m.id == from_id).cloned();
     let into_idx = next.members.iter().position(|m| m.id == into_id);
     let (Some(from), Some(into_idx)) = (from, into_idx) else { return Err(anyhow!("Unknown crew member.")) };
+    if next.members.iter().any(|m| m.is_lead() && (m.id == from_id || m.id == into_id)) {
+        return Err(anyhow!("lead-private"));
+    }
     // An agent cannot be merged away (its rules, character and AI would be lost): send it back to freelance first.
     if from.profile.is_some() {
         return Err(anyhow!("merge-agent"));
@@ -164,7 +171,9 @@ pub fn remove_member(crew: &Crew, id: &str, now: Option<&str>) -> Result<Crew> {
     let mut next = copy(crew);
     let m = next.members.iter().find(|x| x.id == id).cloned().ok_or_else(|| anyhow!("Unknown crew member."))?;
     next.members.retain(|x| x.id != id);
-    next.unplaced.extend(m.sessions.iter().map(|s| Unplaced { session: s.clone(), reason: format!("You removed {} from the crew.", m.name), hidden: None, extra: Map::new() }));
+    // The manager's conversations are taken out of Crewroom with it, so nobody is handed them afterwards.
+    let hidden = m.is_lead().then_some(true);
+    next.unplaced.extend(m.sessions.iter().map(|s| Unplaced { session: s.clone(), reason: format!("You removed {} from the crew.", m.name), hidden, extra: Map::new() }));
     next.updated_at = now;
     Ok(next)
 }

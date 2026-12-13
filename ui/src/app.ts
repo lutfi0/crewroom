@@ -302,6 +302,7 @@ function explain(e: unknown): string {
   if (msg === "zcode-only") return t("errZcode");
   if (msg === "busy") return t("errBusy");
   if (msg === "no-tool") return t("errNoTool");
+  if (msg === "lead-private") return t("errLeadPrivate");
   if (msg.startsWith("not-a-folder:")) return t("errNotFolder", { path: msg.slice(13) });
   if (msg.startsWith("too-broad:")) return t("errTooBroad", { path: msg.slice(10) });
   if (msg.startsWith("not-installed:")) return t("errToolMissing", { tool: msg.slice(14) });
@@ -611,6 +612,10 @@ function renderTop(): void {
   const busy = $("busy");
   busy.hidden = !view?.busy;
   busy.textContent = view?.busy ? `${busyText(view.busy)}…` : "";
+  // The desk has its own button at the top of its list.
+  $("newTalkBtn").hidden = atDesk || !view?.ready || !view.onboarded;
+  $("newTalkBtn").textContent = `+ ${t("deskNew")}`;
+  $("newTalkBtn").title = `${t("deskNewHint")} (Ctrl+N)`;
   $("settingsBtn").textContent = t("settings");
   $("themeBtn").textContent = t("themeBtn");
   $("views").hidden = !view?.ready || !view.onboarded;
@@ -629,6 +634,7 @@ function renderTop(): void {
 
 $("viewOffice").addEventListener("click", () => desk.close());
 $("viewDesk").addEventListener("click", () => desk.open());
+$("newTalkBtn").addEventListener("click", () => desk.newTalk());
 
 $("themeBtn").addEventListener("click", () => {
   desk.close();
@@ -873,13 +879,17 @@ const IDLE_FROM_DAYS = 3;
 const CARD_CHATS = 5;
 const idleDays = (m: Mem): number | undefined => (m.idleDays !== undefined && m.idleDays >= IDLE_FROM_DAYS ? m.idleDays : undefined);
 
+/** What someone is: the manager, an agent or a freelancer. */
+const badgeHtml = (m: MemberView) =>
+  isLead(m) || m.profile ? `<span class="agent">${esc(t(isLead(m) ? "leadTitle" : "agentBadge"))}</span>` : `<span class="free">${esc(t("freelanceBadge"))}</span>`;
+
 function personRow(m: Mem, action = true): string {
   const a = m.activity;
   const idle = a.presence === "off" ? idleDays(m) : undefined;
   const sub = !action || a.presence === "off" ? (idle !== undefined ? `${m.role} · ${t("idleFor", { n: idle })}` : m.role) : `${a.label ? `${a.label} · ` : ""}${where(a.tool, a.origin)}`;
   return `<li data-person="${esc(m.id)}">
     <img alt="" data-portrait="${esc(m.id)}" data-agent="${m.profile ? 1 : 0}"/>
-    <span class="grow"><b>${esc(m.name)}</b> ${m.profile ? `<span class="agent">${esc(t("agentBadge"))}</span>` : `<span class="free">${esc(t("freelanceBadge"))}</span>`}<br/><span class="small muted">${esc(sub)}</span></span>
+    <span class="grow"><b>${esc(m.name)}</b> ${badgeHtml(m)}<br/><span class="small muted">${esc(sub)}</span></span>
     ${action
       ? `<span class="col"><button class="btn small" data-act="open" data-id="${esc(m.id)}" title="${esc(t("continueHint"))}">${esc(a.presence === "done" ? t("look") : t("continue"))}</button>
          ${a.presence === "waiting" || a.presence === "done" ? `<button class="link" data-act="ack" data-id="${esc(m.id)}">${esc(t("ack"))}</button>` : ""}</span>`
@@ -1105,7 +1115,7 @@ function personHtml(m: MemberView): string {
        <label>${esc(t("about"))}<textarea id="eSummary" rows="3" maxlength="200">${esc(m.summary)}</textarea></label>
        <div class="row"><button class="btn small" data-act="saveEdit">${esc(t("save"))}</button><button class="btn small secondary" data-act="cancelEdit">${esc(t("rulesCancel"))}</button></div></div>`
     : `<div class="personhead"><img alt="" data-portrait="${esc(m.id)}" data-agent="${m.profile ? 1 : 0}"/>
-       <div><h2>${esc(m.name)} ${m.profile ? `<span class="agent">${esc(t("agentBadge"))}</span>` : `<span class="free">${esc(t("freelanceBadge"))}</span>`}</h2><div class="role">${esc(m.role)}</div></div>
+       <div><h2>${esc(m.name)} ${badgeHtml(m)}</h2><div class="role">${esc(m.role)}</div></div>
        <button class="link editpen" data-act="edit" title="${esc(t("rename"))}" aria-label="${esc(t("rename"))}">✎</button></div>
        <p>${esc(m.summary)}</p>`;
 
@@ -1173,8 +1183,10 @@ function personHtml(m: MemberView): string {
   }
 
   // Rules: what turns a crew member into an agent.
-  parts.push(`<h3>${esc(m.profile ? t("rulesTitleStaff") : t("rulesTitleFree"))}</h3>`);
-  if (rulesDraft && rulesDraft.memberId === m.id) {
+  if (!isLead(m)) parts.push(`<h3>${esc(m.profile ? t("rulesTitleStaff") : t("rulesTitleFree"))}</h3>`);
+  if (isLead(m)) {
+    // Nothing to make: the manager is not an agent of one job.
+  } else if (rulesDraft && rulesDraft.memberId === m.id) {
     parts.push(`<div class="card"><p class="small">${esc(t("rulesDraftTitle"))}</p>
       <textarea id="rRules" rows="8">${esc(rulesDraft.rules)}</textarea>
       <label class="small muted">${esc(t("rulesNotes"))}<textarea id="rNotes" rows="4">${esc(rulesDraft.notes)}</textarea></label>
@@ -1220,11 +1232,12 @@ function personHtml(m: MemberView): string {
   }
   parts.push(leadHtml(m));
   const seat = roomIdOf(m);
-  parts.push(`<h3>${esc(t("seatTitle"))}</h3><p class="small muted">${esc(t("seatWhy", { name: m.name }))}</p>
+  parts.push(isLead(m) ? `<h3>${esc(t("seatTitle"))}</h3><p class="small muted">${esc(t("seatLead", { name: m.name }))}</p>` : `<h3>${esc(t("seatTitle"))}</h3><p class="small muted">${esc(t("seatWhy", { name: m.name }))}</p>
     ${roomsNow().length
       ? `<select data-seat-of="${esc(m.id)}"><option value="">${esc(t("seatCommon"))}</option>${roomsNow().map((r) => `<option value="${esc(r.id)}" ${r.id === seat ? "selected" : ""}>${esc(r.name)}</option>`).join("")}</select>`
       : `<p class="small muted">${esc(t("seatNone"))}</p>`}`);
-  parts.push(`<h3>${esc(t("workTitle"))}</h3><p class="small muted">${esc(t("workWhy", { name: m.name }))}</p>
+  // The manager keeps to its own folder.
+  if (!isLead(m)) parts.push(`<h3>${esc(t("workTitle"))}</h3><p class="small muted">${esc(t("workWhy", { name: m.name }))}</p>
     ${wf ? (wf.length ? `<ul class="items">${wf.map((f, i) => `<li><span class="grow">${esc(f)}</span><button class="link danger" data-act="workRemove" data-i="${i}">${esc(t("workRemove"))}</button></li>`).join("")}</ul>` : `<p class="small muted">${esc(t("workNone"))}</p>`) : `<p class="small muted">${esc(t("loading"))}</p>`}
     <div class="row"><input id="workPath" type="text" placeholder="${esc(t("workPh"))}"/><button class="btn small secondary" data-act="workAdd">${esc(t("workAdd"))}</button></div>`);
 
@@ -1241,7 +1254,8 @@ function personHtml(m: MemberView): string {
 
   parts.push(`<button class="link more" data-act="toggleMore">${esc(t("more"))} ${moreOpen ? "▴" : "▾"}</button>`);
   if (moreOpen) {
-    const others = members().filter((x) => x.id !== m.id);
+    // The manager is neither merged away nor merged into.
+    const others = isLead(m) ? [] : members().filter((x) => x.id !== m.id && !isLead(x));
     parts.push(`<div class="morebox">
       <button class="link" data-act="edit">${esc(t("rename"))}</button>
       ${others.length ? `<div class="row"><select id="mergeTarget">${others.map((x) => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join("")}</select><button class="btn small secondary" data-act="merge">${esc(t("merge"))}</button></div>` : ""}
@@ -1296,7 +1310,7 @@ function leadHtml(m: MemberView): string {
       j.state === "running" ? `<button class="link danger" data-act="jobStop" data-id="${esc(j.id)}">${esc(t("jobStop"))}</button>` : "",
     ].join("");
     return `<li><span class="tag job-${esc(j.state)}">${esc(t(`jobState_${j.state}` as Key))}</span><span class="grow"><b>${esc(memberById(j.to)?.name ?? j.to)}</b> · ${esc(j.task.length > 140 ? j.task.slice(0, 140) + "…" : j.task)}
-      ${j.state === "failed" && j.note ? `<br/><span class="small warn">${esc(j.note)}</span>` : ""}<br/><span class="small muted">${esc(ago(j.at))}</span> ${acts}</span></li>`;
+      ${j.state === "failed" && j.note ? `<br/><span class="small warn">${esc(j.note === "no-tool" ? t("jobNoTool") : explain(j.note))}</span>` : ""}<br/><span class="small muted">${esc(ago(j.at))}</span> ${acts}</span></li>`;
   }).join("")}</ul>`);
   return parts.join("");
 }
@@ -1885,7 +1899,7 @@ function panelClick(e: MouseEvent): void {
       return;
     case "remove":
       if (m) {
-        void ask(t("removeConfirm", { name: m.name }), t("removePerson")).then((ok) => {
+        void ask(t(isLead(m) ? "leadRemoveConfirm" : "removeConfirm", { name: m.name }), t("removePerson")).then((ok) => {
           if (!ok) return;
           void act(() => api.removeMember(m.id)).then(() => {
             mode = "home";

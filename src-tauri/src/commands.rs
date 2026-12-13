@@ -24,7 +24,7 @@ use crewroom_core::staff::placement::{folder_staff, pending_sessions};
 use crewroom_core::staff::profile::{save_profile_file, write_profile, WriteProfileOpts};
 use crewroom_core::staff::project_rules::{brief_need, continue_prompt, member_folders as core_member_folders, remove_project_rules, start_folder, write_project_rules, BriefNeed};
 use crewroom_core::staff::staffing::{staff, StaffMode, StaffOptions};
-use crewroom_core::staff::start::{history_tool_of, launch_record, launcher_for, start_plan, StartPlan};
+use crewroom_core::staff::start::{history_tool_of, job_tool, launch_record, launcher_for, start_plan, StartPlan};
 use crewroom_core::{Session, ToolId};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -760,12 +760,18 @@ pub async fn job_start(app: AppHandle, id: String, cols: u16, rows: u16) -> CmdR
         if j.state != JobState::Asked {
             return Err("job-not-waiting".into());
         }
-        let crew = snapshot(app).0;
-        let worker = member_of(&crew, &j.to)?.name.clone();
+        let (crew, _, tools) = snapshot(app);
+        let to = member_of(&crew, &j.to)?;
+        let worker = to.name.clone();
+        // An agent works in its own AI; anyone else needs one picked here.
+        let tool = match to.profile.as_ref().and_then(|p| p.tool.as_deref()) {
+            Some(_) => String::new(),
+            None => job_tool(to, &tools.iter().map(|t| t.id.to_string()).collect::<Vec<_>>()).unwrap_or_default().to_string(),
+        };
         let manager = crew.members.iter().find(|m| m.id == j.from).map(|m| m.name.clone()).unwrap_or_default();
         let file = jobs::write_task_file(&dir, &j, &manager, &worker).map_err(es)?;
         let prompt = jobs::job_prompt(&manager, &path_str(&file));
-        match new_term(app, Some(j.to.clone()), String::new(), cols, rows, j.folder.clone(), Some(prompt)) {
+        match new_term(app, Some(j.to.clone()), tool, cols, rows, j.folder.clone(), Some(prompt)) {
             Ok(opened) => {
                 jobs::advance(&dir, &id, &[JobState::Asked], JobState::Running, opened["key"].as_str(), None).map_err(es)?;
                 push(app);

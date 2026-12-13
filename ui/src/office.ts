@@ -1179,7 +1179,13 @@ interface Zone {
   locked: boolean;
   /** Whether the room has a wall of its own behind it; the first row leans on the building's wall. */
   back: boolean;
+  /** The manager's corner: its first desk, with the job board in the place beside it. */
+  corner?: boolean;
 }
+
+/** How many desk places a zone takes, and which one the person at `i` sits in. */
+const places = (z: Zone) => z.members.length + (z.corner ? 1 : 0);
+const placeOf = (z: Zone, i: number) => (z.corner && i > 0 ? i + 1 : i);
 
 /** Carpet colours for rooms, in the order the rooms were opened. */
 const CARPETS = ["#4f7cff", "#3cc49a", "#e8b43a", "#e0605a", "#b45cd6", "#2fb5c9"];
@@ -1217,19 +1223,21 @@ function roomIdOf(m: MemberView, known: RoomInfo[]): string | undefined {
 
 /**
  * The areas of the floor, top to bottom: one walled room for each room the person opened, then the common
- * area, the open floor for everyone who sits in no room. Only a room the person opened ever gets walls.
+ * area, the open floor for everyone who sits in no room. Only a room the person opened ever gets walls. The
+ * crew's manager is in the common area too, at a desk in its corner.
  */
 function zoneList(members: MemberView[], known: RoomInfo[], live = false): Zone[] {
   const words = ZONE_WORDS[lang];
   const staffFirst = (list: MemberView[]) => [...list.filter((m) => m.profile), ...list.filter((m) => !m.profile)];
   const z = (key: string, label: string, empty: string, list: MemberView[], tint = "", locked = false): Zone => ({ key, label, empty, members: list, headY: 0, y: 0, end: 0, x: 6, cols: 1, room: !!tint, tint, locked, back: false });
-  // The crew's manager has an office of its own, before every room, whatever room it was seated in.
   const lead = live ? members.find(isLeadMember) : undefined;
   const rest = lead ? members.filter((m) => m !== lead) : members;
+  const open = staffFirst(rest.filter((m) => !roomIdOf(m, known)));
+  const common = z("common", words.common, words.nobody, lead ? [lead, ...open] : open);
+  common.corner = !!lead;
   return [
-    ...(lead ? [z("lead", words.lead, "", [lead], LEAD_TINT)] : []),
     ...known.map((r, i) => z(`room:${r.id}`, r.name.toLocaleUpperCase(lang).slice(0, 18), words.emptyRoom, staffFirst(rest.filter((m) => roomIdOf(m, known) === r.id)), roomTint(i), !!r.locked)),
-    z("common", words.common, words.nobody, staffFirst(rest.filter((m) => !roomIdOf(m, known)))),
+    common,
   ];
 }
 
@@ -1246,7 +1254,7 @@ function layout(w: number, h: number, zones: Zone[] = []): Layout {
       zn.cols = cols;
       zn.headY = at;
       zn.y = at + HEAD_H;
-      zn.end = zn.y + (zn.members.length ? Math.ceil(zn.members.length / cols) * CELL_H : EMPTY_H);
+      zn.end = zn.y + (zn.members.length ? Math.ceil(places(zn) / cols) * CELL_H : EMPTY_H);
       at = zn.end + 6;
       i++;
       continue;
@@ -1859,6 +1867,22 @@ const ZONE_WORDS = {
 const LEAD_TINT = "#8c3a55";
 const isLeadMember = (m: MemberView) => !!(m as unknown as { lead?: boolean }).lead;
 
+/** The manager's corner of the common area: a carpet, its sign and the job board, with no walls, so it
+ * reads as part of the open floor. */
+function managerCorner(c: Ctx, z: Zone, signW: number): void {
+  const wide = z.cols > 1 ? 2 : 1;
+  const x = z.x, y = z.y, w = wide * CELL_W, h = CELL_H - 4;
+  px(c, mix(P.floorA, LEAD_TINT, 0.5), x, y, w, h);
+  px(c, shade(LEAD_TINT, 0.25), x + 2, y + 2, w - 4, 1);
+  px(c, shade(LEAD_TINT, 0.25), x + 2, y + h - 3, w - 4, 1);
+  const label = ZONE_WORDS[lang].lead;
+  const sx = 6 + signW + 4;
+  obox(c, sx, z.headY + 2, textWidth(label) + 13, 12, P.sign, { glint: false });
+  px(c, LEAD_TINT, sx + 2, z.headY + 4, 3, 8);
+  text(c, label, sx + 8, z.headY + 6, P.signText);
+  if (wide > 1) jobBoard(c, x + CELL_W + 14, y + 12);
+}
+
 /** One room: its carpet, four walls with a face to them, an open door at the front and the sign with its name. */
 function roomBox(c: Ctx, z: Zone): void {
   const x0 = z.x - 2, x1 = z.x + z.cols * CELL_W + 2;
@@ -1923,12 +1947,6 @@ function roomBox(c: Ctx, z: Zone): void {
     text(c, z.empty, z.x + 12, z.y + 12, INK);
     return;
   }
-  if (z.key === "lead") {
-    const fx = z.x + (n % z.cols) * CELL_W, fy = z.y + Math.floor(n / z.cols) * CELL_H;
-    jobBoard(c, fx + 8, fy + 6);
-    plant(c, fx + 46, fy + 6);
-    return;
-  }
   // The free place gets a rug and a plant: this is where a guest from another room stands.
   if (n % z.cols !== 0) {
     const fx = z.x + (n % z.cols) * CELL_W, fy = z.y + Math.floor(n / z.cols) * CELL_H;
@@ -1943,7 +1961,7 @@ function roomBox(c: Ctx, z: Zone): void {
   }
 }
 
-/** The manager's jobs, as the board in its office shows them. */
+/** The manager's jobs, as the board in its corner shows them. */
 let board = { waiting: 0, running: 0 };
 /** Jobs already seen at work, so each hand-over is walked once. Undefined until the first list arrives. */
 let jobsSeen: Set<string> | undefined;
@@ -1951,7 +1969,7 @@ let jobsSeen: Set<string> | undefined;
 export interface JobNote { id: string; from: string; to: string; state: string; task: string }
 
 /**
- * The manager's jobs as the app reports them. The board in its office shows the ones waiting for the person
+ * The manager's jobs as the app reports them. The board in its corner shows the ones waiting for the person
  * and the ones at work; a job that has just started sends the manager to that colleague's desk with it.
  */
 export function setJobs(list: JobNote[]): void {
@@ -2013,6 +2031,7 @@ function zones(c: Ctx, L: Layout): void {
     const w = textWidth(z.label) + 8;
     obox(c, 6, z.headY + 2, w, 12, P.sign, { glint: false });
     text(c, z.label, 10, z.headY + 6, P.signText);
+    if (z.corner) managerCorner(c, z, w);
     if (!z.members.length) {
       const ew = textWidth(z.empty) + 8;
       obox(c, 10, z.y + 6, ew, 12, CREAM, { glint: false });
@@ -2145,7 +2164,7 @@ function walkers(c: Ctx, L: Layout, deskAt: Map<string, [number, number]>, t: nu
     const homeZone = who ? L.zones.find((z) => z.members.includes(who)) : undefined;
     // Just outside the doorway, in the corridor.
     const door = (z: Zone): [number, number] => [z.x + DOOR_X + 1, z.end - 12];
-    const n = target.members.length;
+    const n = places(target);
     // With a question they stand behind the desk, beside the colleague. For a look they stand on the rug at
     // the free desk place; in a full room, just inside the door.
     const spot: [number, number] =
@@ -2231,7 +2250,8 @@ export function draw(c: Ctx, w: number, h: number, state: OfficeState | undefine
   const deskAt = new Map<string, [number, number]>();
   const placed = L.zones.flatMap((z) => z.members.map((m, i) => ({ m, i, z })));
   placed.forEach(({ m, i, z }) => {
-    const col = i % z.cols, row = Math.floor(i / z.cols);
+    const at = z.cols > 1 ? placeOf(z, i) : i;
+    const col = at % z.cols, row = Math.floor(at / z.cols);
     const x = z.x + col * CELL_W, y = z.y + row * CELL_H;
     const look = lookFor(m.id, !!m.profile);
     deskAt.set(m.id, [x, y]);

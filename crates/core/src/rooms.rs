@@ -28,6 +28,10 @@ pub struct Room {
 
 /// The room a member works in, when it still exists. None is the common area.
 pub fn room_of<'a>(crew: &'a Crew, m: &CrewMember) -> Option<&'a Room> {
+    // The crew's manager sits in a corner of the common area, never in a room.
+    if m.is_lead() {
+        return None;
+    }
     let id = m.room_id()?;
     crew.rooms.iter().find(|r| r.id == id)
 }
@@ -42,9 +46,18 @@ pub fn common(crew: &Crew) -> Vec<&CrewMember> {
     crew.members.iter().filter(|m| room_of(crew, m).is_none()).collect()
 }
 
+/// The manager's work goes one way: the manager reaches others, nobody else reaches the manager's work,
+/// by searching, reading or asking.
+pub fn private_to_lead(who: Option<&CrewMember>, target: &CrewMember) -> bool {
+    target.is_lead() && who.map_or(true, |w| w.id != target.id)
+}
+
 /// Whether `who` reaches `target`'s work without a visit: the common area is open to all, a room only
 /// to its own members. `who` is None for a conversation Crewroom could not place.
 pub fn can_reach(crew: &Crew, who: Option<&CrewMember>, target: &CrewMember) -> bool {
+    if private_to_lead(who, target) {
+        return false;
+    }
     match room_of(crew, target) {
         None => true,
         Some(room) => who.and_then(|w| room_of(crew, w)).map_or(false, |mine| mine.id == room.id),
@@ -55,7 +68,7 @@ pub fn can_reach(crew: &Crew, who: Option<&CrewMember>, target: &CrewMember) -> 
 pub fn reach<'a>(crew: &'a Crew, who: Option<&CrewMember>) -> Vec<&'a CrewMember> {
     let mine = who.and_then(|w| room_of(crew, w)).map(|r| r.id.as_str());
     let mut out: Vec<&CrewMember> = crew.members.iter().filter(|m| mine.is_some() && room_of(crew, m).map(|r| r.id.as_str()) == mine).collect();
-    out.extend(common(crew));
+    out.extend(common(crew).into_iter().filter(|m| !private_to_lead(who, m)));
     out
 }
 
@@ -137,6 +150,9 @@ pub fn seat_member(crew: &Crew, member_id: &str, room: Option<&str>, now: Option
     let now = now.map(str::to_string).unwrap_or_else(now_iso);
     let mut next = crew.clone();
     let m = next.members.iter_mut().find(|m| m.id == member_id).ok_or_else(|| anyhow!("Unknown crew member."))?;
+    if m.is_lead() && room.is_some() {
+        return Err(anyhow!("lead-private"));
+    }
     m.set_room(room);
     m.updated_at = now.clone();
     next.updated_at = now;
