@@ -2,7 +2,9 @@
   "bundle": {
     "createUpdaterArtifacts": true,
     "resources": {
-      "../target/release/crewroom-mcp.exe": "crewroom-mcp.exe"
+      "../target/release/crewroom-mcp.exe": "crewroom-mcp.exe",
+      "../target/release/crewroom-remote.exe": "crewroom-remote.exe",
+      "../remote/THIRD_PARTY_NOTICES.txt": "crewroom-remote-licenses.txt"
     }
   }
 }

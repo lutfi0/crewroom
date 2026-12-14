@@ -32,6 +32,18 @@ jobs:
           node-version: 20
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: remote/go.mod
+          cache-dependency-path: remote/go.sum
+      - name: Build the phone access helper
+        shell: pwsh
+        working-directory: remote
+        run: |
+          go test ./...
+          if ($LASTEXITCODE -ne 0) { throw "The helper's tests failed" }
+          go build -trimpath -ldflags "-s -w" -o ../target/release/crewroom-remote.exe .
+          if ($LASTEXITCODE -ne 0) { throw "The helper did not build" }
       - name: Install the Tauri command line
         run: cargo install tauri-cli --version "^2" --locked
       - name: Build

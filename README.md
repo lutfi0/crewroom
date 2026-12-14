@@ -95,17 +95,39 @@ rules every time.
   colleague at their desk, and you watch the trip. **Lock** a room to keep it to its own people: no
   AI outside it can look in or ask anyone in it.
 - **A manager.** Add one manager above the crew and tell it what needs doing; it hands each task to
-  the right person. Each job comes to you as a card, and nothing runs until you press
-  **Start**. The job then opens as a conversation on your desk, in that colleague's own AI tool,
-  which still asks you before anything risky. You can decline a job, and stop one that is running.
+  the right person. The job opens as a conversation on your desk, in that colleague's own AI tool, or
+  carries on one they already have, and that tool still asks you what it always asks. When the job
+  is done or stuck, the manager is told and takes the next step. If you would rather press **Start**
+  on every job yourself, turn that on in Settings.
+- **From your phone** (Windows). Talk to the manager, answer permission questions and see what
+  everyone is doing, while the computer at home does the work. See [Phone access](#phone-access).
 - **Tells you when you are needed.** A notification appears when an AI is waiting for your answer.
 - **Keeps your history.** Some tools delete old conversations. Crewroom saves its own readable copy
   as plain notes, one per conversation, that you can open in any notes app.
 - **Speaks English and Turkish**, and comes with many office themes.
 
+## Phone access
+
+Off until you turn it on in **Settings**. It uses [Tailscale](https://tailscale.com), a private
+network between your own devices; you need a free Tailscale account and its app on the phone, not on
+the computer (Crewroom carries its own).
+
+1. In Settings, open **Phone access** and turn it on. Press the button it shows to sign in to
+   Tailscale, and switch on MagicDNS and HTTPS certificates when it asks.
+2. Choose a **PIN** there. The phone asks for it before it allows or starts anything.
+3. Press **Add a phone** and scan the code with the phone, with its Tailscale app on. The page opens
+   in the phone's browser; "Add to Home Screen" gives it an icon.
+
+The computer must stay on with Crewroom open; Crewroom can keep it from sleeping while phone access
+is on. Only your own Tailscale sign-in reaches the page (it is never published to the internet), a
+phone is paired with a code that works once, answers that would stop a tool from asking again can
+only be given at the computer, and you can remove a phone at any time.
+
 ## Is it private?
 
 - Crewroom runs on your computer. It has no account, no server and no sign-in of its own.
+- Phone access is off unless you turn it on. Then your own phone reaches your own computer over your
+  Tailscale network.
 - It only **reads** what your AI tools already saved on your disk, and never opens files that may
   hold passwords or keys.
 - The only time anything leaves Crewroom is when you ask it to sort conversations: a short,
@@ -238,8 +260,9 @@ does it from the command line.
   git repository those files are added to `.gitignore`).
 - "Connect conversations" also changes your AI tools' own settings, and "Disconnect" undoes every
   one of these. It registers the `crewroom` MCP server, which reads and writes down only two things: visits,
-  and the manager's job requests. A job request starts nothing until you press Start. The setup adds the rule `mcp__crewroom`
-  to Claude Code's `permissions.allow` (and approves the four tools in Codex's `config.toml`) so
+  and the manager's job requests and workers' reports. The app starts a job at once, or waits for your
+  Start when you have asked for that. The setup adds the rule `mcp__crewroom`
+  to Claude Code's `permissions.allow` (and approves the five tools that only look or report in Codex's `config.toml`) so
   they run without asking each time, and adds one block, between `<!-- crewroom:start -->` and
   `<!-- crewroom:end -->`, to Claude Code's user-level `~/.claude/CLAUDE.md` and Codex's
   `~/.codex/AGENTS.md`. That block tells the AI to read its job's context first, to stay in that
@@ -256,6 +279,13 @@ does it from the command line.
   `# crewroom:` comment lines in an existing `~/.kimi-code/config.toml`) and Antigravity (an entry
   named `crewroom` in `~/.gemini/config/hooks.json`). If the helper's path has spaces, the tools
   whose shell is not known are left without a hook rather than given a command that might not run.
+
+- **Phone access** (off by default): the helper `crewroom-remote` joins your Tailscale network as
+  `crewroom` and passes requests from your own sign-in to a server that listens on this computer only.
+  Tailscale's service sees which devices connect; the page's traffic is encrypted between your devices.
+  A paired phone can read the manager's conversation and those of the jobs, send the manager messages,
+  answer permission questions and start or stop jobs. What it does is written to
+  `~/.crewroom/remote.jsonl`; only hashes of phone keys and of the PIN are stored.
 
 ## The app
 
@@ -291,10 +321,11 @@ native shell around the system WebView; the installer is a few MB). The pixel of
 drawn by web code in `ui/`.
 
 ```bash
-# Needs Rust stable; Node.js 20+ is used only to bundle the interface
+# Needs Rust stable; Node.js 20+ is used only to bundle the interface, Go for the phone access helper
 npm --prefix ui install
 npm --prefix ui run build
 cargo build --release -p crewroom-app -p crewroom-mcp   # target/release/Crewroom.exe
+(cd remote && go build -o ../target/release/crewroom-remote.exe .)
 cargo tauri build --config src-tauri/tauri.bundle.conf.json --bundles nsis   # Windows installer
 ```
 
@@ -335,6 +366,7 @@ members, and names or roles you edited in `crew.json` are kept.
 | `crates/core` | `crewroom-core`: history readers, staffing, agents, handoff, archive, office state, MCP tools |
 | `crates/mcp` | `crewroom-mcp`: the MCP server (stdio) that lets a chat read the same member's other chats, and lets the manager ask for work |
 | `crates/cli` | `crewroom-cli`: the command line |
+| `remote` | `crewroom-remote`: the Go helper that puts the phone page on your Tailscale network |
 | `src-tauri` | `crewroom-app`: the desktop app (commands, scan loop, notifications) |
 | `ui` | The pixel-office interface (TypeScript, bundled with esbuild into `ui/dist`) |
 
