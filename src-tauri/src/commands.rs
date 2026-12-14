@@ -277,6 +277,7 @@ pub async fn member_update(app: AppHandle, id: String, patch: Value) -> CmdResul
             let m = crew.members.iter_mut().find(|m| m.id == id).ok_or("Unknown crew member.")?;
             let take = |k: &str| patch.get(k).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()).map(|v| v.chars().take(200).collect::<String>());
             if let Some(v) = take("name") {
+                m.summary = crewroom_core::staff::manage::rename_in(&m.summary, &m.name, &v);
                 m.name = v;
             }
             if let Some(v) = take("role") {

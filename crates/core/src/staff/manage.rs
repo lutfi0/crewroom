@@ -300,6 +300,38 @@ pub fn strip_hidden(crew: &mut Crew) -> bool {
     changed
 }
 
+/// `text` with the whole word `old` replaced by `new`; a longer word that holds it stays.
+pub fn rename_in(text: &str, old: &str, new: &str) -> String {
+    let (old, mut out, mut word) = (old.trim(), String::new(), String::new());
+    for c in text.chars().chain(['\0']) {
+        if c.is_alphanumeric() {
+            word.push(c);
+            continue;
+        }
+        out.push_str(if word == old { new } else { &word });
+        word.clear();
+        if c != '\0' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Someone renamed by an earlier version is still described by the old name, so the person and the
+/// AIs see two people of that name. The id remembers it. Says whether anything changed.
+pub fn fix_renamed(crew: &mut Crew) -> bool {
+    let mut changed = false;
+    for m in &mut crew.members {
+        let Some(first) = m.summary.split(|c: char| !c.is_alphanumeric()).next().filter(|w| !w.is_empty()).map(str::to_string) else { continue };
+        let born = m.id.split('-').next().unwrap_or_default();
+        if first.to_lowercase() == born && m.name.split_whitespace().next().map_or(false, |n| n.to_lowercase() != born) {
+            m.summary = rename_in(&m.summary, &first, &m.name);
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Deletes a conversation from the crew. The tool's own copy is not touched; Crewroom just stops
 /// looking at it: it leaves its member, is not sorted again, and drops out of the archive.
 pub fn hide_session(crew: &Crew, key: &str, sessions: &[Session], now: Option<&str>) -> Result<Crew> {
@@ -519,5 +551,23 @@ mod tests {
         let st = office_state(&crew, &res.sessions, &res.live, None, None, None);
         let lim = st.members[0].limit.as_ref().unwrap();
         assert_eq!((lim.tool, lim.session_id.as_str()), (ToolId::Codex, "cx"));
+    }
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+
+    #[test]
+    fn a_renamed_member_is_not_described_by_the_old_name() {
+        assert_eq!(rename_in("Vera helps. Ask Vera's notes, not Veranda.", "Vera", "Keko"), "Keko helps. Ask Keko's notes, not Veranda.");
+        let member = |id: &str, name: &str, summary: &str| -> CrewMember {
+            serde_json::from_value(serde_json::json!({ "id": id, "name": name, "role": "r", "summary": summary, "confidence": "high", "reason": "", "sessions": [], "createdAt": "", "updatedAt": "" })).unwrap()
+        };
+        let mut crew: Crew = serde_json::from_value(serde_json::json!({ "version": 1, "members": [], "unplaced": [], "updatedAt": "" })).unwrap();
+        crew.members = vec![member("vera-cv", "Keko", "Vera helps tailor CVs."), member("vera-admin", "Vera", "Vera helps with forms."), member("unity-dev", "Unity", "Builds the game.")];
+        assert!(fix_renamed(&mut crew));
+        assert_eq!(crew.members.iter().map(|m| m.summary.as_str()).collect::<Vec<_>>(), ["Keko helps tailor CVs.", "Vera helps with forms.", "Builds the game."]);
+        assert!(!fix_renamed(&mut crew));
     }
 }

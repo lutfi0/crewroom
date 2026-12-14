@@ -229,7 +229,8 @@ fn init(app: &AppHandle) {
     {
         let mut g = s.lock();
         let twice = crewroom_core::staff::manage::dedupe(&mut g.crew);
-        if crewroom_core::staff::manage::strip_hidden(&mut g.crew) || twice {
+        let renamed = crewroom_core::staff::manage::fix_renamed(&mut g.crew);
+        if crewroom_core::staff::manage::strip_hidden(&mut g.crew) || twice || renamed {
             let _ = save_crew(&s.dir, &g.crew);
         }
         let crew = g.crew.clone();
