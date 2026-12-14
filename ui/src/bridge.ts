@@ -70,7 +70,6 @@ const api = {
   remoteRevoke: call("remote_revoke", ["id"]),
   remoteOpen: call("remote_open"),
   remoteSetPin: call("remote_set_pin", ["pin"]),
-  awaySet: call("away_set", ["on"]),
   updateInstall: call("update_install"),
   openArchive: call("open_archive"),
   openObsidian: call("open_obsidian"),

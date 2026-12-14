@@ -5,7 +5,7 @@ interface Sent { url: string; body: Json }
 
 const w = window as unknown as Record<string, unknown>;
 const sent: Sent[] = [];
-const computer: { paired: boolean; offline: boolean; refuse?: string; locked?: boolean; chat: Json; status: Json } = {
+const computer: { paired: boolean; offline: boolean; refuse?: string; locked?: boolean; chat: Json; status: Json; talk?: Json } = {
   paired: true,
   offline: false,
   chat: { manager: "Yönetici", turns: [], open: true, question: null, sending: null },
@@ -32,7 +32,7 @@ window.fetch = (async (url: string, init?: RequestInit) => {
     return computer.refuse ? reply(409, { error: computer.refuse }) : reply(200, {});
   }
   if (!computer.paired) return reply(401, { error: "not-paired" });
-  return reply(200, url === "/api/manager" ? computer.chat : computer.status);
+  return reply(200, url === "/api/manager" ? computer.chat : url.startsWith("/api/talk/") ? computer.talk! : computer.status);
 }) as typeof fetch;
 
 // This page is opened from a file: there are no pictures behind the addresses and its own address
@@ -159,23 +159,17 @@ const SCENARIOS: Record<string, { what: string; before?: () => void; run: () => 
     },
   },
   phoneJobs: {
-    what: "A waiting job is started or declined, working without them is switched on and off, work is stopped on a second tap",
+    what: "A waiting job is started or declined, and work is stopped on a second tap",
     async run() {
       computer.locked = false;
-      chat([], { waiting: [{ id: "j1", to: "Unity", task: "Add the button.", why: "for the phone", folder: null, carriesOn: true }], away: { active: false } });
+      chat([], { waiting: [{ id: "j1", to: "Unity", task: "Add the button.", why: "for the phone", folder: null, carriesOn: true }] });
       if (!(await until(() => one(".card.job"), "the job"))) return;
       const acts = () => sent.filter((s) => s.url === "/api/act").map((s) => s.body);
       one<HTMLButtonElement>(".card.job .go")!.click();
       await until(() => acts().length === 1, "started");
       one<HTMLButtonElement>(".card.job .plain")!.click();
       await until(() => acts().length === 2, "declined");
-      one<HTMLButtonElement>(".away button")!.click();
-      await until(() => acts().length === 3, "switched on");
-      check(JSON.stringify(acts()) === JSON.stringify([{ kind: "start", id: "j1" }, { kind: "refuse", id: "j1" }, { kind: "away" }]), JSON.stringify(acts()));
-      chat([], { away: { active: true } });
-      if (!(await until(() => one(".away span"), "shown as on"))) return;
-      one<HTMLButtonElement>(".away button")!.click();
-      await until(() => acts().at(-1)!.kind === "awayStop", "switched off");
+      check(JSON.stringify(acts()) === JSON.stringify([{ kind: "start", id: "j1" }, { kind: "refuse", id: "j1" }]), JSON.stringify(acts()));
       check(fitsWidth(), "fits the screen");
       computer.status = { jobs: [{ id: "j2", to: "Priso", task: "Long work", state: "running" }], members: [] };
       one<HTMLButtonElement>('#tabs [data-tab="status"]')!.click();
@@ -189,6 +183,25 @@ const SCENARIOS: Record<string, { what: string; before?: () => void; run: () => 
       one<HTMLButtonElement>(".wide-button")!.click();
       one<HTMLButtonElement>(".wide-button")!.click();
       await until(() => acts().at(-1)!.kind === "stopAll", "all stopped");
+    },
+  },
+  phoneWatch: {
+    what: "Crewroom's notes are not shown as the person's words; a job or a colleague opens to what they are doing",
+    async run() {
+      chat([{ role: "note", text: "A note from Crewroom, not from the person.", steps: 0, pictures: [] }, says("assistant", "Unity'ye verdim.")]);
+      if (!(await until(() => one(".sysnote"), "the note"))) return;
+      check(!one(".msg.person"), "not a message of the person's");
+      computer.status = { jobs: [{ id: "j2", to: "Unity", task: "Long work", state: "running" }], members: [{ id: "u", name: "Unity", presence: "working", label: "x", lead: false, limited: false }] };
+      computer.talk = { who: "Unity", task: "Long work", turns: [says("assistant", "Kapı menüsünü düzelttim.")], asks: [] };
+      one<HTMLButtonElement>('#tabs [data-tab="status"]')!.click();
+      if (!(await until(() => one(".row.opens"), "rows that open"))) return;
+      one<HTMLElement>(".row.opens")!.click();
+      if (!(await until(() => one("main .msg.assistant"), "their conversation"))) return;
+      check(one("main h2")?.textContent === "Unity" && one("main")!.textContent!.includes("Kapı menüsünü"), "who and what");
+      check(one("#composer")!.hidden, "read only");
+      check(fitsWidth(), "fits the screen");
+      one<HTMLButtonElement>("main button.link")!.click();
+      await until(() => one(".row.opens"), "back to the list");
     },
   },
   phoneSend: {

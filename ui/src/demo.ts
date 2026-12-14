@@ -65,7 +65,7 @@ export function demoApi(): Api {
     lang: navigator.language.startsWith("tr") ? "tr" : "en",
     office,
     found: [{ tool: "claude-code", conversations: 27, first: iso(25) }, { tool: "codex", conversations: 13, first: iso(20) }, { tool: "antigravity", conversations: 6, first: iso(9) }],
-    settings: { uiLanguage: "auto", aiSource: "subscription", aiTool: "", autoPlace: true, archive: true, vaultPath: "", companyName: /[#&]company=([^&]+)/.exec(decodeURIComponent(location.hash))?.[1] ?? "", notify: true, updates: true, onboarded: true, connected: location.hash === "#connected", seen: {}, appearance: "system", theme: /[#&]theme=([a-z]+)/.exec(location.hash)?.[1] ?? "classic", themeCustom: {} },
+    settings: { uiLanguage: "auto", aiSource: "subscription", aiTool: "", autoPlace: true, autoStart: true, archive: true, vaultPath: "", companyName: /[#&]company=([^&]+)/.exec(decodeURIComponent(location.hash))?.[1] ?? "", notify: true, updates: true, onboarded: true, connected: location.hash === "#connected", seen: {}, appearance: "system", theme: /[#&]theme=([a-z]+)/.exec(location.hash)?.[1] ?? "classic", themeCustom: {} },
     tools: [{ id: "claude", label: "Claude Code", canStart: true, kind: "cli" as const }, { id: "codex", label: "Codex", canStart: true, kind: "cli" as const }],
     missing: [],
     toolNames: { claude: "Claude Code" },
@@ -97,8 +97,8 @@ export function demoApi(): Api {
   };
   return {
     get: async () => view,
-    remoteGet: async () => ({ config: { enabled: true, keepAwake: true, onlyOnPower: false }, needsLogin: false, needsHttps: false, url: "https://crewroom.example.ts.net", error: null, awake: true, devices: [{ id: "d1", name: "iPhone", added: now, seen: now }], hasPin: false, away: { active: false } }),
-    remoteSet: no, remotePair: no, remoteRevoke: no, remoteOpen: no, remoteSetPin: no, awaySet: no,
+    remoteGet: async () => ({ config: { enabled: true, keepAwake: true, onlyOnPower: false }, needsLogin: false, needsHttps: false, url: "https://crewroom.example.ts.net", error: null, awake: true, devices: [{ id: "d1", name: "iPhone", added: now, seen: now }], hasPin: false }),
+    remoteSet: no, remotePair: no, remoteRevoke: no, remoteOpen: no, remoteSetPin: no,
     onboardBuild: async () => ({ members: 12, mode: "ai" }), onboardFinish: no, sort: no, updateMember: no, mergeMember: no, removeMember: no, moveSession: no, openSite: no, openLink: no, hideSession: no, connect: no, connectTest: no, ack: no, deskAck: async (keys: string[]) => { for (const r of rows as { key: string; state?: string; recent?: boolean }[]) if (keys.includes(r.key)) { r.recent = false; if (r.state !== "working") r.state = "off"; } }, peek: no, openSession: no,
     leadAdd: no, jobStart: no, jobRefuse: no, jobStop: no,
     open: no, start: no, startHandoff: no, rulesSave: no, rulesRemove: no, setTool: no, setPersona: no, setFolders: no, workFolders: async () => [], setWorkFolders: no, addRoom: no, renameRoom: no, removeRoom: no, lockRoom: no, seatMember: no, roomNotes: no, folders: async () => [], suggestTool: async () => "claude", setSettings: no, reset: no, openData: no, updateInstall: no, openArchive: no, openObsidian: no,

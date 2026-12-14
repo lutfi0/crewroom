@@ -22,6 +22,8 @@ pub struct Gate {
     pub devices: Arc<Mutex<Devices>>,
     /// What the phone's status screen shows.
     pub status: Box<dyn Fn() -> Value + Send + Sync>,
+    /// A job's or a member's conversation, to read.
+    pub watch: Box<dyn Fn(&str) -> Option<Value> + Send + Sync>,
     /// The manager's conversation.
     pub chat: Box<dyn Fn() -> Value + Send + Sync>,
     /// Sends a message to the manager: the phone's id, the text, and whether to start a new conversation.
@@ -120,6 +122,15 @@ fn answer(gate: &Gate, mut request: Request) {
                     reply(request, 200, "application/json", b"{}".to_vec(), Some(("Set-Cookie", set)))
                 }
                 None => say(request, 401, json!({ "error": "bad-code" })),
+            }
+        }
+        (Method::Get, p) if p.starts_with("/api/talk/") => {
+            if cookie(&request).and_then(|k| devices().check(&k, (gate.now)())).is_none() {
+                return say(request, 401, json!({ "error": "not-paired" }));
+            }
+            match (gate.watch)(&p["/api/talk/".len()..]) {
+                Some(talk) => say(request, 200, talk),
+                None => say(request, 404, json!({ "error": "not-found" })),
             }
         }
         (method, "/api/status" | "/api/manager" | "/api/unlock" | "/api/act") => {
@@ -226,6 +237,7 @@ mod tests {
                 Ok(())
             }),
             picture: Box::new(|id| (id == "abc").then(|| ("image/png", b"PNGDATA".to_vec()))),
+            watch: Box::new(|id| (id == "j1").then(|| json!({ "who": "Unity", "turns": [] }))),
             act: Box::new(move |_, what| {
                 done.lock().unwrap().push(what["kind"].as_str().unwrap_or("").to_string());
                 Ok(())
@@ -268,6 +280,10 @@ mod tests {
         assert!(ask(port, "GET", "/api/manager", &here, "").contains(r#""unlocked":true"#));
         assert!(ask(port, "POST", "/api/act", &here, start).starts_with("HTTP/1.1 200"));
         assert_eq!(*taken.lock().unwrap(), ["selam", "stopAll", "start"]);
+        assert!(ask(port, "GET", "/api/talk/j1", &here, "").contains("Unity"));
+        assert!(ask(port, "GET", "/api/talk/nobody", &here, "").starts_with("HTTP/1.1 404"));
+        let unpaired: Vec<(&str, &str)> = here.iter().copied().filter(|(k, _)| *k != "Cookie").collect();
+        assert!(ask(port, "GET", "/api/talk/j1", &unpaired, "").starts_with("HTTP/1.1 401"));
 
         assert!(ask(port, "GET", "/api/picture/abc", &[secret], "").starts_with("HTTP/1.1 401"), "not paired");
         let picture = ask(port, "GET", "/api/picture/abc", &here, "");

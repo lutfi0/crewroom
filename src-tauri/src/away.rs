@@ -1,14 +1,12 @@
-//! Work that goes on while the person is away. While they have it switched on, the manager's jobs
-//! start without a press on Start, one after another until there are none left; and when a job is done or stuck, the
-//! manager is told in its own conversation, so it can go on or sum up. Nothing here answers a tool's
-//! permission question: that stays with the person.
+//! What goes on without a press: the manager's jobs start at once (unless the person turned that off),
+//! and when one is done or stuck the manager is told in its own conversation, so it can go on or sum
+//! up. Nothing here answers a tool's permission question: that stays with the person.
 use crate::remote::chat;
 use crate::state::{now_ms, AppState};
 use crewroom_core::jobs::{self, Job, JobState};
 use crewroom_core::office::parse_ms;
 use crewroom_core::staff::crew::session_key;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -19,48 +17,29 @@ use tauri::{AppHandle, Manager};
 const FINISHED_QUIET: Duration = Duration::from_secs(90);
 /// The manager is written to only when its screen has been still for this long.
 const MANAGER_QUIET: Duration = Duration::from_secs(5);
-/// A guard against a manager that goes round in circles: after this many jobs the person is asked again.
-pub const MAX_JOBS: u32 = 50;
+/// A guard against a manager that goes round in circles: past this many jobs in an hour, the rest wait.
+const HOURLY_JOBS: usize = 30;
+const HOUR: i64 = 3_600_000;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct Budget {
-    /// Jobs that may still start by themselves. 0: it is switched off.
-    pub left: u32,
+#[serde(default)]
+struct Notes {
     /// Things to tell the manager with the next note.
-    pub notes: Vec<String>,
-}
-
-impl Budget {
-    pub fn active(&self) -> bool {
-        self.left > 0
-    }
+    notes: Vec<String>,
 }
 
 /// Changes go through here, one at a time.
-fn with<T>(dir: &Path, change: impl FnOnce(&mut Budget) -> T) -> T {
+fn with<T>(dir: &Path, change: impl FnOnce(&mut Notes) -> T) -> T {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     let _held = LOCK.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     let file = dir.join("away.json");
-    let before: Budget = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let before: Notes = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let mut now = before.clone();
     let out = change(&mut now);
     if now != before {
         let _ = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&file, serde_json::to_string(&now).unwrap_or_default()));
     }
     out
-}
-
-pub fn view(dir: &Path) -> Value {
-    json!({ "active": with(dir, |b| b.active()) })
-}
-
-pub fn begin(dir: &Path) {
-    with(dir, |b| b.left = MAX_JOBS);
-}
-
-pub fn end(dir: &Path) {
-    with(dir, |b| b.left = 0);
 }
 
 /// Adds something for the manager to hear with its next note.
@@ -82,9 +61,12 @@ fn untold(all: &[Job], since: i64) -> Vec<&Job> {
         .collect()
 }
 
+/// How every note of Crewroom's to the manager begins; the phone shows these apart.
+pub const NOTE: &str = "A note from Crewroom, not from the person.";
+
 /// The note typed into the manager's conversation.
 fn message(news: &[(String, &Job)], notes: &[String]) -> String {
-    let mut out = String::from("A note from Crewroom, not from the person.\n");
+    let mut out = format!("{NOTE}\n");
     for (who, j) in news {
         let what = match j.state {
             JobState::Done => "is done",
@@ -123,19 +105,28 @@ fn notice_finished(app: &AppHandle, dir: &Path) {
     }
 }
 
+/// The waiting job that starts by itself now: one asked for since the app started, unless the last
+/// hour already had too many.
+fn next_to_start(all: &[Job], since: i64, now: i64) -> Option<&Job> {
+    let recent = all.iter().filter(|j| j.state != JobState::Asked && parse_ms(&j.at) > (now - HOUR) as f64).count();
+    if recent >= HOURLY_JOBS {
+        return None;
+    }
+    all.iter().find(|j| j.state == JobState::Asked && parse_ms(&j.at) >= since as f64)
+}
+
+pub fn auto_start(app: &AppHandle) -> bool {
+    app.state::<AppState>().lock().settings.auto_start
+}
+
 fn start_next(app: &AppHandle, dir: &Path) {
-    if !with(dir, |b| b.active()) {
+    if !auto_start(app) {
         return;
     }
-    let Some(j) = jobs::all_jobs(dir).into_iter().find(|j| j.state == JobState::Asked) else { return };
-    let used_up = with(dir, |b| {
-        b.left = b.left.saturating_sub(1);
-        b.left == 0
-    });
-    // A job that cannot start is written down as failed, which the manager hears about.
-    let _ = crate::commands::start_job(app, &j.id, 120, 40, true);
-    if used_up {
-        note(dir, format!("{MAX_JOBS} jobs have started without the person: further ones wait for their Start. Sum up for them."));
+    let all = jobs::all_jobs(dir);
+    if let Some(j) = next_to_start(&all, started_at(), now_ms()) {
+        // A job that cannot start is written down as failed, which the manager hears about.
+        let _ = crate::commands::start_job(app, &j.id, 120, 40, true);
     }
 }
 
@@ -145,7 +136,7 @@ fn tell_manager(app: &AppHandle, dir: &Path) {
     let Some(lead) = crew.members.iter().find(|m| m.is_lead()).cloned() else { return };
     let all = jobs::all_jobs(dir);
     let news = untold(&all, started_at());
-    let (notes, budget) = with(dir, |b| (b.notes.clone(), b.active()));
+    let notes = with(dir, |b| b.notes.clone());
     if news.is_empty() && notes.is_empty() {
         return;
     }
@@ -159,8 +150,8 @@ fn tell_manager(app: &AppHandle, dir: &Path) {
                 return;
             }
         }
-        // Closed: opened again only while the person has asked for work to go on without them.
-        None if !budget => return,
+        // Closed: opened again only when jobs run without a press.
+        None if !auto_start(app) => return,
         None => {}
     }
     if TELLING.swap(true, Ordering::SeqCst) {
@@ -205,16 +196,22 @@ mod tests {
     }
 
     #[test]
-    fn it_stays_on_until_switched_off_and_is_kept_in_its_file() {
+    fn new_jobs_start_by_themselves_but_not_without_end() {
+        let at = "2026-12-13T12:00:00Z";
+        let now = parse_ms(at) as i64 + 60_000;
+        let since = now - 5 * 60_000;
+        let mut all = vec![job("j-old", JobState::Asked, false, "2026-12-03T12:00:00Z", None), job("j-new", JobState::Asked, false, at, None)];
+        assert_eq!(next_to_start(&all, since, now).map(|j| j.id.as_str()), Some("j-new"), "what waited from before stays waiting");
+        all.extend((0..HOURLY_JOBS).map(|i| job(&format!("j{i}"), JobState::Done, true, at, None)));
+        assert!(next_to_start(&all, since, now).is_none());
+        assert!(next_to_start(&all, since, now + HOUR).is_some());
+    }
+
+    #[test]
+    fn a_note_waits_in_its_file_until_it_is_told() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(view(dir.path())["active"], false);
-        begin(dir.path());
         note(dir.path(), "hello".into());
-        assert_eq!(view(dir.path())["active"], true);
-        assert_eq!(with(dir.path(), |b| b.left), MAX_JOBS);
-        end(dir.path());
-        assert_eq!(view(dir.path())["active"], false);
-        assert_eq!(with(dir.path(), |b| b.notes.clone()), ["hello"]);
+        assert_eq!(with(dir.path(), |n| n.notes.clone()), ["hello"]);
     }
 
     #[test]

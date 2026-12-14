@@ -1,5 +1,5 @@
 //! What the person can do from the phone beyond talking: answer a permission question, start or
-//! decline a job, stop work, and let the work go on without them.
+//! decline a job, and stop work.
 use super::screen::{choice_on_screen, Choice};
 use crate::state::AppState;
 use crewroom_core::jobs::{self, JobState};
@@ -53,21 +53,27 @@ fn asks(app: &AppHandle) -> Vec<Ask> {
         .collect()
 }
 
-/// The questions, the jobs waiting for Start and the budget, for the phone.
+/// The questions on screens here and, when jobs do not start by themselves, those waiting for Start.
 pub fn view(app: &AppHandle) -> Value {
     let state = app.state::<AppState>();
     let crew = state.lock().crew.clone();
     let name = |id: &str| crew.members.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_default();
-    let asks: Vec<Value> = asks(app)
-        .iter()
-        .map(|a| json!({ "id": a.id, "who": a.who, "lines": a.choice.lines, "options": a.choice.options.iter().map(|o| json!({ "text": o, "here": !lasting(o) })).collect::<Vec<_>>() }))
-        .collect();
+    let by_hand = !crate::away::auto_start(app);
     let waiting: Vec<Value> = jobs::all_jobs(&state.dir)
         .iter()
-        .filter(|j| j.state == JobState::Asked)
+        .filter(|j| by_hand && j.state == JobState::Asked)
         .map(|j| json!({ "id": j.id, "to": name(&j.to), "task": j.task, "why": j.why, "folder": j.folder, "carriesOn": j.session.is_some() }))
         .collect();
-    json!({ "asks": asks, "waiting": waiting, "away": crate::away::view(&state.dir) })
+    json!({ "asks": asks_view(app, None), "waiting": waiting })
+}
+
+/// The permission questions as the phone shows them: all of them, or one conversation's.
+pub fn asks_view(app: &AppHandle, only: Option<&str>) -> Vec<Value> {
+    asks(app)
+        .iter()
+        .filter(|a| only.map_or(true, |k| a.key == k))
+        .map(|a| json!({ "id": a.id, "who": a.who, "lines": a.choice.lines, "options": a.choice.options.iter().map(|o| json!({ "text": o, "here": !lasting(o) })).collect::<Vec<_>>() }))
+        .collect()
 }
 
 /// Moves the tool's cursor to the answer and takes it, when the question is still the same one.
@@ -96,7 +102,7 @@ fn answer(app: &AppHandle, id: &str, option: usize) -> Result<(), String> {
 
 /// Whether doing this needs the PIN. Stopping and declining only hold things back.
 pub fn needs_pin(kind: &str) -> bool {
-    !matches!(kind, "refuse" | "stop" | "stopAll" | "awayStop")
+    !matches!(kind, "refuse" | "stop" | "stopAll")
 }
 
 pub fn act(app: &AppHandle, what: &Value) -> Result<(), String> {
@@ -122,7 +128,6 @@ pub fn act(app: &AppHandle, what: &Value) -> Result<(), String> {
         }
         "stop" => stop(id)?,
         "stopAll" => {
-            crate::away::end(&dir);
             for j in jobs::all_jobs(&dir) {
                 match j.state {
                     JobState::Asked => drop(jobs::advance(&dir, &j.id, &[JobState::Asked], JobState::Refused, None, None)),
@@ -131,8 +136,6 @@ pub fn act(app: &AppHandle, what: &Value) -> Result<(), String> {
                 }
             }
         }
-        "away" => crate::away::begin(&dir),
-        "awayStop" => crate::away::end(&dir),
         _ => return Err("unknown".into()),
     }
     crate::engine::push(app);
@@ -151,7 +154,7 @@ mod tests {
         for o in ["Yes", "No", "No, and tell Claude what to do differently (esc)", "Yes, I trust this folder"] {
             assert!(!lasting(o), "{o}");
         }
-        assert!(needs_pin("answer") && needs_pin("start") && needs_pin("away") && needs_pin("anything new"));
+        assert!(needs_pin("answer") && needs_pin("start") && needs_pin("anything new"));
         assert!(!needs_pin("stopAll") && !needs_pin("refuse"));
     }
 

@@ -543,3 +543,20 @@ body.desk #officeWrap, body.desk #panel { display: none; }
 .jobs-list .link + .link { margin-left: 12px; }
 .card.lead .lead-row { display: flex; align-items: center; gap: 10px; }
 .card.lead .lead-row img { width: 32px; height: 32px; image-rendering: pixelated; }
+
+/* Sections that open on a click. */
+.fold { border: 2px solid var(--line); background: var(--card); margin: 10px 0; }
+.fold > summary { display: flex; align-items: baseline; gap: 10px; padding: 10px 12px; cursor: pointer; list-style: none; }
+.fold > summary::before { content: "▸"; color: var(--muted); }
+.fold[open] > summary::before { content: "▾"; }
+.fold > summary::-webkit-details-marker { display: none; }
+.fold > summary b { flex: 1; }
+.fold > summary span { text-align: right; }
+.fold-b { padding: 2px 12px 12px; border-top: 1.5px solid var(--line); }
+.fold-b h4 { margin: 14px 0 6px; }
+.fold-b .items, .fold-b .people { background: var(--paper); }
+.field { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin: 10px 0; }
+.field select, .field input { width: 58%; min-width: 0; }
+.more > summary { cursor: pointer; font-size: 12px; color: var(--muted); margin-top: 8px; text-decoration: underline; }
+.stats .stat.zero { opacity: 0.55; }
+.stats .stat .dot { margin-right: 5px; }

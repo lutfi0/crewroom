@@ -232,7 +232,6 @@ fn main() {
             commands::remote_revoke,
             commands::remote_open,
             commands::remote_set_pin,
-            commands::away_set,
             update::update_install,
         ])
         .run(tauri::generate_context!())

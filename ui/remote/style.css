@@ -55,7 +55,6 @@ th, td { border: 1px solid #4a4454; padding: 4px 8px; text-align: left; vertical
 .choices button { flex: 1; padding: 11px; }
 button.plain { background: #3a3542; border-color: #4a4454; color: #f4ecd8; font-weight: 400; padding: 8px 12px; }
 .wide-button { width: 100%; margin-top: 6px; }
-.away { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 14px; font-size: 14px; }
 #pinbox { position: fixed; left: 0; right: 0; bottom: 0; display: grid; gap: 9px; background: #29252f; border-top: 2px solid #e0a84f; padding: 16px 16px calc(16px + env(safe-area-inset-bottom)); z-index: 2; }
 #pinbox input { background: #1e1b22; }
 #pinbox p { margin: 0; }
@@ -73,3 +72,6 @@ button:disabled { opacity: .5; }
 #tabs button { flex: 1; background: none; border: 0; border-radius: 0; color: #a79fb4; font-weight: 400; }
 #tabs button.on { color: #e0a84f; font-weight: 700; }
 .error { color: #ff9b8a; }
+.sysnote { align-self: center; text-align: center; font-size: 12px; opacity: 0.6; margin: 10px 0; }
+.row.opens { cursor: pointer; }
+.row.opens:active { opacity: 0.7; }

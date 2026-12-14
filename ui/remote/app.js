@@ -3,8 +3,8 @@
 "use strict";
 const tr = (navigator.language || "").toLowerCase().startsWith("tr");
 const T = tr
-  ? { pairTitle: "Bu telefonu eşleştir", pairWhy: "Bilgisayarda Crewroom › Ayarlar › Telefondan erişim › Telefon ekle. Oradaki kodu yaz.", pair: "Eşleştir", badCode: "Kod yanlış ya da süresi dolmuş. Bilgisayarda yeni kod al.", offline: "Bilgisayara ulaşılamıyor", updated: "güncel", crew: "Ekip", jobs: "İşler", noJobs: "Açık iş yok.", working: "çalışıyor", waiting: "seni bekliyor", done: "bitirdi", off: "boşta", asked: "Başlat bekliyor", running: "sürüyor", stopping: "duruyor", manager: "Yönetici", limit: "kullanım limitinde", status: "Durum", write: "Yöneticiye yaz…", send: "Gönder", steps: "{n} adım", noManager: "Henüz yönetici yok. Bilgisayarda Crewroom'un ofis ekranından ekle.", empty: "Yöneticiye ne yapılmasını istediğini yaz.", opening: "Yönetici açılıyor, mesaj yazılıyor…", sent: "İletildi, cevap bekleniyor…", newTalk: "Yeni sohbet başlat", newNext: "Sıradaki mesaj yeni bir sohbet açacak. Vazgeçmek için dokun.", allow: "İzin soruyor", atComputer: "bilgisayardan", start: "Başlat", refuse: "Reddet", wantsStart: "{n} için iş bekliyor", carries: "Var olan sohbetine yazılacak", stop: "Durdur", stopAll: "Hepsini durdur", sure: "Emin misin? Tekrar dokun.", awayStart: "Ben yokken devam etsin", awayOn: "Ben yokken devam ediyor", awayStop: "Bitir", pinTitle: "PIN", pinOk: "Onayla", cancel: "Vazgeç", done_: "bitti", stuck: "takıldı", errors: { "wrong-pin": "PIN yanlış.", "no-pin": "Önce bilgisayarda bir PIN belirle: Ayarlar › Telefondan erişim.", "question-gone": "O soru artık ekranda değil.", "at-computer": "Bu cevap yalnızca bilgisayardan verilir.", "job-not-waiting": "Bu iş artık beklemiyor.", asking: "Ekranda cevap bekleyen bir soru var, mesaj gönderilmedi.", busy: "Önceki mesaj hâlâ gönderiliyor.", "open-elsewhere": "Yönetici sohbeti bilgisayarda başka bir pencerede açık. Orayı kapat ya da yeni sohbet başlat.", "no-tool": "Bilgisayarda yöneticiyi çalıştıracak bir yapay zekâ aracı bulunamadı.", "term-closed": "Yönetici açılır açılmaz kapandı.", "no-manager": "Henüz yönetici yok.", other: "Gönderilemedi: " } }
-  : { pairTitle: "Pair this phone", pairWhy: "On the computer: Crewroom › Settings › Phone access › Add a phone. Type the code shown there.", pair: "Pair", badCode: "That code is wrong or has expired. Get a new one on the computer.", offline: "Cannot reach the computer", updated: "up to date", crew: "Crew", jobs: "Jobs", noJobs: "No open jobs.", working: "working", waiting: "waiting for you", done: "done", off: "idle", asked: "waiting for Start", running: "running", stopping: "stopping", manager: "Manager", limit: "at its usage limit", status: "Status", write: "Write to the manager…", send: "Send", steps: "{n} steps", noManager: "There is no manager yet. Add one on the office screen in Crewroom on the computer.", empty: "Tell the manager what you want done.", opening: "Opening the manager and typing your message…", sent: "Delivered, waiting for the answer…", newTalk: "Start a new conversation", newNext: "Your next message opens a new conversation. Tap to cancel.", allow: "Asks for permission", atComputer: "at the computer", start: "Start", refuse: "Decline", wantsStart: "A job for {n} is waiting", carries: "Written into a conversation they already have", stop: "Stop", stopAll: "Stop all", sure: "Sure? Tap again.", awayStart: "Keep going without me", awayOn: "Going on without you", awayStop: "End", pinTitle: "PIN", pinOk: "Confirm", cancel: "Cancel", done_: "done", stuck: "stuck", errors: { "wrong-pin": "Wrong PIN.", "no-pin": "Set a PIN on the computer first: Settings › Phone access.", "question-gone": "That question is no longer on the screen.", "at-computer": "That answer is given at the computer only.", "job-not-waiting": "That job is not waiting any more.", asking: "A question is waiting on its screen, so the message was not sent.", busy: "The message before is still being sent.", "open-elsewhere": "The manager's conversation is open in another window on the computer. Close it there or start a new conversation.", "no-tool": "No AI tool on the computer can run the manager.", "term-closed": "The manager closed as soon as it opened.", "no-manager": "There is no manager yet.", other: "Not sent: " } };
+  ? { pairTitle: "Bu telefonu eşleştir", pairWhy: "Bilgisayarda Crewroom › Ayarlar › Telefondan erişim › Telefon ekle. Oradaki kodu yaz.", pair: "Eşleştir", badCode: "Kod yanlış ya da süresi dolmuş. Bilgisayarda yeni kod al.", offline: "Bilgisayara ulaşılamıyor", updated: "güncel", crew: "Ekip", jobs: "İşler", noJobs: "Açık iş yok.", working: "çalışıyor", waiting: "seni bekliyor", done: "bitirdi", off: "boşta", asked: "Başlat bekliyor", running: "sürüyor", stopping: "duruyor", manager: "Yönetici", limit: "kullanım limitinde", status: "Durum", write: "Yöneticiye yaz…", send: "Gönder", steps: "{n} adım", noManager: "Henüz yönetici yok. Bilgisayarda Crewroom'un ofis ekranından ekle.", empty: "Yöneticiye ne yapılmasını istediğini yaz.", opening: "Yönetici açılıyor, mesaj yazılıyor…", sent: "İletildi, cevap bekleniyor…", newTalk: "Yeni sohbet başlat", newNext: "Sıradaki mesaj yeni bir sohbet açacak. Vazgeçmek için dokun.", allow: "İzin soruyor", atComputer: "bilgisayardan", start: "Başlat", refuse: "Reddet", wantsStart: "{n} için iş bekliyor", carries: "Var olan sohbetine yazılacak", stop: "Durdur", stopAll: "Hepsini durdur", sure: "Emin misin? Tekrar dokun.", note: "Crewroom yöneticiye iş sonuçlarını bildirdi", back: "‹ Geri", nothing: "Henüz konuşma yok.", ended: "bitti", pinTitle: "PIN", pinOk: "Onayla", cancel: "Vazgeç", done_: "bitti", stuck: "takıldı", errors: { "wrong-pin": "PIN yanlış.", "no-pin": "Önce bilgisayarda bir PIN belirle: Ayarlar › Telefondan erişim.", "question-gone": "O soru artık ekranda değil.", "at-computer": "Bu cevap yalnızca bilgisayardan verilir.", "job-not-waiting": "Bu iş artık beklemiyor.", asking: "Ekranda cevap bekleyen bir soru var, mesaj gönderilmedi.", busy: "Önceki mesaj hâlâ gönderiliyor.", "open-elsewhere": "Yönetici sohbeti bilgisayarda başka bir pencerede açık. Orayı kapat ya da yeni sohbet başlat.", "no-tool": "Bilgisayarda yöneticiyi çalıştıracak bir yapay zekâ aracı bulunamadı.", "term-closed": "Yönetici açılır açılmaz kapandı.", "no-manager": "Henüz yönetici yok.", other: "Gönderilemedi: " } }
+  : { pairTitle: "Pair this phone", pairWhy: "On the computer: Crewroom › Settings › Phone access › Add a phone. Type the code shown there.", pair: "Pair", badCode: "That code is wrong or has expired. Get a new one on the computer.", offline: "Cannot reach the computer", updated: "up to date", crew: "Crew", jobs: "Jobs", noJobs: "No open jobs.", working: "working", waiting: "waiting for you", done: "done", off: "idle", asked: "waiting for Start", running: "running", stopping: "stopping", manager: "Manager", limit: "at its usage limit", status: "Status", write: "Write to the manager…", send: "Send", steps: "{n} steps", noManager: "There is no manager yet. Add one on the office screen in Crewroom on the computer.", empty: "Tell the manager what you want done.", opening: "Opening the manager and typing your message…", sent: "Delivered, waiting for the answer…", newTalk: "Start a new conversation", newNext: "Your next message opens a new conversation. Tap to cancel.", allow: "Asks for permission", atComputer: "at the computer", start: "Start", refuse: "Decline", wantsStart: "A job for {n} is waiting", carries: "Written into a conversation they already have", stop: "Stop", stopAll: "Stop all", sure: "Sure? Tap again.", note: "Crewroom told the manager how jobs went", back: "‹ Back", nothing: "No conversation yet.", ended: "ended", pinTitle: "PIN", pinOk: "Confirm", cancel: "Cancel", done_: "done", stuck: "stuck", errors: { "wrong-pin": "Wrong PIN.", "no-pin": "Set a PIN on the computer first: Settings › Phone access.", "question-gone": "That question is no longer on the screen.", "at-computer": "That answer is given at the computer only.", "job-not-waiting": "That job is not waiting any more.", asking: "A question is waiting on its screen, so the message was not sent.", busy: "The message before is still being sent.", "open-elsewhere": "The manager's conversation is open in another window on the computer. Close it there or start a new conversation.", "no-tool": "No AI tool on the computer can run the manager.", "term-closed": "The manager closed as soon as it opened.", "no-manager": "There is no manager yet.", other: "Not sent: " } };
 
 const $ = (id) => document.getElementById(id);
 const main = $("main");
@@ -17,6 +17,8 @@ let timer;
 let shown = "";
 let newNext = false;
 let failed = "";
+/** The job or member whose conversation is being read, on the status tab. */
+let watching;
 /** Pictures the person has tapped to see larger. */
 const big = new Set();
 
@@ -43,20 +45,44 @@ function row(title, detail, badge, kind) {
   return r;
 }
 
+/** A row that opens what that job or colleague is doing. */
+function opens(r, id) {
+  r.classList.add("opens");
+  r.dataset.id = id;
+  r.addEventListener("click", () => {
+    watching = id;
+    pick("status");
+  });
+  return r;
+}
+
+function watchView(s) {
+  const top = button(T.back, "link", () => {
+    watching = undefined;
+    pick("status");
+  });
+  const out = [top, el("h2", "", s.who)];
+  if (s.task) out.push(el("p", "empty said", s.task));
+  if (!s.turns.length) out.push(el("p", "empty", T.nothing));
+  out.push(...s.turns.map(message), ...s.asks.map(askCard));
+  if (failed) out.push(el("p", "error", failed));
+  return out;
+}
+
 function statusView(s) {
   const out = [el("h2", "", T.jobs)];
   if (!s.jobs.length) out.push(el("p", "empty", T.noJobs));
   for (const j of s.jobs) {
     const r = row(j.to, j.task, (j.state === "done" ? T.done_ : T[j.state]) || j.state, j.state === "running" ? "working" : "waiting");
     if (j.state === "running" || j.state === "stuck") r.append(twice(T.stop, "plain", () => act({ kind: "stop", id: j.id })));
-    out.push(r);
+    out.push(opens(r, j.id));
   }
   if (s.jobs.length) out.push(twice(T.stopAll, "plain wide-button", () => act({ kind: "stopAll" })));
   if (failed) out.push(el("p", "error", failed));
   out.push(el("h2", "", T.crew));
   for (const m of s.members) {
     const detail = [m.lead ? T.manager : "", m.limited ? T.limit : "", m.label].filter(Boolean).join(" · ");
-    out.push(row(m.name, detail, T[m.presence] || m.presence, m.presence));
+    out.push(opens(row(m.name, detail, T[m.presence] || m.presence, m.presence), m.id));
   }
   return out;
 }
@@ -82,6 +108,7 @@ function picture(p) {
 }
 
 function message(turn) {
+  if (turn.role === "note") return el("p", "sysnote", T.note);
   const mine = turn.role !== "assistant";
   const box = el("div", `msg ${mine ? "person" : "assistant"}`, mine ? turn.text : undefined);
   if (!mine) box.append(formatAnswer(turn.text));
@@ -162,7 +189,9 @@ pinbox.addEventListener("submit", async (e) => {
 /** A button that does its thing on the second tap. */
 function twice(text, cls, on) {
   let armed = false;
-  const b = button(text, cls, () => {
+  const b = button(text, cls, (e) => {
+    // Inside a row that opens something on a tap.
+    e.stopPropagation();
     if (armed) return on();
     armed = true;
     b.textContent = T.sure;
@@ -195,13 +224,6 @@ function jobCard(j) {
   return card;
 }
 
-function awayBar(a) {
-  const bar = el("div", "away");
-  if (a.active) bar.append(el("span", "", T.awayOn), button(T.awayStop, "plain", () => act({ kind: "awayStop" })));
-  else bar.append(button(T.awayStart, "plain", () => act({ kind: "away" })));
-  return bar;
-}
-
 function chatView(s) {
   if (!s.manager) return [el("p", "empty", T.noManager)];
   const out = [];
@@ -212,7 +234,6 @@ function chatView(s) {
     out.push(el("p", s.sending.error ? "error" : "empty", s.sending.error ? why(s.sending.error) : s.sending.typed ? T.sent : T.opening));
   }
   out.push(...(s.asks || []).map(askCard), ...(s.waiting || []).map(jobCard));
-  if (s.away) out.push(awayBar(s.away));
   if (failed) out.push(el("p", "error", failed));
   const fresh = el("button", "link", newNext ? T.newNext : T.newTalk);
   fresh.type = "button";
@@ -233,9 +254,9 @@ function show(s) {
   const chat = tab === "manager";
   // A conversation stays at its newest end unless the person has scrolled up to read.
   const atEnd = main.scrollHeight - main.scrollTop - main.clientHeight < 80 || !main.querySelector(".msg");
-  main.replaceChildren(...(chat ? chatView(s) : statusView(s)));
+  main.replaceChildren(...(chat ? chatView(s) : watching ? watchView(s) : statusView(s)));
   composer.hidden = !chat || !s.manager;
-  if (chat && atEnd) main.scrollTop = main.scrollHeight;
+  if ((chat || watching) && atEnd) main.scrollTop = main.scrollHeight;
 }
 
 function pick(name) {
@@ -282,13 +303,18 @@ function pairing(wrong) {
 async function poll() {
   clearTimeout(timer);
   const asked = tab;
+  const seen = watching;
   try {
-    const r = await fetch(asked === "manager" ? "/api/manager" : "/api/status");
+    const r = await fetch(asked === "manager" ? "/api/manager" : seen ? `/api/talk/${encodeURIComponent(seen)}` : "/api/status");
     if (r.status === 401) return pairing(false);
+    if (seen && r.status === 404) {
+      watching = undefined;
+      return pick("status");
+    }
     if (!r.ok) throw new Error(String(r.status));
     const data = await r.json();
     // The person may have changed tabs while this was on its way.
-    if (asked !== tab) return;
+    if (asked !== tab || seen !== watching) return;
     tabs.hidden = false;
     show(data);
     note(T.updated, false);
@@ -303,7 +329,10 @@ input.placeholder = T.write;
 composer.querySelector("button").textContent = T.send;
 for (const b of tabs.children) {
   b.textContent = b.dataset.tab === "manager" ? T.manager : T.status;
-  b.addEventListener("click", () => pick(b.dataset.tab));
+  b.addEventListener("click", () => {
+    watching = undefined;
+    pick(b.dataset.tab);
+  });
 }
 input.addEventListener("input", () => {
   input.style.height = "auto";

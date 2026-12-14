@@ -11,6 +11,7 @@ export interface Settings {
   aiSource: "subscription" | "none";
   aiTool: string;
   autoPlace: boolean;
+  autoStart: boolean;
   archive: boolean;
   vaultPath: string;
   companyName?: string;
@@ -168,7 +169,6 @@ export interface Api {
   remoteRevoke: Fn<[string], RemoteInfo>;
   remoteOpen: Fn<[]>;
   remoteSetPin: Fn<[string], RemoteInfo>;
-  awaySet: Fn<[boolean], RemoteInfo>;
   updateInstall: Fn<[]>;
   openArchive: Fn<[]>;
   openObsidian: Fn<[]>;
@@ -905,6 +905,32 @@ function personRow(m: Mem, action = true): string {
   </li>`;
 }
 
+/** The sections the person has opened or closed; kept while the panel is redrawn. */
+const folds = new Map<string, boolean>();
+
+/** A section that opens on a click: its name, a few words on its state, and what is inside. */
+function fold(id: string, title: string, summary: string, body: string, byDefault = false): string {
+  return `<details class="fold" data-fold="${id}" ${folds.get(id) ?? byDefault ? "open" : ""}><summary><b>${esc(title)}</b><span class="small muted">${esc(summary)}</span></summary><div class="fold-b">${body}</div></details>`;
+}
+
+/** The longer explanation, for whoever wants it. */
+function more(id: string, text: string): string {
+  return `<details class="more" data-fold="more-${id}" ${folds.get(`more-${id}`) ? "open" : ""}><summary>${esc(t("moreInfo"))}</summary><p class="small muted">${esc(text)}</p></details>`;
+}
+
+/** The last day's jobs, the newest first. */
+function todayJobsHtml(): string {
+  const since = Date.now() - 86_400_000;
+  const list = (view?.jobs ?? []).filter((j) => Date.parse(j.at) > since).slice(-5).reverse();
+  if (!list.length) return "";
+  const rows = list.map((j) => {
+    const live = j.key && !j.key.startsWith("new:") ? j.key : undefined;
+    return `<li><span class="grow"><b>${esc(memberById(j.to)?.name ?? j.to)}</b><br/><span class="small muted">${esc(j.task.length > 90 ? j.task.slice(0, 90) + "…" : j.task)}</span>
+      ${live ? `<br/><button class="link" data-act="openSession" data-key="${esc(live)}">${esc(t("jobOpen"))}</button>` : ""}</span><span class="tag job-${esc(j.state)}">${esc(t(`jobState_${j.state}` as Key))}</span></li>`;
+  });
+  return `<h3>${esc(t("homeJobs"))}</h3><ul class="items">${rows.join("")}</ul>`;
+}
+
 function homeHtml(): string {
   const v = view!;
   const o = v.office!;
@@ -912,7 +938,12 @@ function homeHtml(): string {
   const waiting = members().filter((m) => m.activity.presence === "waiting" && !m.limit);
   const working = members().filter((m) => m.activity.presence === "working");
   const done = members().filter((m) => m.activity.presence === "done" && !m.limit);
-  const parts: string[] = [`<h2>${esc(t("homeTitle"))}</h2>`, updateHtml(), healthHtml(), leadCardHtml()];
+  const parts: string[] = [`<h2>${esc(t("homeTitle"))}</h2>`];
+  const tile = (n: number, label: string, dot: string) => `<div class="stat ${n ? "" : "zero"}"><b>${n}</b><span class="small"><span class="dot ${dot}"></span>${esc(label)}</span></div>`;
+  if (members().length) {
+    parts.push(`<div class="stats">${tile(working.length, t("statWorking"), "working")}${tile(waiting.length, t("statWaiting"), "waiting")}${tile(done.length, t("statDone"), "done")}</div>`);
+  }
+  parts.push(updateHtml(), healthHtml(), leadCardHtml());
   if (!introSeen()) {
     parts.push(`<div class="card intro"><b>${esc(t("introTitle"))}</b>
       <ul class="legend">
@@ -936,36 +967,39 @@ function homeHtml(): string {
   if (done.length) parts.push(`<h3>${esc(t("doneTitle"))}</h3><ul class="people">${done.map((m) => personRow(m)).join("")}</ul>`);
   parts.push(`<h3>${esc(t("workingTitle"))}</h3>`);
   parts.push(working.length ? `<ul class="people">${working.map((m) => personRow(m)).join("")}</ul>` : `<p class="small muted">${esc(t("nobodyBusy"))}</p>`);
-
-  if (o.visitors.length || o.pendingCount) {
-    parts.push(`<h3>${esc(t("newTitle"))}</h3><p class="small muted">${esc(t("newWhy"))}</p>`);
-    if (o.visitors.length) {
-      parts.push(`<ul class="items">`);
-      for (const vis of o.visitors) {
-        parts.push(`<li><span class="grow"><button class="link strong" data-act="visitor" data-key="${esc(vis.key)}">${esc(vis.activity.label ?? "")}</button><br/><span class="small muted">${esc(where(vis.activity.tool, vis.activity.origin))}</span></span>
-          <button class="btn small secondary" data-act="chooser" data-key="${esc(vis.key)}">${esc(t("whose"))}</button></li>${chooserHtml(vis.key)}`);
-      }
-      parts.push(`</ul>`);
-    }
-    if (o.pendingCount) parts.push(`<button class="btn small secondary" data-act="sort" ${v.busy ? "disabled" : ""}>${esc(t("placeNow"))} (${o.pendingCount})</button>`);
-  }
-
-  if (v.recent.length) {
-    parts.push(`<h3>${esc(t("sortedTitle"))}</h3><p class="small muted">${esc(t("sortedWhy"))}</p><ul class="items">`);
-    for (const r of v.recent) {
-      parts.push(`<li><span class="grow">${esc(r.label)}<br/><span class="small muted">${esc(toolName(r.tool))} ${esc(t("addedTo", { name: r.memberName }))}</span></span>
-        <button class="btn small secondary" data-act="chooser" data-key="${esc(r.key)}">${esc(t("change"))}</button></li>${chooserHtml(r.key, r.memberId)}`);
-    }
-    parts.push(`</ul>`);
-  }
+  parts.push(todayJobsHtml());
 
   if (!v.settings.connected && v.aiFound.length) {
     parts.push(`<div class="card"><b>${esc(t("connectTitle"))}</b><p class="small">${esc(t("connectWhy"))}</p>
       <button class="btn small" data-act="connect" ${v.busy ? "disabled" : ""}>${esc(t("connectOn"))}</button></div>`);
   }
+
+  if (o.visitors.length || o.pendingCount) {
+    let body = `<p class="small muted">${esc(t("newWhy"))}</p>`;
+    if (o.visitors.length) {
+      body += `<ul class="items">`;
+      for (const vis of o.visitors) {
+        body += `<li><span class="grow"><button class="link strong" data-act="visitor" data-key="${esc(vis.key)}">${esc(vis.activity.label ?? "")}</button><br/><span class="small muted">${esc(where(vis.activity.tool, vis.activity.origin))}</span></span>
+          <button class="btn small secondary" data-act="chooser" data-key="${esc(vis.key)}">${esc(t("whose"))}</button></li>${chooserHtml(vis.key)}`;
+      }
+      body += `</ul>`;
+    }
+    if (o.pendingCount) body += `<button class="btn small secondary" data-act="sort" ${v.busy ? "disabled" : ""}>${esc(t("placeNow"))} (${o.pendingCount})</button>`;
+    parts.push(fold("new", t("newTitle"), String(o.visitors.length + o.pendingCount), body, true));
+  }
+
+  if (v.recent.length) {
+    let body = `<p class="small muted">${esc(t("sortedWhy"))}</p><ul class="items">`;
+    for (const r of v.recent) {
+      body += `<li><span class="grow">${esc(r.label)}<br/><span class="small muted">${esc(toolName(r.tool))} ${esc(t("addedTo", { name: r.memberName }))}</span></span>
+        <button class="btn small secondary" data-act="chooser" data-key="${esc(r.key)}">${esc(t("change"))}</button></li>${chooserHtml(r.key, r.memberId)}`;
+    }
+    parts.push(fold("sorted", t("sortedTitle"), String(v.recent.length), `${body}</ul>`));
+  }
+
   parts.push(roomsHtml(), visitsHtml());
   const crew = [...members().filter((m) => m.profile), ...members().filter((m) => !m.profile)];
-  if (crew.length) parts.push(`<h3>${esc(t("crewListTitle", { n: crew.length }))}</h3><p class="small muted">${esc(t("crewHint"))}</p><ul class="people">${crew.map((m) => personRow(m, false)).join("")}</ul>`);
+  if (crew.length) parts.push(fold("crew", t("homeCrew"), String(crew.length), `<p class="small muted">${esc(t("crewHint"))}</p><ul class="people">${crew.map((m) => personRow(m, false)).join("")}</ul>`));
   return parts.join("");
 }
 
@@ -984,9 +1018,9 @@ function roomsHtml(): string {
       <button class="link" data-act="roomEdit" data-room="${esc(r.id)}">${esc(t("roomRename"))}</button>
       <button class="link danger" data-act="roomRemove" data-room="${esc(r.id)}">${esc(t("roomClose"))}</button></span></li>`;
   });
-  return `<h3>${esc(t("roomsTitle"))}</h3><p class="small muted">${esc(t("roomsWhy"))}</p>
+  return fold("rooms", t("roomsTitle"), String(rows.length), `<p class="small muted">${esc(t("roomsWhy"))}</p>
     ${rows.length ? `<ul class="items">${rows.join("")}</ul>` : ""}
-    <div class="row"><input id="roomName" type="text" maxlength="40" placeholder="${esc(t("roomNamePh"))}"/><button class="btn small secondary" data-act="roomAdd">${esc(t("roomAdd"))}</button></div>`;
+    <div class="row"><input id="roomName" type="text" maxlength="40" placeholder="${esc(t("roomNamePh"))}"/><button class="btn small secondary" data-act="roomAdd">${esc(t("roomAdd"))}</button></div>`);
 }
 
 /** What one visit handed over, in a few words. */
@@ -1012,7 +1046,9 @@ function visitsHtml(): string {
     const who = memberById(id);
     return who ? `<button class="link strong" data-person="${esc(who.id)}">${esc(who.name)}</button>` : `<b>${esc(t("visitStranger"))}</b>`;
   };
-  return `<h3>${esc(t("visitsTitle"))}</h3><p class="small muted">${esc(t("visitsWhy"))}</p><ul class="items">${list.map((x) => {
+  // Open by itself while a colleague is being asked something.
+  const asking = list.some((x) => x.to && !x.answer && !x.failed && !closing.has(x.id ?? "") && Date.now() - Date.parse(x.at) < ASK_OPEN_MS);
+  return fold("visits", t("visitsTitle"), String(list.length), `<p class="small muted">${esc(t("visitsWhy"))}</p><ul class="items">${list.map((x) => {
     const why = x.why ? `<br/><span class="small">${esc(x.why)}</span>` : "";
     if (x.to) {
       const end = x.answer || x.failed ? x : closing.get(x.id ?? "");
@@ -1023,7 +1059,7 @@ function visitsHtml(): string {
     }
     return `<li><span class="grow">${person(x.from)} → ${esc(room(x.room))}<br/>
       <span class="small muted">${esc(time(x.at))} · ${esc(visitWhat(x))}</span>${why}</span></li>`;
-  }).join("")}</ul>`;
+  }).join("")}</ul>`, asking);
 }
 
 function statusLine(m: MemberView): string {
@@ -1293,7 +1329,7 @@ function talkToLead(): void {
 function leadCardHtml(): string {
   const m = leadNow();
   if (!m) {
-    return `<div class="card lead"><b>${esc(t("leadTitle"))}</b><p class="small muted">${esc(t("leadWhy"))}</p>
+    return `<div class="card lead"><b>${esc(t("leadTitle"))}</b><p class="small">${esc(t("leadShort"))}</p>${more("lead", t("leadWhy"))}
       <button class="btn small" data-act="leadAdd">${esc(t("leadAdd"))}</button></div>`;
   }
   const waiting = (view?.jobs ?? []).filter((j) => j.state === "asked").length;
@@ -1305,7 +1341,7 @@ function leadCardHtml(): string {
 /** The manager part of its own card: what it does, and the jobs it handed out. */
 function leadHtml(m: MemberView): string {
   if (!isLead(m)) return "";
-  const parts = [`<h3>${esc(t("leadTitle"))}</h3><p class="small muted">${esc(t("leadWhy"))}</p>
+  const parts = [`<h3>${esc(t("leadTitle"))}</h3><p class="small">${esc(t("leadShort"))}</p>${more("leadOwn", t("leadWhy"))}
     <div class="row"><button class="btn small" data-act="leadTalk">${esc(t("leadTalk", { name: m.name }))}</button></div>`];
   if (!view?.settings.connected) parts.push(`<p class="small warn">${esc(t("leadNeedsConnect"))}</p>`);
   const mine = (view?.jobs ?? []).filter((j) => j.from === m.id).reverse().slice(0, 8);
@@ -1337,7 +1373,8 @@ let lastJobs = "";
 
 /** One card per job the manager asked for, until the person starts it or declines it. */
 function renderJobs(): void {
-  const waiting = (view?.jobs ?? []).filter((j) => j.state === "asked" && view?.onboarded);
+  // With jobs starting by themselves, a card is only for one that has been left waiting.
+  const waiting = (view?.jobs ?? []).filter((j) => j.state === "asked" && view?.onboarded && (!view.settings.autoStart || Date.now() - Date.parse(j.at) > 60_000));
   const html = waiting.map((j) => {
     const from = memberById(j.from)?.name ?? j.from;
     const to = memberById(j.to)?.name ?? j.to;
@@ -1432,7 +1469,6 @@ interface RemoteInfo {
   awake: boolean;
   devices: { id: string; name: string; added: number; seen: number }[];
   hasPin: boolean;
-  away: { active: boolean };
 }
 interface RemotePairing {
   code: string;
@@ -1473,15 +1509,6 @@ function remoteHtml(): string {
     ${now}`;
 }
 
-/** Letting the manager's jobs start by themselves; it needs no phone. */
-function awayHtml(): string {
-  const a = remoteInfo?.away;
-  if (!a) return "";
-  return a.active
-    ? `<div class="row"><span class="small">${esc(t("awayOn"))}</span><button class="btn small secondary" data-act="awayStop">${esc(t("awayStop"))}</button></div>`
-    : `<div class="row"><button class="btn small" data-act="awayStart">${esc(t("awayStart"))}</button></div>`;
-}
-
 /** Redraws the phone access part only, so what is being typed elsewhere on the page stays. */
 function paintRemote(info: RemoteInfo | undefined): void {
   if (!info) return;
@@ -1494,7 +1521,6 @@ function paintRemote(info: RemoteInfo | undefined): void {
     if (box && box.innerHTML !== html && !box.contains(document.activeElement)) box.innerHTML = html;
   };
   paint("#remoteBox", remoteHtml());
-  paint("#awayBox", awayHtml());
 }
 
 /** Keeps the section current while the settings page is open: signing in and pairing happen elsewhere. */
@@ -1514,50 +1540,43 @@ function settingsHtml(): string {
   const ai = view!.aiFound.length ? view!.aiFound.map(aiName).join(", ") : "";
   const check = (k: keyof Settings, label: string) =>
     `<label class="check"><input type="checkbox" data-set="${k}" ${s[k] ? "checked" : ""}/> ${esc(label)}</label>`;
-  return `<button class="back" data-act="home">${esc(t("back"))}</button><h2>${esc(t("setTitle"))}</h2>
-    <h3>${esc(t("setLanguage"))}</h3>
-    <select data-set="uiLanguage"><option value="auto" ${s.uiLanguage === "auto" ? "selected" : ""}>${esc(t("setLangAuto"))}</option>
-      <option value="tr" ${s.uiLanguage === "tr" ? "selected" : ""}>Türkçe</option><option value="en" ${s.uiLanguage === "en" ? "selected" : ""}>English</option></select>
-    <h3>${esc(t("setLook"))}</h3>
-    <select data-set="appearance">
-      <option value="system" ${s.appearance === "system" || !s.appearance ? "selected" : ""}>${esc(t("setLookSystem"))}</option>
-      <option value="light" ${s.appearance === "light" ? "selected" : ""}>${esc(t("setLookLight"))}</option>
-      <option value="dark" ${s.appearance === "dark" ? "selected" : ""}>${esc(t("setLookDark"))}</option></select>
-    <p class="small muted">${esc(t("setLookWhy"))}</p>
-    <h3>${esc(t("setAi"))}</h3>
-    <label class="check"><input type="radio" name="ai" data-set="aiSource" value="subscription" ${s.aiSource === "subscription" ? "checked" : ""}/> ${esc(ai ? t("setAiSub", { ai }) : t("setAiSubNone"))}</label>
-    <label class="check"><input type="radio" name="ai" data-set="aiSource" value="none" ${s.aiSource === "none" ? "checked" : ""}/> ${esc(t("setAiNone"))}</label>
-    ${view!.aiFound.length > 1 ? `<label class="small muted">${esc(t("setAiTool"))}
-      <select data-set="aiTool"><option value="" ${s.aiTool ? "" : "selected"}>${esc(t("setAiAuto"))}</option>
-      ${view!.aiFound.map((id) => `<option value="${esc(id)}" ${s.aiTool === id ? "selected" : ""}>${esc(aiName(id))}</option>`).join("")}</select></label>` : ""}
-    <h3>${esc(t("connectTitle"))}</h3>
-    <p class="small">${esc(t("connectWhy"))}</p>
-    <div class="row"><span class="status ${s.connected ? "working" : ""}">${esc(s.connected ? t("connectIsOn") : t("connectIsOff"))}</span>
+  const choice = (value: string, now: string | undefined, label: string) => `<option value="${value}" ${now === value ? "selected" : ""}>${esc(label)}</option>`;
+  const looks = { system: t("setLookSystem"), light: t("setLookLight"), dark: t("setLookDark") };
+  const look = s.appearance === "light" || s.appearance === "dark" ? s.appearance : "system";
+  const phones = remoteInfo?.devices.length ?? 0;
+  const phone = !remoteInfo ? "" : remoteInfo.config.enabled ? t("sumPhoneOn", { n: phones }) : t("sumOff");
+  const auto = (["autoPlace", "notify", "archive", "updates"] as const).filter((k) => s[k]).length;
+
+  const general = `<label class="field">${esc(t("setLanguage"))}<select data-set="uiLanguage">${choice("auto", s.uiLanguage, t("setLangAuto"))}${choice("tr", s.uiLanguage, "Türkçe")}${choice("en", s.uiLanguage, "English")}</select></label>
+    <label class="field">${esc(t("setLook"))}<select data-set="appearance">${choice("system", look, looks.system)}${choice("light", look, looks.light)}${choice("dark", look, looks.dark)}</select></label>
+    <label class="field">${esc(t("setCompanyTitle"))}<input type="text" data-set="companyName" maxlength="24" value="${esc(s.companyName ?? "")}" placeholder="${esc(t("obCompanyHint"))}" spellcheck="false"/></label>
+    ${more("general", `${t("setLookWhy")} ${t("setCompanyWhy")}`)}`;
+
+  const tools = `<div class="row"><span class="status ${s.connected ? "working" : ""}">${esc(s.connected ? t("connectIsOn") : t("connectIsOff"))}</span>
       <button class="btn small ${s.connected ? "secondary" : ""}" data-act="${s.connected ? "disconnect" : "connect"}" ${view!.busy ? "disabled" : ""}>${esc(s.connected ? t("connectOff") : t("connectOn"))}</button>
       ${s.connected ? `<button class="btn small secondary" data-act="connectTest" ${view!.busy ? "disabled" : ""}>${esc(t("connTest"))}</button>` : ""}</div>
-    ${s.connected ? `<p class="small muted">${esc(t("connTestWhy"))}</p>${connCheckHtml()}` : ""}
-    <h3>${esc(t("remoteTitle"))}</h3>
-    <p class="small">${esc(t("remoteWhy"))}</p>
-    <div id="remoteBox">${remoteHtml()}</div>
-    <h3>${esc(t("awayTitle"))}</h3>
-    <p class="small">${esc(t("awayWhy"))}</p>
-    <div id="awayBox">${awayHtml()}</div>
-    <h3>${esc(t("setAutoTitle"))}</h3>
-    ${check("autoPlace", t("setAuto"))}
-    ${check("notify", t("setNotify"))}
-    ${check("archive", t("setArchive"))}
-    ${check("updates", t("setUpdates"))}
-    <h3>${esc(t("setCompanyTitle"))}</h3>
-    <p class="small">${esc(t("setCompanyWhy"))}</p>
-    <label class="small muted">${esc(t("obCompany"))}
-      <input type="text" data-set="companyName" maxlength="24" value="${esc(s.companyName ?? "")}" placeholder="${esc(t("obCompanyHint"))}" spellcheck="false"/></label>
-    <h3>${esc(t("setVaultTitle"))}</h3>
-    <p class="small">${esc(t("setVaultWhy"))}</p>
-    <label class="small muted">${esc(t("setVaultPath"))}
-      <input type="text" data-set="vaultPath" value="${esc(s.vaultPath ?? "")}" placeholder="${esc(t("setVaultDefault"))}" spellcheck="false"/></label>
+    ${s.connected ? connCheckHtml() : ""}
+    ${more("connect", s.connected ? `${t("connectWhy")} ${t("connTestWhy")}` : t("connectWhy"))}
+    <h4>${esc(t("setAi"))}</h4>
+    <label class="check"><input type="radio" name="ai" data-set="aiSource" value="subscription" ${s.aiSource === "subscription" ? "checked" : ""}/> ${esc(ai ? t("setAiSub", { ai }) : t("setAiSubNone"))}</label>
+    <label class="check"><input type="radio" name="ai" data-set="aiSource" value="none" ${s.aiSource === "none" ? "checked" : ""}/> ${esc(t("setAiNone"))}</label>
+    ${view!.aiFound.length > 1 ? `<label class="field">${esc(t("setAiTool"))}<select data-set="aiTool">${choice("", s.aiTool ?? "", t("setAiAuto"))}${view!.aiFound.map((id) => choice(esc(id), s.aiTool, aiName(id))).join("")}</select></label>` : ""}`;
+
+  const manager = `${check("autoStart", t("setAutoStart"))}${more("manager", t("setAutoStartWhy"))}`;
+  const remote = `<div id="remoteBox">${remoteHtml()}</div>${more("remote", t("remoteWhy"))}`;
+  const chores = `${check("autoPlace", t("setAuto"))}${check("notify", t("setNotify"))}${check("archive", t("setArchive"))}${check("updates", t("setUpdates"))}`;
+  const data = `<label class="field">${esc(t("setVaultPath"))}<input type="text" data-set="vaultPath" value="${esc(s.vaultPath ?? "")}" placeholder="${esc(t("setVaultDefault"))}" spellcheck="false"/></label>
     <div class="row"><button class="link" data-act="openObsidian">${esc(t("setOpenObsidian"))}</button><button class="link" data-act="openArchive">${esc(t("setOpenArchive"))}</button><button class="link" data-act="openData">${esc(t("setOpenData"))}</button></div>
-    <p class="small muted">🔒 ${esc(t("setPrivacy"))}</p>
+    ${more("data", `${t("setVaultWhy")} ${t("setPrivacy")}`)}
     <button class="btn small secondary danger" data-act="reset">${esc(t("setReset"))}</button>`;
+
+  return `<button class="back" data-act="home">${esc(t("back"))}</button><h2>${esc(t("setTitle"))}</h2>
+    ${fold("set-general", t("secGeneral"), [look === "system" ? looks.system : looks[look], s.companyName].filter(Boolean).join(" · "), general)}
+    ${fold("set-ai", t("secTools"), s.connected ? t("connectIsOn") : t("connectIsOff"), tools)}
+    ${fold("set-manager", t("secManager"), t(s.autoStart ? "sumStartsNow" : "sumStartsByHand"), manager)}
+    ${fold("set-phone", t("remoteTitle"), phone, remote)}
+    ${fold("set-chores", t("setAutoTitle"), t("sumOn", { n: auto, all: 4 }), chores)}
+    ${fold("set-data", t("secData"), t("sumLocal"), data)}`;
 }
 
 let themeKey = "";
@@ -1803,12 +1822,6 @@ function panelClick(e: MouseEvent): void {
         paintRemote(r);
         toast(t("remotePinSaved"));
       });
-    }
-    case "awayStart":
-    case "awayStop": {
-      const on = el.dataset.act === "awayStart";
-      el.blur();
-      return void act(() => api.awaySet(on)).then(paintRemote);
     }
     case "remoteRemove":
       return void act(() => api.remoteRevoke(el.dataset.id!)).then(paintRemote);
@@ -2086,6 +2099,11 @@ function panelClick(e: MouseEvent): void {
   }
 }
 panel.addEventListener("click", panelClick);
+// A section stays as the person left it when the panel is drawn again.
+panel.addEventListener("toggle", (e) => {
+  const d = e.target as HTMLDetailsElement;
+  if (d.dataset.fold) folds.set(d.dataset.fold, d.open);
+}, true);
 personOver.addEventListener("click", panelClick);
 // A click on the dim around the card puts it away; Escape does the same.
 personOver.addEventListener("click", (e) => {

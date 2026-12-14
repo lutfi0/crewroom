@@ -5,7 +5,9 @@ use super::screen::{choice_on_screen, Choice};
 use crate::state::{now_ms, AppState};
 use crewroom_core::staff::crew::{ref_key, session_key, Crew, CrewMember};
 use crewroom_core::handoff::ReadTurnsOpts;
+use crewroom_core::office::parse_ms;
 use crewroom_core::talk::{read_talk, Picture, TalkTurn};
+use crewroom_core::Session;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
@@ -51,12 +53,23 @@ fn lead(crew: &Crew) -> Option<&CrewMember> {
 pub(crate) fn current(app: &AppHandle, m: &CrewMember) -> Option<String> {
     let mine: Vec<String> = m.sessions.iter().map(ref_key).collect();
     let started_for_it = crate::term::new_talks().into_iter().filter(|(_, n)| n.member.as_deref() == Some(m.id.as_str())).max_by_key(|(_, n)| n.at).map(|(k, _)| k);
-    if let Some(k) = started_for_it.or_else(|| crate::term::open_keys().into_iter().find(|k| mine.contains(k))) {
-        return Some(k);
+    if started_for_it.is_some() {
+        return started_for_it;
     }
+    let open: Vec<String> = crate::term::open_keys().into_iter().filter(|k| mine.contains(k)).collect();
     let state = app.state::<AppState>();
-    let last = state.lock().last.clone()?;
-    last.sessions.iter().filter(|s| mine.contains(&session_key(s))).max_by(|a, b| a.modified_at.cmp(&b.modified_at)).map(session_key)
+    let last = state.lock().last.clone();
+    let theirs = last.iter().flat_map(|l| l.sessions.iter()).filter(|s| mine.contains(&session_key(s)));
+    latest(theirs.clone().filter(|s| open.contains(&session_key(s))))
+        .or_else(|| open.first().cloned())
+        .or_else(|| latest(theirs))
+}
+
+/// The conversation something was said in last. Not the file's time: a tool touches the files of
+/// old conversations when it closes.
+fn latest<'a>(sessions: impl Iterator<Item = &'a Session>) -> Option<String> {
+    let said = |s: &Session| s.last_reply_at.as_deref().map(parse_ms).unwrap_or(0.0).max(s.started_at.as_deref().map(parse_ms).unwrap_or(0.0));
+    sessions.max_by(|a, b| said(a).total_cmp(&said(b))).map(session_key)
 }
 
 /// The conversation as its history has it.
@@ -82,7 +95,9 @@ fn for_phone(all: &[TalkTurn], kept: &mut HashMap<String, Picture>) -> Vec<Value
                     json!({ "id": id, "name": pictures::name_of(p) })
                 })
                 .collect();
-            json!({ "role": t.role, "text": t.text, "steps": t.steps.len(), "pictures": pics })
+            // What Crewroom typed to the manager is not something the person said.
+            let role = if t.role == "person" && t.text.starts_with(crate::away::NOTE) { "note" } else { t.role.as_str() };
+            json!({ "role": role, "text": t.text, "steps": t.steps.len(), "pictures": pics })
         })
         .collect()
 }
@@ -122,6 +137,25 @@ impl Chat {
             "question": key.as_deref().and_then(question),
             "sending": out.as_ref().map(|o| json!({ "text": o.text, "typed": o.typed, "error": o.error, "since": now_ms() - o.at })),
         })
+    }
+
+    /// What a colleague is doing, for reading only: a job's conversation, or a member's latest one.
+    pub fn watch(&self, app: &AppHandle, id: &str) -> Option<Value> {
+        let state = app.state::<AppState>();
+        let crew = state.lock().crew.clone();
+        let job = crewroom_core::jobs::get(&state.dir, id);
+        let m = crew.members.iter().find(|m| m.id == job.as_ref().map_or(id, |j| j.to.as_str()))?;
+        let key = match &job {
+            Some(j) => j.key.clone(),
+            None => current(app, m),
+        };
+        let all = key.as_deref().map(|k| talk(app, k)).unwrap_or_default();
+        Some(json!({
+            "who": m.name,
+            "task": job.as_ref().map(|j| j.task.clone()),
+            "turns": for_phone(&all, &mut lock(&self.pictures)),
+            "asks": key.as_deref().map_or_else(Vec::new, |k| super::actions::asks_view(app, Some(k))),
+        }))
     }
 
     /// A message from the phone is still being typed.
@@ -237,6 +271,13 @@ pub(crate) fn settle(key: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crewrooms_own_notes_are_not_shown_as_the_persons_words() {
+        let all = vec![turn("person", &format!("{}\n\nAda's job j1 is done.", crate::away::NOTE), vec![]), turn("person", "selam", vec![])];
+        let given = for_phone(&all, &mut HashMap::new());
+        assert_eq!((given[0]["role"].as_str(), given[1]["role"].as_str()), (Some("note"), Some("person")));
+    }
 
     fn turn(role: &str, text: &str, pictures: Vec<Picture>) -> TalkTurn {
         TalkTurn { role: role.into(), text: text.into(), steps: vec![], pictures }

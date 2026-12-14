@@ -852,7 +852,8 @@ pub fn sync_jobs(app: &AppHandle) -> bool {
         // The jobs already waiting when Crewroom starts are on the screen; only later ones are announced.
         let first = seen.is_none();
         let seen = seen.get_or_insert_with(HashSet::new);
-        for j in all.iter().filter(|j| j.state == JobState::Asked) {
+        let by_hand = !st(app).lock().settings.auto_start;
+        for j in all.iter().filter(|j| by_hand && j.state == JobState::Asked) {
             if seen.insert(j.id.clone()) && !first {
                 fresh.push(j.clone());
             }
@@ -1833,21 +1834,6 @@ pub async fn remote_set_pin(app: AppHandle, pin: String) -> CmdResult {
         let remote = app.state::<crate::remote::Remote>();
         remote.set_pin(&pin)?;
         Ok(remote.view())
-    })
-    .await
-}
-
-/// Lets the manager's jobs start by themselves, or stops that.
-#[tauri::command]
-pub async fn away_set(app: AppHandle, on: bool) -> CmdResult {
-    run(app, move |app| {
-        let dir = st(app).dir.clone();
-        if on {
-            crate::away::begin(&dir);
-        } else {
-            crate::away::end(&dir);
-        }
-        Ok(app.state::<crate::remote::Remote>().view())
     })
     .await
 }

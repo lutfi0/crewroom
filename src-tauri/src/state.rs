@@ -35,6 +35,8 @@ pub struct Settings {
     pub ai_source: String,
     pub ai_tool: String,
     pub auto_place: bool,
+    /// The manager's jobs start at once, without a press on Start.
+    pub auto_start: bool,
     pub archive: bool,
     pub notify: bool,
     /// Look for a newer Crewroom on GitHub now and then.
@@ -59,6 +61,7 @@ impl Default for Settings {
             ai_source: "subscription".into(),
             ai_tool: String::new(),
             auto_place: true,
+            auto_start: true,
             archive: true,
             notify: true,
             updates: true,
@@ -132,7 +135,7 @@ pub fn apply_settings_patch(s: &mut Settings, patch: &Value, runner_names: &[Str
     if let Some(v) = str_of("aiTool").filter(|v| v.is_empty() || runner_names.iter().any(|r| r == v)) {
         s.ai_tool = v.into();
     }
-    for (k, slot) in [("autoPlace", &mut s.auto_place), ("archive", &mut s.archive), ("notify", &mut s.notify), ("updates", &mut s.updates)] {
+    for (k, slot) in [("autoPlace", &mut s.auto_place), ("autoStart", &mut s.auto_start), ("archive", &mut s.archive), ("notify", &mut s.notify), ("updates", &mut s.updates)] {
         if let Some(b) = patch.get(k).and_then(Value::as_bool) {
             *slot = b;
         }

@@ -89,13 +89,15 @@ fn status(app: &AppHandle) -> Value {
     let name = |id: &str| crew.members.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_default();
     let jobs: Vec<Value> = jobs::all_jobs(&state.dir)
         .iter()
-        .filter(|j| j.state.is_open() || j.state == jobs::JobState::Stuck)
+        // What finished today stays, so what it did can still be read.
+        .filter(|j| j.state.is_open() || j.state == jobs::JobState::Stuck || (matches!(j.state, jobs::JobState::Done | jobs::JobState::Ended) && crewroom_core::office::parse_ms(&j.updated) > (now_ms() - 86_400_000) as f64))
         .map(|j| json!({ "id": j.id, "to": name(&j.to), "task": j.task.chars().take(200).collect::<String>(), "state": j.state }))
         .collect();
     let members: Vec<Value> = members
         .iter()
         .map(|m| {
             json!({
+                "id": m.member.id,
                 "name": m.member.name,
                 "lead": m.member.is_lead(),
                 "presence": m.activity.presence,
@@ -146,7 +148,7 @@ impl Remote {
         let secret = devices::new_key();
         let for_status = app.clone();
         let act_log = self.dir.parent().map(|d| d.join("remote.jsonl"));
-        let (for_chat, for_send, for_picture, for_act, log) = (app.clone(), app.clone(), app.clone(), app.clone(), self.dir.parent().map(|d| d.join("remote.jsonl")));
+        let (for_chat, for_send, for_picture, for_act, for_watch, log) = (app.clone(), app.clone(), app.clone(), app.clone(), app.clone(), self.dir.parent().map(|d| d.join("remote.jsonl")));
         let gate = server::Gate {
             secret: secret.clone(),
             devices: self.devices.clone(),
@@ -158,6 +160,7 @@ impl Remote {
                 }
                 view
             }),
+            watch: Box::new(move |id| for_watch.state::<Remote>().chat.watch(&for_watch, id)),
             act: Box::new(move |phone, what| {
                 let result = actions::act(&for_act, what);
                 if let Some(log) = &act_log {
@@ -256,7 +259,6 @@ impl Remote {
             "awake": awake::holding(),
             "devices": devices,
             "hasPin": lock(&self.devices).has_pin(),
-            "away": crate::away::view(self.dir.parent().unwrap_or(&self.dir)),
         })
     }
 

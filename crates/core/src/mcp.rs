@@ -834,7 +834,7 @@ pub fn crew_ask(ctx: &Ctx, caller: &Caller, ask: &AskMember, runner_for: &dyn Fn
 fn lead_brief(ctx: &Ctx, crew: &Crew, m: &CrewMember) -> Vec<String> {
     let mut lines = vec![
         format!("## {} is the crew's manager", m.name),
-        "You can hand work to the people below with crew_assign. The person sees every job and starts it, or declines it, in Crewroom; when they have switched on working without them, jobs start by themselves. When they give you several things, keep the list, work through all of it in order and do not stop to ask between steps; ask only what you cannot decide. When the request continues work a colleague already has in a conversation, pass that conversation's id as session, so it is written there. Crewroom writes to you when a job is done or stuck: then check it, hand out the next step, or sum up for the person. You cannot answer a tool's permission question; only the person can.".into(),
+        "You can hand work to the people below with crew_assign. A job starts by itself in Crewroom, unless the person has asked to press Start themselves. After handing one out, tell the person in a sentence whom you gave what. They may be reading from their phone: to show them an image, write its full file path. When they give you several things, keep the list, work through all of it in order and do not stop to ask between steps; ask only what you cannot decide. When the request continues work a colleague already has in a conversation, pass that conversation's id as session, so it is written there. Crewroom writes to you when a job is done or stuck: then check it, hand out the next step, or sum up for the person. You cannot answer a tool's permission question; only the person can.".into(),
         "Give one clear task per job, with what the colleague needs to know and what done looks like. Follow the jobs with crew_jobs and read a colleague's conversation with crew_read. Tell the person what you handed out and to whom.".into(),
         "What you know goes one way: you read the others, nobody can search, read or ask you. Keep it that way: a job's text is the only thing that passes to a colleague, so put in it only what that job needs, never what you learned from another colleague or room unless the person asked you to pass it on. Do not write any of it to global memory or to files outside your own folder.".into(),
         String::new(),
@@ -943,7 +943,7 @@ pub fn crew_assign(ctx: &Ctx, caller: &Caller, ask: &AssignJob) -> Result<String
     write_task_file(&ctx.data_dir, &job, &me.name, &target.name).map_err(|e| anyhow!("The task could not be written down, so it was not handed out: {e}"))?;
     write(&ctx.data_dir, &job).map_err(|e| anyhow!("The job could not be written down, so it was not handed out: {e}"))?;
     Ok(format!(
-        "Job {id} for {name} is written down. Crewroom shows it to the person, and {name} starts when they press Start, or by itself when they have switched on working without them. Tell the person you handed it to {name}. Crewroom writes to you here when it is done or stuck.",
+        "Job {id} for {name} is written down. Crewroom shows it to the person and {name} starts on it at once, unless the person has asked to press Start themselves. Tell the person you handed it to {name}. Crewroom writes to you here when it is done or stuck.",
         id = job.id,
         name = target.name
     ))
