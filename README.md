@@ -283,8 +283,9 @@ does it from the command line.
 - **Phone access** (off by default): the helper `crewroom-remote` joins your Tailscale network as
   `crewroom` and passes requests from your own sign-in to a server that listens on this computer only.
   Tailscale's service sees which devices connect; the page's traffic is encrypted between your devices.
-  A paired phone can read the manager's conversation and those of the jobs, send the manager messages,
-  answer permission questions and start or stop jobs. What it does is written to
+  A paired phone can read the manager's conversation, the jobs' conversations and each member's latest
+  conversation, send the manager messages, answer permission questions and start or stop jobs; answering
+  and starting need the PIN. What it does is written to
   `~/.crewroom/remote.jsonl`; only hashes of phone keys and of the PIN are stored.
 
 ## The app

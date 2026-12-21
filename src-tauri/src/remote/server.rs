@@ -93,9 +93,15 @@ fn sent(request: &mut Request) -> Value {
     read.ok().and_then(|_| serde_json::from_str(&body).ok()).unwrap_or_default()
 }
 
+/// Compares in the same time whatever the input, so the secret cannot be guessed a letter at a time.
+fn same_secret(sent: Option<&str>, secret: &str) -> bool {
+    let Some(sent) = sent else { return false };
+    sent.len() == secret.len() && sent.bytes().zip(secret.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+}
+
 fn answer(gate: &Gate, mut request: Request) {
     // Another program on this computer may find the port; without the secret it gets nothing.
-    if header(&request, SECRET_HEADER) != Some(gate.secret.as_str()) {
+    if !same_secret(header(&request, SECRET_HEADER), &gate.secret) {
         return say(request, 403, json!({ "error": "forbidden" }));
     }
     let path = request.url().split(['?', '#']).next().unwrap_or("/").to_string();
@@ -216,6 +222,12 @@ mod tests {
         let mut out = vec![];
         c.read_to_end(&mut out).unwrap();
         String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[test]
+    fn the_secret_must_match_exactly() {
+        assert!(same_secret(Some("abc"), "abc"));
+        assert!(!same_secret(Some("abd"), "abc") && !same_secret(Some("ab"), "abc") && !same_secret(Some("abcd"), "abc") && !same_secret(None, "abc"));
     }
 
     #[test]

@@ -560,14 +560,14 @@ mod rename_tests {
 
     #[test]
     fn a_renamed_member_is_not_described_by_the_old_name() {
-        assert_eq!(rename_in("Vera helps. Ask Vera's notes, not Veranda.", "Vera", "Keko"), "Keko helps. Ask Keko's notes, not Veranda.");
+        assert_eq!(rename_in("Mira helps. Ask Mira's notes, not Miranda.", "Mira", "Nova"), "Nova helps. Ask Nova's notes, not Miranda.");
         let member = |id: &str, name: &str, summary: &str| -> CrewMember {
             serde_json::from_value(serde_json::json!({ "id": id, "name": name, "role": "r", "summary": summary, "confidence": "high", "reason": "", "sessions": [], "createdAt": "", "updatedAt": "" })).unwrap()
         };
         let mut crew: Crew = serde_json::from_value(serde_json::json!({ "version": 1, "members": [], "unplaced": [], "updatedAt": "" })).unwrap();
-        crew.members = vec![member("vera-cv", "Keko", "Vera helps tailor CVs."), member("vera-admin", "Vera", "Vera helps with forms."), member("unity-dev", "Unity", "Builds the game.")];
+        crew.members = vec![member("mira-cv", "Nova", "Mira helps tailor CVs."), member("mira-admin", "Mira", "Mira helps with forms."), member("unity-dev", "Unity", "Builds the game.")];
         assert!(fix_renamed(&mut crew));
-        assert_eq!(crew.members.iter().map(|m| m.summary.as_str()).collect::<Vec<_>>(), ["Keko helps tailor CVs.", "Vera helps with forms.", "Builds the game."]);
+        assert_eq!(crew.members.iter().map(|m| m.summary.as_str()).collect::<Vec<_>>(), ["Nova helps tailor CVs.", "Mira helps with forms.", "Builds the game."]);
         assert!(!fix_renamed(&mut crew));
     }
 }
