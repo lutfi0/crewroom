@@ -14,7 +14,7 @@ Crewroom gathers them in one place. Each recurring job you do with AI becomes a 
 with a name and a role ("Alex, Game Programmer"). You open the office and see at a glance who is
 working, who needs you and who is done.
 
-![The office: crew members at their desks, with today's list on the right](docs/images/office.jpg)
+![The office: crew members at their desks and the manager in its corner, with today's list on the right](docs/images/office.jpg)
 
 > Status: early version. Made for Windows; each release also has a Mac build, which is unsigned and
 > does not update itself yet. Phone access works on Windows only for now.
@@ -124,6 +124,8 @@ the computer (Crewroom carries its own).
 2. Choose a **PIN** there. The phone asks for it before it allows or starts anything.
 3. Press **Add a phone** and scan the code with the phone, with its Tailscale app on. The page opens
    in the phone's browser; "Add to Home Screen" gives it an icon.
+
+![The phone: the manager's conversation with a job waiting, the crew, and a member written to directly](docs/images/phone.jpg)
 
 On the phone, the **Manager** tab is your conversation with the manager. The **Status** tab lists the
 open jobs and the crew: tap a job to read what it is doing, or tap a crew member to write to them
