@@ -36,10 +36,16 @@ interface Scenario {
   person?: (world: World) => Promise<void>;
   /** How long the scenario runs, in ms. */
   runs?: number;
-  /** The outcome that is right for this scenario. */
-  expect: "delivered" | "refused" | "unsure";
+  /** The outcome that is right for this scenario; "none": no message is sent, only `person` checks. */
+  expect: "delivered" | "refused" | "unsure" | "none";
+  /** Runs before the desk starts (what this computer remembers). */
+  before?: () => void;
+  /** The conversation already holds this many more messages. */
+  turns?: number;
   /** Text that must be in the chat at the end. */
   mustShow?: string;
+  /** The conversation already holds this many screenshots, one per answer. */
+  pictures?: number;
 }
 
 interface World {
@@ -54,6 +60,12 @@ interface World {
   closeTerm(): void;
   send(text: string): void;
   click(sel: string): void;
+  /** Pictures the desk asked the app for. */
+  pictureAsks: string[];
+  /** How many latest messages each reading asked for. */
+  readAsks: (number | undefined)[];
+  /** Whether a terminal was started for the conversation. */
+  started(): boolean;
 }
 
 const scenarios: Record<string, Scenario> = {
@@ -242,6 +254,89 @@ const scenarios: Record<string, Scenario> = {
     },
     expect: "delivered",
   },
+  manyPictures: {
+    what: "A conversation full of screenshots: only the newest are fetched and kept, earlier ones on a click",
+    pictures: 60,
+    tool: (p) => void setTimeout(() => p.print("codex ready\r\n> \x1b[?2004h"), 300),
+    person: async (w) => {
+      await sleep(4000);
+      const problem = (s: string) => void w.toasts.push(s);
+      const shown = document.querySelectorAll(".turn .pic img").length;
+      const later = document.querySelectorAll('[data-act="showpic"]').length;
+      if (shown !== 24) problem(`${shown} pictures shown by themselves, not the newest 24`);
+      // Only the latest messages are read; their earlier pictures wait for a click.
+      const loaded = [...document.querySelectorAll(".turn")].filter((el) => el.textContent!.includes("Screenshot")).length;
+      if (later !== loaded - 24 || loaded < 30) problem(`${later} earlier pictures offered on a click of ${loaded} read`);
+      const asked = w.pictureAsks.length;
+      if (new Set(w.pictureAsks).size !== asked) problem("a picture was fetched twice");
+      await sleep(6000);
+      if (w.pictureAsks.length !== asked) problem(`pictures kept being fetched: ${asked} then ${w.pictureAsks.length}`);
+      w.click('[data-act="showpic"]');
+      await sleep(1000);
+      if (document.querySelectorAll(".turn .pic img").length !== 25) problem("an earlier picture did not show on a click");
+    },
+    expect: "delivered",
+  },
+  scrollBack: {
+    what: "A long conversation opens with its latest messages; scrolling to the top brings earlier ones and keeps the place",
+    turns: 150,
+    runs: 6000,
+    expect: "none",
+    person: async (w) => {
+      const problem = (x: string) => void w.toasts.push(x);
+      await sleep(1500);
+      const first = document.querySelectorAll(".turn").length;
+      if (first !== 40) problem(`opened with ${first} messages, not the latest 40`);
+      if (w.readAsks[0] !== 40) problem(`the first reading asked for ${w.readAsks[0]}`);
+      const body = document.getElementById("deskBody")!;
+      const reading = [...document.querySelectorAll<HTMLElement>(".turn")][0]!;
+      body.scrollTop = 0;
+      body.dispatchEvent(new Event("scroll"));
+      await sleep(1500);
+      const now = document.querySelectorAll(".turn").length;
+      if (now !== 100) problem(`after scrolling back ${now} messages, not 100`);
+      if (reading.isConnected || body.scrollTop < 200) {
+        const same = [...document.querySelectorAll<HTMLElement>(".turn")].find((el) => el.textContent === reading.textContent);
+        if (!same || Math.abs(same.getBoundingClientRect().top - body.getBoundingClientRect().top) > 150) problem("the place being read jumped");
+      }
+    },
+  },
+  letsGo: {
+    what: "Behind its terminal a conversation is not read; after a minute it is let go and read again when shown",
+    turns: 100,
+    tool: (p) => void setTimeout(() => p.print("codex ready\r\n> \x1b[?2004h"), 300),
+    runs: 80_000,
+    expect: "none",
+    person: async (w) => {
+      await sleep(1500);
+      w.click('[data-mode="term"]');
+      await sleep(3000);
+      const reads = w.readAsks.length;
+      await sleep(65_000);
+      if (w.readAsks.length !== reads) w.toasts.push(`read ${w.readAsks.length - reads} times behind the terminal`);
+      w.click('[data-mode="chat"]');
+      await sleep(1500);
+      // Shown again while its tool runs: read now, and every little while after (each time the latest 40).
+      if (w.readAsks.length === reads || w.readAsks.slice(reads).some((n) => n !== 40)) w.toasts.push(`not read again from the latest 40 when shown: ${JSON.stringify(w.readAsks.slice(reads))}`);
+      if (document.querySelectorAll(".turn").length !== 40) w.toasts.push(`${document.querySelectorAll(".turn").length} messages shown`);
+    },
+  },
+  remembersTerminal: {
+    what: "A conversation left in its terminal opens in its terminal again after a restart, its tool started",
+    before: () => localStorage.setItem("crewroom.deskModes", JSON.stringify({ [KEY]: true })),
+    tool: (p) => void setTimeout(() => p.print("codex ready\r\n> \x1b[?2004h"), 300),
+    runs: 4000,
+    expect: "none",
+    person: async (w) => {
+      await sleep(2500);
+      if (!w.started()) w.toasts.push("its tool was not started");
+      if (!document.querySelector('[data-mode="term"].on')) w.toasts.push("it did not open as its terminal");
+      w.click('[data-mode="chat"]');
+      await sleep(500);
+      if (JSON.parse(localStorage.getItem("crewroom.deskModes") ?? "{}")[KEY] !== false) w.toasts.push("switching to the chat was not remembered");
+      localStorage.removeItem("crewroom.deskModes");
+    },
+  },
   notWritten: { what: "The tool takes the message but never writes it to its history", tool: (p, w) => { p.ready = false; p.onInput((d) => void (d === "\r" && w.got.push(TEXT))); setTimeout(() => p.print("codex ready\r\n> \x1b[?2004h"), 300); }, runs: 110_000, expect: "unsure" },
 };
 
@@ -251,8 +346,9 @@ async function run(name: string, sc: Scenario): Promise<Record<string, unknown>>
   } catch {
     /* the harness then cannot run; the page says so by having no result */
   }
+  const shots: DeskTurn[] = Array.from({ length: sc.pictures ?? 0 }, (_, i) => ({ role: "assistant", text: `Screenshot ${i}`, pictures: [{ path: `C:\\shots\\s${i}.png` }] }));
   const history = new Map<string, DeskTurn[]>([
-    [KEY, [{ role: "person", text: "The character slides." }, { role: "assistant", text: "Fixed." }]],
+    [KEY, [...Array.from({ length: sc.turns ?? 0 }, (_, i): DeskTurn => ({ role: i % 2 ? "assistant" : "person", text: `Earlier message ${i}` })), { role: "person", text: "The character slides." }, { role: "assistant", text: "Fixed." }, ...shots]],
     [OTHER, [{ role: "person", text: "Hello" }, { role: "assistant", text: "Hi." }]],
   ]);
   const started = Date.now();
@@ -267,7 +363,7 @@ async function run(name: string, sc: Scenario): Promise<Record<string, unknown>>
   const live = new Map<string, Live>();
   let ids = 0;
   let typed = "";
-  const world = { got: [] as string[], toasts: [] as string[], reads: "ok" } as World;
+  const world = { got: [] as string[], toasts: [] as string[], reads: "ok", pictureAsks: [] as string[], readAsks: [] as (number | undefined)[] } as World;
 
   function startTool(key: string): Live {
     const l: Live = { id: ++ids, back: "", end: 0, inputs: [], openedAt: at() };
@@ -322,7 +418,8 @@ async function run(name: string, sc: Scenario): Promise<Record<string, unknown>>
 
   const deps: DeskDeps = {
     list: async () => rows(),
-    async read(key): Promise<DeskTalk> {
+    async read(key, all, latest): Promise<DeskTalk> {
+      world.readAsks.push(latest);
       const mode = world.reads;
       if (mode !== "ok") {
         world.reads = "ok";
@@ -331,7 +428,8 @@ async function run(name: string, sc: Scenario): Promise<Record<string, unknown>>
         throw new Error("gone");
       }
       const turns = history.get(key)!;
-      return { key, stamp: String(turns.length), total: turns.length, from: 0, turns: turns.map((x) => ({ ...x })) };
+      const from = all || !latest ? 0 : Math.max(0, turns.length - latest);
+      return { key, stamp: String(turns.length), total: turns.length, from, turns: turns.slice(from).map((x) => ({ ...x })) };
     },
     members: () => [],
     ready: () => true,
@@ -365,7 +463,10 @@ async function run(name: string, sc: Scenario): Promise<Record<string, unknown>>
       onExit: (fn) => void (exitFn = fn),
       onMoved: () => undefined,
     },
-    picture: async () => null,
+    picture: async (path: string) => {
+      world.pictureAsks.push(path);
+      return "data:image/gif;base64,R0lGODlhAQABAAAAACw=";
+    },
     reveal: () => undefined,
     ack: async () => undefined,
     resume: () => undefined,
@@ -380,6 +481,8 @@ async function run(name: string, sc: Scenario): Promise<Record<string, unknown>>
     onToggle: () => undefined,
   };
 
+  world.started = () => live.has(KEY);
+  sc.before?.();
   const desk = initDesk(deps);
   world.desk = desk;
   world.click = (sel) => {
@@ -432,8 +535,10 @@ async function run(name: string, sc: Scenario): Promise<Record<string, unknown>>
   };
   let asked = false;
 
-  world.send(TEXT);
-  asked = true;
+  if (sc.expect !== "none") {
+    world.send(TEXT);
+    asked = true;
+  }
   const acting = sc.person?.(world);
   await sleep(sc.runs ?? 25_000);
   await Promise.race([acting, sleep(0)]);
@@ -457,6 +562,8 @@ async function run(name: string, sc: Scenario): Promise<Record<string, unknown>>
     if (!world.toasts.length) problems.add("nothing told the person that it did not work");
     if (waiting) problems.add("the message still shows as waiting at the end");
     if (draft !== TEXT) problems.add("the text was not put back into the box");
+  } else if (sc.expect === "none") {
+    for (const x of world.toasts) problems.add(x);
   } else {
     if (!world.toasts.includes(t("deskUnsure"))) problems.add("nothing told the person the message does not show in the history");
     if (waiting) problems.add("the message still shows as waiting at the end");

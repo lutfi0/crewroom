@@ -1,6 +1,6 @@
 [package]
 name = "crewroom-app"
-version = "0.1.8"
+version = "0.1.9"
 description = "Crewroom desktop app: your AI tools as a crew in a pixel-art office."
 edition = "2021"
 license = "MIT"
@@ -35,6 +35,8 @@ qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 sha2 = { workspace = true }
 getrandom = "0.3"
 vt100 = "0.16"
+# Previews of conversation pictures: the desk is sent a small copy, never the picture at full size.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 regex = { workspace = true }
 
 [dev-dependencies]

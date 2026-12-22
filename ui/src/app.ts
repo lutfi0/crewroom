@@ -170,10 +170,11 @@ export interface Api {
   remoteOpen: Fn<[]>;
   remoteSetPin: Fn<[string], RemoteInfo>;
   updateInstall: Fn<[]>;
+  updateCheck: Fn<[], { version: string | null }>;
   openArchive: Fn<[]>;
   openObsidian: Fn<[]>;
   deskList: Fn<[], DeskRow[]>;
-  deskRead: Fn<[string, boolean?], DeskTalk>;
+  deskRead: Fn<[string, boolean?, number?], DeskTalk>;
   deskPicture: Fn<[string], string | null>;
   deskReveal: Fn<[string]>;
   term: TermApi & {
@@ -359,7 +360,7 @@ function resumeSession(key: string): void {
 
 const desk = initDesk({
   list: () => api.deskList(),
-  read: (key, all) => api.deskRead(key, all),
+  read: (key, all, latest) => api.deskRead(key, all, latest),
   members,
   ready: () => !!view?.ready && view.onboarded,
   explain,
@@ -703,6 +704,18 @@ function connBroken(): boolean {
 
 /** Everything that is quietly not working, said out loud. Empty when all is well. */
 let updating = false;
+
+/** What the person's own look for a newer version found: being looked for, none, or why it failed. */
+let updateLook: { busy?: boolean; latest?: boolean; error?: string } = {};
+
+/** The button that looks for a newer version now, and what it found. */
+function updateCheckHtml(): string {
+  const found = view?.update;
+  const said = updateLook.busy ? t("updateChecking") : updateLook.error ? t("updateCheckFailed", { why: updateLook.error }) : found ? t("updateTitle", { version: found }) : updateLook.latest ? t("updateLatest", { version: view?.version ?? "" }) : "";
+  return `<div class="row"><button class="btn small secondary" data-act="updateCheck" ${updateLook.busy || updating ? "disabled" : ""}>${esc(t("updateCheck"))}</button>${
+    found ? `<button class="btn small" data-act="updateInstall" ${updating ? "disabled" : ""}>${esc(t("updateDo"))}</button>` : ""
+  }<span class="small muted">${esc(said)}</span></div>`;
+}
 
 /** The offer to install a newer version, when one was found. */
 function updateHtml(): string {
@@ -1564,7 +1577,7 @@ function settingsHtml(): string {
 
   const manager = `${check("autoStart", t("setAutoStart"))}${more("manager", t("setAutoStartWhy"))}`;
   const remote = `<div id="remoteBox">${remoteHtml()}</div>${more("remote", t("remoteWhy"))}`;
-  const chores = `${check("autoPlace", t("setAuto"))}${check("notify", t("setNotify"))}${check("archive", t("setArchive"))}${check("updates", t("setUpdates"))}`;
+  const chores = `${check("autoPlace", t("setAuto"))}${check("notify", t("setNotify"))}${check("archive", t("setArchive"))}${check("updates", t("setUpdates"))}${updateCheckHtml()}`;
   const data = `<label class="field">${esc(t("setVaultPath"))}<input type="text" data-set="vaultPath" value="${esc(s.vaultPath ?? "")}" placeholder="${esc(t("setVaultDefault"))}" spellcheck="false"/></label>
     <div class="row"><button class="link" data-act="openObsidian">${esc(t("setOpenObsidian"))}</button><button class="link" data-act="openArchive">${esc(t("setOpenArchive"))}</button><button class="link" data-act="openData">${esc(t("setOpenData"))}</button></div>
     ${more("data", `${t("setVaultWhy")} ${t("setPrivacy")}`)}
@@ -2081,6 +2094,14 @@ function panelClick(e: MouseEvent): void {
       return void act(() => api.openObsidian());
     case "openData":
       return void act(() => api.openData());
+    case "updateCheck":
+      updateLook = { busy: true };
+      render(true);
+      return void api
+        .updateCheck()
+        .then((r) => (updateLook = { latest: !r.version }))
+        .catch((e) => (updateLook = { error: explain(e) }))
+        .then(() => render(true));
     case "updateInstall":
       updating = true;
       render(true);

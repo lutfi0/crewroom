@@ -38,9 +38,32 @@ pub fn view_now(app: &AppHandle) -> Value {
     v
 }
 
-/// Sends the current View to the window (and to CREWROOM_DEBUG_VIEW, a test aid).
+/// Whether a View is worth sending: it differs from the one sent last, or that was a while ago. Every
+/// View sent is drawn again in the window and, with hundreds of conversations, is not small.
+fn worth_sending(text: &str) -> bool {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::sync::{Mutex, OnceLock};
+    static LAST: OnceLock<Mutex<Option<(u64, std::time::Instant)>>> = OnceLock::new();
+    let mut h = DefaultHasher::new();
+    text.hash(&mut h);
+    let hash = h.finish();
+    let mut last = LAST.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|(was, at)| was == hash && at.elapsed() < RESEND_EVERY) {
+        return false;
+    }
+    *last = Some((hash, std::time::Instant::now()));
+    true
+}
+
+/// An unchanged View is sent again after this long all the same.
+const RESEND_EVERY: Duration = Duration::from_secs(60);
+
+/// Sends the current View to the window when it changed (and to CREWROOM_DEBUG_VIEW, a test aid).
 pub fn push(app: &AppHandle) {
     let v = view_now(app);
+    if !worth_sending(&v.to_string()) {
+        return;
+    }
     let _ = app.emit("office:update", &v);
     if let Some(p) = std::env::var_os("CREWROOM_DEBUG_VIEW").filter(|p| !p.is_empty()) {
         let _ = std::fs::write(p, serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -209,6 +232,8 @@ pub fn start_background(app: AppHandle) {
 
 fn init(app: &AppHandle) {
     let s = st(app);
+    // Pictures written out of histories for the desk are made again when needed.
+    crate::remote::pictures::sweep(&crate::commands::picture_cache(app));
     let tools = installed_launchers();
     let ids: Vec<String> = tools.iter().map(|t| t.id.to_string()).collect();
     let names: Vec<String> = available_runners(&|c| is_installed(c), &default_work_dir(&s.dir)).iter().map(|r| r.name().to_string()).collect();
@@ -251,6 +276,7 @@ fn init(app: &AppHandle) {
 
 /// The scan loop body; a panic in one pass must not stop the loop.
 pub fn refresh(app: &AppHandle) {
+    crate::talks::tidy();
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| refresh_inner(app)));
     if r.is_err() {
         st(app).lock().last_error = Some("The scan failed unexpectedly.".into());
@@ -473,4 +499,15 @@ pub fn apply_appearance(app: &AppHandle) {
         None => w.theme().map(|t| t == Theme::Dark).unwrap_or(false),
     };
     let _ = w.set_background_color(Some(if dark { DARK_BG } else { LIGHT_BG }));
+}
+
+#[cfg(test)]
+mod push_tests {
+    #[test]
+    fn an_unchanged_view_is_not_sent_again_at_once() {
+        assert!(super::worth_sending("{\"a\":1}"));
+        assert!(!super::worth_sending("{\"a\":1}"));
+        assert!(super::worth_sending("{\"a\":2}"));
+        assert!(super::worth_sending("{\"a\":1}"), "a change back is a change");
+    }
 }

@@ -8,8 +8,7 @@ use crate::connect;
 use crate::engine::*;
 use crate::state::*;
 use crewroom_core::focus::{focus_request, focus_session};
-use crewroom_core::handoff::{write_handoff, HandoffMember, HandoffOpts, ReadTurnsOpts};
-use crewroom_core::talk::read_talk;
+use crewroom_core::handoff::{write_handoff, HandoffMember, HandoffOpts};
 use crewroom_core::jobs::{self, JobState};
 use crewroom_core::launch::{
     agent_resume_command, agent_start_command, agent_start_with, is_safe_text, profile_prompt, app_path, launcher, open_app, open_terminal, resume_command, resume_with_prompt, save_handoff, start_with_handoff, start_work, suggested_launcher, AgentResume,
@@ -941,41 +940,47 @@ pub async fn desk_list(app: AppHandle) -> CmdResult {
 }
 
 /// The last `DESK_TAIL` turns, or all of them, and where the kept part starts.
-fn desk_tail<T: Clone>(turns: &[T], all: bool) -> (usize, Vec<T>) {
-    let from = if all { 0 } else { turns.len().saturating_sub(DESK_TAIL) };
+fn desk_tail<T: Clone>(turns: &[T], all: bool, last: Option<usize>) -> (usize, Vec<T>) {
+    let from = if all { 0 } else { turns.len().saturating_sub(last.unwrap_or(DESK_TAIL).max(1)) };
     (from, turns[from..].to_vec())
 }
 
 /// What was said in one conversation, read from the tool's own history file: the person's messages
-/// and the assistant's answers, redacted. Tool steps are left out.
+/// and the assistant's answers, redacted. Only the `latest` messages are sent (all of them with `all`);
+/// the desk asks for more as the person scrolls back.
 #[tauri::command]
-pub async fn desk_read(app: AppHandle, key: String, all: Option<bool>) -> CmdResult {
+pub async fn desk_read(app: AppHandle, key: String, all: Option<bool>, latest: Option<usize>) -> CmdResult {
     run(app, move |app| {
         let (_, last, _) = snapshot(app);
         let s = last.as_ref().and_then(|l| l.sessions.iter().find(|x| session_key(x) == key)).ok_or("gone")?;
         let home = st(app).home.clone();
-        let turns = read_talk(s, &ReadTurnsOpts { home: Some(&home), fs: None, max_length: Some(100_000) }).map_err(|_| "gone".to_string())?;
-        let (from, kept) = desk_tail(&turns, all == Some(true));
+        let turns = crate::talks::read(s, &home, &picture_cache(app)).ok_or("gone")?;
+        let (from, kept) = desk_tail(&turns, all == Some(true), latest);
+        let kept = crate::previews::desk_turns(&kept, &picture_cache(app));
         Ok(json!({ "key": key, "stamp": desk_stamp(s), "total": turns.len(), "from": from, "turns": kept }))
     })
     .await
 }
 
-/// Pictures the desk may show: these kinds, up to this size.
+/// Where pictures kept inside histories are written out for the desk.
+pub(crate) fn picture_cache(app: &AppHandle) -> PathBuf {
+    st(app).dir.join("cache").join("pictures")
+}
+
+/// Pictures the desk may show: these kinds, up to this size (the desk is sent a small copy).
 const PICTURE_KINDS: &[(&str, &str)] = &[("png", "image/png"), ("jpg", "image/jpeg"), ("jpeg", "image/jpeg"), ("gif", "image/gif"), ("webp", "image/webp"), ("bmp", "image/bmp")];
-const MAX_PICTURE_BYTES: u64 = 8_000_000;
+const MAX_PICTURE_BYTES: u64 = 30_000_000;
 
 fn picture_kind(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_string_lossy().to_lowercase();
     PICTURE_KINDS.iter().find(|(e, _)| *e == ext).map(|(_, kind)| *kind)
 }
 
-/// A picture file a conversation mentions, for its preview. Only picture files are ever read this
-/// way; null when it is not on this computer any more, is too large or is not a picture.
+/// A picture file a conversation mentions, as a small copy for its preview. Only picture files are
+/// ever read this way; null when it is not on this computer any more, is too large or is not a picture.
 #[tauri::command]
 pub async fn desk_picture(app: AppHandle, path: String) -> CmdResult {
     run(app, move |_| {
-        use base64::Engine;
         let p = Path::new(&path);
         let Some(kind) = picture_kind(p).filter(|_| p.is_absolute()) else { return Ok(Value::Null) };
         match std::fs::metadata(p) {
@@ -983,7 +988,7 @@ pub async fn desk_picture(app: AppHandle, path: String) -> CmdResult {
             _ => return Ok(Value::Null),
         }
         let Ok(bytes) = std::fs::read(p) else { return Ok(Value::Null) };
-        Ok(json!(format!("data:{kind};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))))
+        Ok(crate::previews::preview(&bytes, kind).map_or(Value::Null, Value::String))
     })
     .await
 }
@@ -2053,10 +2058,12 @@ mod tests {
     #[test]
     fn desk_keeps_the_latest_messages_unless_asked_for_all() {
         let turns: Vec<usize> = (0..DESK_TAIL + 5).collect();
-        let (from, kept) = desk_tail(&turns, false);
+        let (from, kept) = desk_tail(&turns, false, None);
         assert_eq!((from, kept.len(), kept[0]), (5, DESK_TAIL, 5));
-        assert_eq!(desk_tail(&turns, true).0, 0);
-        assert_eq!(desk_tail(&turns[..3], false), (0, vec![0, 1, 2]));
+        assert_eq!(desk_tail(&turns, true, None).0, 0);
+        assert_eq!(desk_tail(&turns[..3], false, None), (0, vec![0, 1, 2]));
+        assert_eq!(desk_tail(&turns, false, Some(40)).1.len(), 40, "the desk asks for the latest few first");
+        assert_eq!(desk_tail(&turns, false, Some(0)).1.len(), 1);
     }
 
     #[test]

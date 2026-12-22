@@ -26,7 +26,8 @@ working, who needs you and who is done.
 2. Run it. Windows may show a blue "Windows protected your PC" box, because the installer is not
    signed with a paid Microsoft certificate: click **More info**, then **Run anyway**.
 3. Crewroom opens when the installer finishes. Later versions arrive by themselves: Crewroom tells
-   you when one is out and installs it when you press **Update now**.
+   you when one is out and installs it when you press **Update now**. To look right away, press
+   **Check for updates now** in Settings.
 
 On a Mac, download the file that ends in `.dmg` from the same page, drag Crewroom to Applications,
 then right-click it and choose **Open** the first time (it is not signed with an Apple developer

@@ -5,6 +5,8 @@ mod commands;
 mod connect;
 mod away;
 mod engine;
+mod previews;
+mod talks;
 mod remote;
 mod state;
 mod term;
@@ -233,6 +235,7 @@ fn main() {
             commands::remote_open,
             commands::remote_set_pin,
             update::update_install,
+            update::update_check,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Crewroom");

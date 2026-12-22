@@ -71,10 +71,11 @@ const api = {
   remoteOpen: call("remote_open"),
   remoteSetPin: call("remote_set_pin", ["pin"]),
   updateInstall: call("update_install"),
+  updateCheck: call("update_check"),
   openArchive: call("open_archive"),
   openObsidian: call("open_obsidian"),
   deskList: call("desk_list"),
-  deskRead: call("desk_read", ["key", "all"]),
+  deskRead: call("desk_read", ["key", "all", "latest"]),
   deskPicture: call("desk_picture", ["path"]),
   deskReveal: call("desk_reveal", ["path"]),
   onUpdate: (fn: (v: unknown) => void) => {

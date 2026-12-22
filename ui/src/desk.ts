@@ -43,7 +43,8 @@ export interface DeskTool { id: string; label: string }
 /** One thing the tool did while answering. `path` is the file it touched, when there is one. */
 export interface DeskStep { name: string; what?: string; path?: string }
 /** A picture in the conversation: a file on this computer, or the picture itself as a data address. */
-export interface DeskPicture { path?: string; data?: string }
+/** A picture of a conversation: a file (`inline`: one Crewroom wrote out of the history), or the picture itself. */
+export interface DeskPicture { path?: string; data?: string; inline?: boolean }
 /** `id` tells one terminal of a conversation from an earlier one of the same conversation. */
 export interface TermJoin { replay: string; end: number; fresh: boolean; id?: number }
 export interface TermData { key: string; data: string; end: number; id?: number }
@@ -62,7 +63,8 @@ export interface DeskTalk { key: string; stamp: string; total: number; from: num
 
 export interface DeskDeps {
   list(): Promise<DeskRow[]>;
-  read(key: string, all?: boolean): Promise<DeskTalk>;
+  /** The latest `latest` messages of a conversation (all of them with `all`). */
+  read(key: string, all?: boolean, latest?: number): Promise<DeskTalk>;
   members(): MemberView[];
   /** Whether the app is past loading and the first-run steps. */
   ready(): boolean;
@@ -169,7 +171,16 @@ const PER_GROUP = 8;
 /** Messages longer than this start folded. */
 const LONG_TURN = 2500;
 /** Conversations whose text is kept in memory. */
-const KEEP_TALKS = 8;
+const KEEP_TALKS = 4;
+/** Messages a conversation opens with; scrolling back brings this many more at a time. */
+const FIRST_TURNS = 40;
+const MORE_TURNS = 60;
+/** A conversation not shown as a chat for this long is let go; it is read again when it is shown. */
+const FORGET_MS = 60_000;
+/** Picture copies kept in the window at most; the rest are fetched again when shown. */
+const MAX_PICS = 80;
+/** Pictures of a conversation shown by themselves, newest first; earlier ones are shown on a click. */
+const SHOWN_PICS = 24;
 /** A tool that has turned its input box on is given this long to finish drawing it. */
 const READY_MS = 1000;
 /** A tool that never says its input box is on is taken to be waiting for input after printing nothing for this long. */
@@ -192,6 +203,9 @@ const PER_RECENT = 5;
 /** Steps listed when an answer's steps are opened. */
 const MAX_STEPS = 60;
 const PREF = "crewroom.deskView";
+/** The view each conversation was last left in, kept across restarts. */
+const MODES = "crewroom.deskModes";
+const MAX_MODES = 400;
 const TABS = "crewroom.deskTabs";
 const PINS = "crewroom.deskPins";
 /** Conversations kept open as tabs above the chat. */
@@ -348,6 +362,10 @@ export function initDesk(d: DeskDeps): Desk {
   const bodyEl = document.getElementById("deskBody")!;
   const footEl = document.getElementById("deskFoot")!;
   const termEl = document.getElementById("deskTerm")!;
+  // Scrolling to the top of a conversation brings its earlier messages.
+  bodyEl.addEventListener("scroll", () => {
+    if (bodyEl.scrollTop < 120) more();
+  });
   const tabsEl = document.getElementById("deskTabs")!;
   /** Conversations open as tabs, in the order they were opened. */
   let tabs: string[] = loadList(TABS).slice(0, MAX_TABS);
@@ -379,13 +397,61 @@ export function initDesk(d: DeskDeps): Desk {
   const talks = new Map<string, DeskTalk>();
   const errors = new Map<string, string>();
   const reading = new Set<string>();
-  const wantAll = new Set<string>();
+  /** How many of a conversation's latest messages are wanted: grows as the person scrolls back. */
+  const wanted = new Map<string, number>();
+  /** When each conversation was last on screen as a chat. */
+  const shownAt = new Map<string, number>();
+  /** Where the person was reading when earlier messages were asked for, to stay there once they come. */
+  let anchor: { key: string; height: number; top: number } | undefined;
+
+  /** Asks for earlier messages of the open conversation, keeping the reading place. */
+  function more(): void {
+    const talk = openKey ? talks.get(openKey) : undefined;
+    if (!openKey || !talk || talk.from === 0 || reading.has(openKey)) return;
+    wanted.set(openKey, talk.turns.length + MORE_TURNS);
+    anchor = { key: openKey, height: bodyEl.scrollHeight, top: bodyEl.scrollTop };
+    void load(openKey);
+  }
+
+  /** Lets go of conversations not shown as a chat for a while, and of pictures when no chat is shown. */
+  function forget(): void {
+    const now = Date.now();
+    const chatKey = openKey && !showsTerm(openKey) ? openKey : undefined;
+    if (chatKey) shownAt.set(chatKey, now);
+    for (const key of [...talks.keys()]) {
+      if (key === chatKey || now - (shownAt.get(key) ?? 0) < FORGET_MS || unseen.has(key)) continue;
+      talks.delete(key);
+      wanted.delete(key);
+      shownAt.delete(key);
+      for (const p of [...wantedPics]) if (p.startsWith(`${key}#`)) wantedPics.delete(p);
+    }
+    if (!talks.size) pics.clear();
+  }
   const closed = new Set<string>([NOBODY]);
   const fullGroups = new Set<string>();
   const unfolded = new Set<string>();
   const terms = new Map<string, Tm>();
-  /** Conversations whose view the person chose by hand: true for the terminal, false for the chat. */
+  /** The view each conversation was last left in: true for the terminal, false for the chat. Kept on
+   * this computer, so a conversation opens again the way it was left, after a restart too. */
   const modeOf = new Map<string, boolean>();
+  try {
+    for (const [k, v] of Object.entries(JSON.parse(localStorage.getItem(MODES) ?? "{}") as Record<string, boolean>)) modeOf.set(k, v === true);
+  } catch {
+    /* nothing remembered */
+  }
+  function remember(key: string, term: boolean): void {
+    modeOf.delete(key);
+    modeOf.set(key, term);
+    for (const k of modeOf.keys()) {
+      if (modeOf.size <= MAX_MODES) break;
+      modeOf.delete(k);
+    }
+    try {
+      localStorage.setItem(MODES, JSON.stringify(Object.fromEntries(modeOf)));
+    } catch {
+      /* remembered until Crewroom closes */
+    }
+  }
   /** The view a conversation opens in: the terminal, unless the person last chose the chat. */
   let preferTerm = true;
   try {
@@ -405,7 +471,7 @@ export function initDesk(d: DeskDeps): Desk {
   const showsTerm = (key: string) => runsHere(key) && isTerm(key);
   const openSteps = new Set<string>();
   const zoomed = new Set<string>();
-  /** Picture files already fetched (null: not there any more). */
+  /** Small copies of picture files already fetched (null: not there any more), oldest first. */
   const pics = new Map<string, string | null>();
   const drafts = new Map<string, string>();
   /** Messages typed here that the tool's history does not show yet. */
@@ -596,7 +662,7 @@ export function initDesk(d: DeskDeps): Desk {
     const size = openKey ? terms.get(openKey)?.fit.proposeDimensions() : undefined;
     return start(size?.cols || 120, size?.rows || 32).then(
       async (r) => {
-        modeOf.set(r.key, true);
+        remember(r.key, true);
         wantStart.add(r.key);
         openKey = r.key;
         addTab(r.key);
@@ -889,22 +955,46 @@ export function initDesk(d: DeskDeps): Desk {
   }
 
   /** A picture from the conversation. One on this computer is fetched once, then shown; a click goes to where it is. */
-  function pictureHtml(p: DeskPicture, id: string, i: number): string {
-    if (p.path) {
-      if (!pics.has(p.path)) {
-        const path = p.path;
-        pics.set(path, null);
-        void d.picture(path).then((src) => {
-          if (!src) return;
-          pics.set(path, src);
-          renderMain();
-        }).catch(() => undefined);
-      }
-      const src = pics.get(p.path);
-      return src ? `<button class="pic" data-act="reveal" data-path="${esc(p.path)}" title="${esc(`${t("deskReveal")}: ${p.path}`)}"><img alt="" src="${esc(src)}"/><span class="small">${esc(baseName(p.path))}</span></button>` : "";
+  /** A picture's small copy, fetched once; the ones not shown for longest are let go beyond a few dozen. */
+  function picture(path: string): string | null | undefined {
+    const known = pics.get(path);
+    if (known !== undefined) {
+      // Still in use: it moves to the newest end.
+      pics.delete(path);
+      pics.set(path, known);
+      return known;
     }
+    pics.set(path, null);
+    void d.picture(path).then((src) => {
+      if (!src || !pics.has(path)) return;
+      pics.set(path, src);
+      renderMain();
+    }).catch(() => undefined);
+    for (const k of pics.keys()) {
+      if (pics.size <= MAX_PICS) break;
+      pics.delete(k);
+    }
+    return undefined;
+  }
+
+  /** Pictures still to come below the one being drawn, while a conversation is drawn. */
+  let picsBelow = 0;
+  /** Earlier pictures the person asked to see. */
+  const wantedPics = new Set<string>();
+
+  function pictureHtml(p: DeskPicture, id: string, i: number): string {
     const pid = `${id}/${i}`;
-    return p.data ? `<button class="pic ${zoomed.has(pid) ? "big" : ""}" data-act="zoom" data-pic="${esc(pid)}"><img alt="" src="${esc(p.data)}"/></button>` : "";
+    const recent = --picsBelow < SHOWN_PICS;
+    if (!recent && !wantedPics.has(pid) && (p.path || p.data)) {
+      return `<button class="btn small secondary" data-act="showpic" data-pic="${esc(pid)}">${esc(t("deskShowPicture"))}${p.path && !p.inline ? ` · ${esc(baseName(p.path))}` : ""}</button>`;
+    }
+    const zoom = (src: string) => `<button class="pic ${zoomed.has(pid) ? "big" : ""}" data-act="zoom" data-pic="${esc(pid)}"><img alt="" loading="lazy" decoding="async" src="${esc(src)}"/></button>`;
+    if (p.path) {
+      const src = picture(p.path);
+      if (!src) return "";
+      return p.inline ? zoom(src) : `<button class="pic" data-act="reveal" data-path="${esc(p.path)}" title="${esc(`${t("deskReveal")}: ${p.path}`)}"><img alt="" loading="lazy" decoding="async" src="${esc(src)}"/><span class="small">${esc(baseName(p.path))}</span></button>`;
+    }
+    return p.data ? zoom(p.data) : "";
   }
 
   function turnHtml(tn: DeskTurn, index: number, name: string): string {
@@ -934,6 +1024,7 @@ export function initDesk(d: DeskDeps): Desk {
     const waiting = unseen.get(openKey);
     // A question the tool asks on its screen (may it run this, edit that) is answered here too, not only in the terminal.
     const asks = choiceOf(openKey);
+    picsBelow = talk.turns.reduce((n, tn) => n + (tn.pictures?.length ?? 0), 0);
     return `${talk.from > 0 ? `<button class="btn small secondary desk-earlier" data-act="earlier">${esc(t("deskEarlier", { n: talk.from }))}</button>` : ""}${talk.turns.map((tn, i) => turnHtml(tn, talk.from + i, name)).join("")}${
       waiting ? `<div class="turn person unseen"><span class="who">${esc(t("deskYou"))}</span><div class="turn-t">${esc(waiting.text)}</div><span class="small muted">${esc(terms.get(openKey)?.alive ? t("deskSending") : t("deskStarting", { tool: name }))}</span></div>` : ""
     }${asks ? choiceHtml(asks, name) : r?.state === "working" ? `<div class="turn assistant busy"><span class="who">${esc(name)}</span><span class="dots">${esc(t("working"))}<i>.</i><i>.</i><i>.</i></span></div>` : ""}`;
@@ -1009,14 +1100,23 @@ export function initDesk(d: DeskDeps): Desk {
     bodyEl.hidden = term && !away;
     termEl.hidden = !term || away;
     if (term && !away) showTerm(openKey!);
-    const body = away ? poppedHtml() : bodyHtml(r);
+    // The chat is not drawn behind a terminal: it is read again when it is shown.
+    if (!term && openKey) shownAt.set(openKey, Date.now());
+    // A conversation let go while it was not shown is read again now.
+    if (!term && openKey && !talks.has(openKey) && !reading.has(openKey) && !errors.has(openKey)) void load(openKey);
+    const body = away ? poppedHtml() : term ? "" : bodyHtml(r);
     if (body !== last.body) {
       last.body = body;
       // New messages scroll into view only for someone already reading the end.
       const atEnd = bodyEl.scrollHeight - bodyEl.scrollTop - bodyEl.clientHeight < 60;
       const scroll = bodyEl.scrollTop;
       bodyEl.innerHTML = body;
-      bodyEl.scrollTop = jump || atEnd ? bodyEl.scrollHeight : scroll;
+      const kept = anchor?.key === openKey ? anchor : undefined;
+      if (kept && talks.get(openKey!)?.turns.length) {
+        // Earlier messages came in above: the place being read stays where it was.
+        bodyEl.scrollTop = kept.top + (bodyEl.scrollHeight - kept.height);
+        anchor = undefined;
+      } else bodyEl.scrollTop = jump || atEnd ? bodyEl.scrollHeight : scroll;
       if (openKey && talks.has(openKey)) jump = false;
     }
   }
@@ -1148,6 +1248,12 @@ export function initDesk(d: DeskDeps): Desk {
       terms.set(to, tm);
     }
     if (wantStart.delete(from)) wantStart.add(to);
+    // The view it was left in goes with it to its real key.
+    const mode = modeOf.get(from);
+    if (mode !== undefined) {
+      modeOf.delete(from);
+      remember(to, mode);
+    }
     for (const map of [modeOf, drafts] as Map<string, unknown>[]) {
       if (!map.has(from)) continue;
       map.set(to, map.get(from));
@@ -1213,7 +1319,7 @@ export function initDesk(d: DeskDeps): Desk {
     if (input && key === openKey) input.value = "";
     unseen.set(key, { text, total: talks.get(key)?.total ?? 0, at: Date.now() });
     // A message written in the chat is answered in the chat: the view stays, though the tool now runs here.
-    if (!modeOf.has(key)) modeOf.set(key, false);
+    if (!modeOf.has(key)) remember(key, false);
     jump = true;
     renderMain();
     try {
@@ -1240,7 +1346,7 @@ export function initDesk(d: DeskDeps): Desk {
   function setMode(key: string, term: boolean): void {
     // A conversation that has no history yet can only be seen as its terminal.
     if (!term && rowOf(key)?.isNew) return;
-    modeOf.set(key, term);
+    remember(key, term);
     // The view chosen last is the one other conversations open in.
     preferTerm = term;
     try {
@@ -1265,6 +1371,7 @@ export function initDesk(d: DeskDeps): Desk {
       if (key === openKey) renderMain();
     }
     if (on && openKey && !showsTerm(openKey) && terms.get(openKey)?.alive) void load(openKey);
+    forget();
   }, FOLLOW_MS);
 
   // ---------- data ----------
@@ -1276,7 +1383,7 @@ export function initDesk(d: DeskDeps): Desk {
       // A reading that never comes back must not keep every later one from starting.
       let giveUp = 0;
       const slow = new Promise<never>((_, no) => (giveUp = window.setTimeout(() => no(new Error("slow")), READ_MS)));
-      const talk = await Promise.race([d.read(key, wantAll.has(key)), slow]).finally(() => clearTimeout(giveUp));
+      const talk = await Promise.race([d.read(key, false, wanted.get(key) ?? FIRST_TURNS), slow]).finally(() => clearTimeout(giveUp));
       errors.delete(key);
       talks.delete(key);
       talks.set(key, talk);
@@ -1295,7 +1402,7 @@ export function initDesk(d: DeskDeps): Desk {
 
   /** Reads the open conversation again when it changed since it was last read. */
   function follow(): void {
-    if (!openKey) return;
+    if (!openKey || showsTerm(openKey)) return;
     const r = rowOf(openKey);
     const have = talks.get(openKey);
     if (!have || (r && r.stamp !== have.stamp)) void load(openKey);
@@ -1307,6 +1414,7 @@ export function initDesk(d: DeskDeps): Desk {
     try {
       rows = await d.list();
       listed = true;
+      if (openKey) reopen(openKey);
     } catch {
       /* the list on screen stays; the next update tries again */
     } finally {
@@ -1364,8 +1472,21 @@ export function initDesk(d: DeskDeps): Desk {
     addTab(key);
     const r = rowOf(key);
     closed.delete(r?.memberId && memberOf(r) ? r.memberId : NOBODY);
+    reopened.delete(key);
+    reopen(key);
     render();
     follow();
+  }
+
+  /** Conversations already opened the way they were left, since they were last chosen. */
+  const reopened = new Set<string>();
+  /** Left in its terminal last time: a conversation opens in its terminal again, its tool started when it
+   * is not running. Once it is listed, and once each time it is chosen. */
+  function reopen(key: string): void {
+    const r = rowOf(key);
+    if (!r || reopened.has(key)) return;
+    reopened.add(key);
+    if (modeOf.get(key) === true && !runsHere(key) && !blocked(r)) wantStart.add(key);
   }
 
   function show(open: boolean): void {
@@ -1528,8 +1649,7 @@ export function initDesk(d: DeskDeps): Desk {
     if (!el || !openKey) return;
     switch (el.dataset.act) {
       case "earlier":
-        wantAll.add(openKey);
-        return void load(openKey);
+        return more();
       case "unfold": {
         const id = el.dataset.turn!;
         if (unfolded.has(id)) unfolded.delete(id);
@@ -1585,6 +1705,9 @@ export function initDesk(d: DeskDeps): Desk {
         else openSteps.add(id);
         return renderMain();
       }
+      case "showpic":
+        wantedPics.add(el.dataset.pic!);
+        return renderMain();
       case "zoom": {
         const id = el.dataset.pic!;
         if (zoomed.has(id)) zoomed.delete(id);
@@ -1793,7 +1916,7 @@ export function initDesk(d: DeskDeps): Desk {
       show(true);
       if (!key) return;
       if (start) {
-        modeOf.set(key, true);
+        remember(key, true);
         wantStart.add(key);
       }
       select(key);

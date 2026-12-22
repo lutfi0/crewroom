@@ -5,9 +5,8 @@ use super::pictures;
 use super::screen::{choice_on_screen, Choice};
 use crate::state::{now_ms, AppState};
 use crewroom_core::staff::crew::{ref_key, session_key, Crew, CrewMember};
-use crewroom_core::handoff::ReadTurnsOpts;
 use crewroom_core::office::parse_ms;
-use crewroom_core::talk::{read_talk, Picture, TalkTurn};
+use crewroom_core::talk::{Picture, TalkTurn};
 use crewroom_core::Session;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -164,7 +163,7 @@ fn talk(app: &AppHandle, key: &str) -> Vec<TalkTurn> {
     let state = app.state::<AppState>();
     let Some(last) = state.lock().last.clone() else { return vec![] };
     let Some(s) = last.sessions.iter().find(|s| session_key(s) == key) else { return vec![] };
-    read_talk(s, &ReadTurnsOpts { home: Some(&state.home), fs: None, max_length: Some(TURN_CHARS) }).unwrap_or_default()
+    crate::talks::read(s, &state.home, &crate::commands::picture_cache(app)).map(|t| t.to_vec()).unwrap_or_default()
 }
 
 /// The latest turns as the phone is given them: pictures by id, kept in `kept` for when it asks.
@@ -184,7 +183,8 @@ fn for_phone(all: &[TalkTurn], kept: &mut HashMap<String, Picture>) -> Vec<Value
                 .collect();
             // What Crewroom typed to the manager is not something the person said.
             let role = if t.role == "person" && t.text.starts_with(crate::away::NOTE) { "note" } else { t.role.as_str() };
-            json!({ "role": role, "text": t.text, "steps": t.steps.len(), "pictures": pics })
+            let text: String = t.text.chars().take(TURN_CHARS).collect();
+            json!({ "role": role, "text": text, "steps": t.steps.len(), "pictures": pics })
         })
         .collect()
 }

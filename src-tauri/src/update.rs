@@ -48,6 +48,15 @@ pub fn start(app: AppHandle) {
     });
 }
 
+/// Looks for a newer version now, when the person asks in Settings. Gives the version found, or
+/// null when this one is the latest.
+#[tauri::command]
+pub async fn update_check(app: AppHandle) -> Result<Value, String> {
+    let found = newer(&app).await?.map(|u| u.version);
+    set_found(&app, found.clone());
+    Ok(serde_json::json!({ "version": found }))
+}
+
 /// Downloads the newer version, installs it and starts Crewroom again.
 #[tauri::command]
 pub async fn update_install(app: AppHandle) -> Result<Value, String> {
