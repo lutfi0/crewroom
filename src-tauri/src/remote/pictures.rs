@@ -1,5 +1,6 @@
-//! The pictures of the manager's conversation, for the phone. The phone never names a file: it asks
-//! for a picture by the id it was given with the conversation, and gets only picture files.
+//! Pictures between the phone and the conversations. The phone never names a file: it asks for a
+//! picture by the id it was given with the conversation, and gets only picture files. What it sends
+//! is kept only when it is a picture, in a folder of Crewroom's own, under a name made from its bytes.
 use base64::Engine;
 use crewroom_core::talk::Picture;
 use sha2::{Digest, Sha256};
@@ -7,7 +8,9 @@ use std::path::Path;
 
 /// Kinds the phone is sent. No SVG: it is a document that can carry script.
 const KINDS: &[(&str, &str)] = &[("png", "image/png"), ("jpg", "image/jpeg"), ("jpeg", "image/jpeg"), ("gif", "image/gif"), ("webp", "image/webp"), ("bmp", "image/bmp")];
-const MAX_BYTES: u64 = 8_000_000;
+pub const MAX_BYTES: u64 = 8_000_000;
+/// How long pictures from the phone are kept: the conversations they went into read them soon after.
+const KEEP_DAYS: u64 = 14;
 
 pub fn id_of(p: &Picture) -> String {
     let what = p.path.as_deref().or(p.data.as_deref()).unwrap_or("");
@@ -35,6 +38,46 @@ pub fn load(p: &Picture) -> Option<(&'static str, Vec<u8>)> {
         return None;
     }
     Some((kind, std::fs::read(path).ok()?))
+}
+
+/// What kind of picture these bytes are, by how the file begins (not by what the sender says).
+pub fn kind_of(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+/// Keeps a picture sent from the phone in `dir` and gives its full path.
+pub fn keep(dir: &Path, bytes: &[u8]) -> Result<std::path::PathBuf, String> {
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err("too-large".into());
+    }
+    let ext = kind_of(bytes).ok_or("not-a-picture")?;
+    let name: String = Sha256::digest(bytes).iter().take(12).map(|b| format!("{b:02x}")).collect();
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let file = dir.join(format!("{name}.{ext}"));
+    std::fs::write(&file, bytes).map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
+/// Removes pictures from the phone older than two weeks.
+pub fn sweep(dir: &Path) {
+    let Ok(list) = std::fs::read_dir(dir) else { return };
+    let limit = std::time::Duration::from_secs(KEEP_DAYS * 86_400);
+    for e in list.flatten() {
+        let old = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).map_or(false, |a| a > limit);
+        if old && e.path().is_file() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -73,5 +116,25 @@ mod tests {
         assert_eq!(load(&inside("data:image/svg+xml;base64,PHN2Zy8+")), None);
         assert_eq!(load(&inside("data:text/html;base64,aGVsbG8=")), None);
         assert_eq!(load(&inside("data:image/png;base64,not base64!")), None);
+    }
+
+    #[test]
+    fn only_real_pictures_from_the_phone_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = b"\x89PNG\r\n\x1a\nrest of it";
+        let kept = keep(dir.path(), png).unwrap();
+        assert!(kept.is_absolute() || dir.path().is_relative());
+        assert_eq!(kept.extension().unwrap(), "png");
+        assert_eq!(std::fs::read(&kept).unwrap(), png);
+        assert_eq!(keep(dir.path(), png).unwrap(), kept, "the same picture twice is one file");
+        assert_eq!(load(&file(&kept)), Some(("image/png", png.to_vec())), "the phone can see it again in the conversation");
+        assert_eq!(kind_of(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("jpg"));
+        assert_eq!(kind_of(b"GIF89a.."), Some("gif"));
+        assert_eq!(kind_of(b"RIFF\0\0\0\0WEBPVP8 "), Some("webp"));
+        assert_eq!(keep(dir.path(), b"<svg onload=alert(1)>").unwrap_err(), "not-a-picture");
+        assert_eq!(keep(dir.path(), b"MZ\x90\0 an exe").unwrap_err(), "not-a-picture");
+        assert_eq!(keep(dir.path(), &vec![0xFF; MAX_BYTES as usize + 1]).unwrap_err(), "too-large");
+        sweep(dir.path());
+        assert!(kept.is_file(), "a new picture stays");
     }
 }

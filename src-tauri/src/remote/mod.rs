@@ -148,17 +148,23 @@ impl Remote {
         let secret = devices::new_key();
         let for_status = app.clone();
         let act_log = self.dir.parent().map(|d| d.join("remote.jsonl"));
-        let (for_chat, for_send, for_picture, for_act, for_watch, log) = (app.clone(), app.clone(), app.clone(), app.clone(), app.clone(), self.dir.parent().map(|d| d.join("remote.jsonl")));
+        let (for_chat, for_send, for_picture, for_act, for_watch, for_upload, log) = (app.clone(), app.clone(), app.clone(), app.clone(), app.clone(), app.clone(), self.dir.parent().map(|d| d.join("remote.jsonl")));
+        let inbox = self.dir.join("inbox");
+        pictures::sweep(&inbox);
         let gate = server::Gate {
             secret: secret.clone(),
             devices: self.devices.clone(),
             status: Box::new(move || status(&for_status)),
-            chat: Box::new(move || {
-                let mut view = for_chat.state::<Remote>().chat.view(&for_chat);
-                if let (Some(v), Value::Object(more)) = (view.as_object_mut(), actions::view(&for_chat)) {
+            chat: Box::new(move |id| {
+                let Some(mut view) = for_chat.state::<Remote>().chat.view(&for_chat, id) else {
+                    // No manager yet: the phone says so. An unknown member is not found.
+                    return id.is_none().then(|| json!({ "who": null }));
+                };
+                // The manager's screen also holds every question and job waiting for the person.
+                if let (true, Some(v), Value::Object(more)) = (id.is_none(), view.as_object_mut(), actions::view(&for_chat)) {
                     v.extend(more);
                 }
-                view
+                Some(view)
             }),
             watch: Box::new(move |id| for_watch.state::<Remote>().chat.watch(&for_watch, id)),
             act: Box::new(move |phone, what| {
@@ -168,13 +174,14 @@ impl Remote {
                 }
                 result
             }),
-            send: Box::new(move |phone, text, new_talk| {
-                chat::Chat::send(&for_send, text, new_talk)?;
+            send: Box::new(move |phone, to, text, new_talk, pictures| {
+                chat::Chat::send(&for_send, to, text, new_talk, pictures)?;
                 if let Some(log) = &log {
-                    record(log, &json!({ "at": now_ms(), "phone": phone, "did": "message", "text": chat::clean(text).chars().take(200).collect::<String>() }));
+                    record(log, &json!({ "at": now_ms(), "phone": phone, "did": "message", "to": to, "new": new_talk, "pictures": pictures.len(), "text": chat::clean(text).chars().take(200).collect::<String>() }));
                 }
                 Ok(())
             }),
+            upload: Box::new(move |_, bytes| for_upload.state::<Remote>().chat.take_picture(&inbox, bytes)),
             picture: Box::new(move |id| for_picture.state::<Remote>().chat.picture(id)),
             now: now_ms,
         };

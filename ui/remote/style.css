@@ -75,3 +75,11 @@ button:disabled { opacity: .5; }
 .sysnote { align-self: center; text-align: center; font-size: 12px; opacity: 0.6; margin: 10px 0; }
 .row.opens { cursor: pointer; }
 .row.opens:active { opacity: 0.7; }
+.talk { font-size: 12px; color: #a79fb4; margin: 12px 0 0; overflow-wrap: anywhere; }
+.card.fresh { border-color: #e0a84f; }
+.card.fresh .said { margin-top: 0; }
+#attach { padding: 10px 11px; line-height: 0; }
+#attached { display: flex; gap: 8px; overflow-x: auto; width: 100%; max-width: 560px; margin: 0 auto; padding: 8px 16px 0; }
+.chosen { position: relative; flex: none; }
+.chosen img { display: block; width: 64px; height: 64px; object-fit: cover; border-radius: 8px; background: #141218; }
+.chosen .remove { position: absolute; top: -4px; right: -4px; width: 24px; height: 24px; padding: 0; border-radius: 99px; line-height: 1; font-size: 15px; }

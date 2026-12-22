@@ -5,16 +5,25 @@ interface Sent { url: string; body: Json }
 
 const w = window as unknown as Record<string, unknown>;
 const sent: Sent[] = [];
-const computer: { paired: boolean; offline: boolean; refuse?: string; locked?: boolean; chat: Json; status: Json; talk?: Json } = {
+const TALK = { title: "Kapı işi", started: "2026-12-20T10:00:00Z", tool: "claude-code", new: false };
+const computer: { paired: boolean; offline: boolean; refuse?: string; locked?: boolean; chat: Json; status: Json; talk?: Json; member?: Json; uploads: string[] } = {
   paired: true,
   offline: false,
-  chat: { manager: "Yönetici", turns: [], open: true, question: null, sending: null },
+  chat: { who: "Yönetici", lead: true, turns: [], talk: TALK, open: true, question: null, sending: null },
   status: { jobs: [], members: [] },
+  uploads: [],
 };
 
 window.fetch = (async (url: string, init?: RequestInit) => {
   if (computer.offline) throw new Error("offline");
   const reply = (status: number, body: Json) => ({ ok: status < 300, status, json: async () => structuredClone(body) });
+  if (init?.method === "POST" && url === "/api/upload") {
+    if (!computer.paired) return reply(401, { error: "not-paired" });
+    const blob = init.body as Blob;
+    computer.uploads.push(blob.type);
+    sent.push({ url, body: { type: blob.type, size: blob.size } });
+    return blob.type.startsWith("image/") ? reply(200, { id: `p${computer.uploads.length}` }) : reply(409, { error: "not-a-picture" });
+  }
   if (init?.method === "POST") {
     const body = JSON.parse(String(init.body)) as Json;
     sent.push({ url, body });
@@ -32,6 +41,7 @@ window.fetch = (async (url: string, init?: RequestInit) => {
     return computer.refuse ? reply(409, { error: computer.refuse }) : reply(200, {});
   }
   if (!computer.paired) return reply(401, { error: "not-paired" });
+  if (url.startsWith("/api/member/")) return computer.member ? reply(200, computer.member) : reply(404, { error: "not-found" });
   return reply(200, url === "/api/manager" ? computer.chat : url.startsWith("/api/talk/") ? computer.talk! : computer.status);
 }) as typeof fetch;
 
@@ -60,10 +70,20 @@ async function until(ready: () => unknown, what: string): Promise<boolean> {
   return false;
 }
 const says = (role: "person" | "assistant", text: string, more: Json = {}) => ({ role, text, steps: 0, pictures: [], ...more });
-const chat = (turns: Json[], more: Json = {}) => (computer.chat = { manager: "Yönetici", turns, open: true, question: null, sending: null, ...more });
+const chat = (turns: Json[], more: Json = {}) => (computer.chat = { who: "Yönetici", lead: true, turns, talk: TALK, open: true, question: null, sending: null, ...more });
+const pixel = (turns: Json[], more: Json = {}) => (computer.member = { id: "pixel", who: "Pixel", lead: false, turns, talk: TALK, open: false, question: null, asks: [], sending: null, ...more });
+/** Picks pictures in the phone's file chooser. */
+const choose = (...files: File[]) => {
+  const chooser = one<HTMLInputElement>("#chooser")!;
+  const dt = new DataTransfer();
+  for (const f of files) dt.items.add(f);
+  chooser.files = dt.files;
+  chooser.dispatchEvent(new Event("change"));
+};
+const PNG = () => new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])], "shot.png", { type: "image/png" });
 const type = (text: string) => {
   one<HTMLTextAreaElement>("#message")!.value = text;
-  one<HTMLButtonElement>("#composer button")!.click();
+  one<HTMLButtonElement>("#composer button[type=submit]")!.click();
 };
 /** A phone's width: nothing may push the page sideways. */
 const fitsWidth = () => {
@@ -241,11 +261,80 @@ const SCENARIOS: Record<string, { what: string; before?: () => void; run: () => 
       check(!/open-elsewhere/.test(one("main .error")!.textContent!), "in words, not a code");
       chat([says("person", "önceki")]);
       await until(() => !one(".msg.pending"), "gone once it arrived");
-      one<HTMLButtonElement>("button.link")!.click();
-      await sleep(400);
+      check(one(".talk")?.textContent?.includes("Kapı işi"), "which conversation it is");
+      one<HTMLButtonElement>("main button.link")!.click();
+      await until(() => one(".card.fresh"), "says the next message opens a new conversation");
+      check(!one(".msg"), "the old conversation is not shown as the new one");
       type("yeni iş");
       await until(() => sent.length, "sent");
       check(sent.at(-1)!.body.new === true, "asks for a new conversation");
+      // Until the computer has opened it, no conversation is claimed, least of all the old one.
+      chat([], { talk: null, sending: { text: "yeni iş", typed: false, error: null, fresh: true } });
+      await until(() => one("main")!.textContent!.includes("yeni sohbet açılıyor") || one("main")!.textContent!.includes("new conversation on the computer"), "opening a new one is said");
+      check(!one(".talk") && !one(".card.fresh"), "no conversation is named yet");
+      chat([], { talk: { title: null, started: "2026-12-22T09:00:00Z", tool: "claude-code", new: true }, sending: { text: "yeni iş", typed: true, error: null, fresh: true } });
+      await until(() => one(".talk")?.textContent?.includes("yeni sohbet") || one(".talk")?.textContent?.includes("new conversation"), "the new conversation is named as new");
+    },
+  },
+  phoneMember: {
+    what: "A member is written to directly from the status tab, also in a new conversation of theirs",
+    async run() {
+      computer.status = { jobs: [], members: [{ id: "pixel", name: "Pixel", presence: "off", label: null, lead: false, limited: false }] };
+      pixel([says("person", "eski konu"), says("assistant", "tamam")]);
+      chat([]);
+      one<HTMLButtonElement>('#tabs [data-tab="status"]')!.click();
+      if (!(await until(() => one(".row.opens"), "the member"))) return;
+      one<HTMLElement>(".row.opens")!.click();
+      if (!(await until(() => one("main .msg.assistant") && !one("#composer")!.hidden, "their conversation with a message box"))) return;
+      check(one("main h2")?.textContent === "Pixel", "whose");
+      check(one<HTMLTextAreaElement>("#message")!.placeholder.includes("Pixel"), `the box says who it goes to: ${one<HTMLTextAreaElement>("#message")!.placeholder}`);
+      check(one(".talk")?.textContent?.includes("Kapı işi"), "which conversation it is");
+      type("şunu dene");
+      await until(() => sent.some((x) => x.url === "/api/member/pixel"), "sent to Pixel");
+      check(JSON.stringify(sent.at(-1)!.body) === JSON.stringify({ text: "şunu dene", new: false, pictures: [] }), JSON.stringify(sent.at(-1)!.body));
+      check(!sent.some((x) => x.url === "/api/manager"), "not to the manager");
+      const fresh = [...document.querySelectorAll<HTMLButtonElement>("main button.link")].find((b) => b.textContent!.includes("Pixel"));
+      check(fresh, "a new conversation with Pixel is offered");
+      fresh?.click();
+      await until(() => one(".card.fresh"), "new conversation armed");
+      check(!one(".msg"), "the old conversation is hidden");
+      one<HTMLButtonElement>(".card.fresh button")!.click();
+      await until(() => one(".msg"), "cancelled: back to the conversation");
+      fresh && [...document.querySelectorAll<HTMLButtonElement>("main button.link")].find((b) => b.textContent!.includes("Pixel"))!.click();
+      await until(() => one(".card.fresh"), "armed again");
+      type("yeni konu");
+      await until(() => sent.at(-1)!.body.text === "yeni konu", "sent");
+      check(sent.at(-1)!.url === "/api/member/pixel" && sent.at(-1)!.body.new === true, "a new conversation of Pixel's");
+      check(fitsWidth(), "fits the screen");
+      one<HTMLButtonElement>("main button.link")!.click();
+      await until(() => one(".row.opens") && one("#composer")!.hidden, "back to the list, no box");
+    },
+  },
+  phonePictureOut: {
+    what: "Pictures are chosen, shown before they go, sent first and then go with the message",
+    async run() {
+      chat([]);
+      if (!(await until(() => !one("#composer")!.hidden, "the box"))) return;
+      choose(PNG(), PNG());
+      if (!(await until(() => all("#attached img").length === 2, "two previews"))) return;
+      one<HTMLButtonElement>("#attached .remove")!.click();
+      await until(() => all("#attached img").length === 1, "one removed");
+      type("");
+      await until(() => sent.some((x) => x.url === "/api/manager"), "a picture alone can be sent");
+      const ups = sent.filter((x) => x.url === "/api/upload");
+      check(ups.length === 1 && ups[0]!.body.type === "image/png", `uploads: ${JSON.stringify(ups)}`);
+      check(JSON.stringify(sent.at(-1)!.body.pictures) === '["p1"]', `with the message: ${JSON.stringify(sent.at(-1)!.body)}`);
+      await until(() => one("#attached")!.hidden, "cleared once taken");
+      // The computer refuses a file that is not a picture; the message waits.
+      choose(new File(["hello"], "a.txt", { type: "text/plain" }));
+      type("bu da");
+      await until(() => one("main .error"), "why");
+      check(one<HTMLTextAreaElement>("#message")!.value === "bu da" && all("#attached img").length === 1, "kept");
+      // In the conversation, the picture is shown and where it was put is not.
+      chat([says("person", "bak\n[Picture from my phone: C:\\Users\\me\\.crewroom\\remote\\inbox\\ab.png]", { pictures: [{ id: "ab", name: "ab.png" }] })]);
+      await until(() => one(".msg.person .pic"), "the picture in the message");
+      check(one(".msg.person")!.firstChild!.textContent === "bak", `the text only: ${one(".msg.person")!.firstChild!.textContent}`);
+      check(fitsWidth(), "fits the screen");
     },
   },
   phonePairing: {

@@ -15,7 +15,8 @@
 <header><h1>Crewroom</h1><span id="state"></span></header>
 <main id="main"></main>
 <form id="pinbox" hidden><b></b><input type="password" inputmode="numeric" maxlength="8" autocomplete="off"><button></button><button type="button" class="link"></button><p class="error"></p></form>
-<form id="composer" hidden><textarea id="message" rows="1" maxlength="4000"></textarea><button></button></form>
+<div id="attached" hidden></div>
+<form id="composer" hidden><button type="button" id="attach" class="plain"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" d="M3 5h18v14H3zM3 16l5-5 4 4 3-3 6 6"/><circle cx="16" cy="9" r="1.6" fill="currentColor"/></svg></button><input type="file" id="chooser" accept="image/*" multiple hidden><textarea id="message" rows="1" maxlength="4000"></textarea><button type="submit"></button></form>
 <nav id="tabs" hidden><button type="button" data-tab="manager"></button><button type="button" data-tab="status"></button></nav>
 <script src="format.js"></script>
 <script src="app.js"></script>

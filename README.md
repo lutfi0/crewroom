@@ -16,7 +16,8 @@ working, who needs you and who is done.
 
 ![The office: crew members at their desks, with today's list on the right](docs/images/office.jpg)
 
-> Status: early version. Windows today; a macOS build can be made from source but is unsigned.
+> Status: early version. Made for Windows; each release also has a Mac build, which is unsigned and
+> does not update itself yet. Phone access works on Windows only for now.
 
 ## Install
 
@@ -26,6 +27,10 @@ working, who needs you and who is done.
    signed with a paid Microsoft certificate: click **More info**, then **Run anyway**.
 3. Crewroom opens when the installer finishes. Later versions arrive by themselves: Crewroom tells
    you when one is out and installs it when you press **Update now**.
+
+On a Mac, download the file that ends in `.dmg` from the same page, drag Crewroom to Applications,
+then right-click it and choose **Open** the first time (it is not signed with an Apple developer
+account). See [macOS](#macos).
 
 ## What you see
 
@@ -95,11 +100,13 @@ rules every time.
   colleague at their desk, and you watch the trip. **Lock** a room to keep it to its own people: no
   AI outside it can look in or ask anyone in it.
 - **A manager.** Add one manager above the crew and tell it what needs doing; it hands each task to
-  the right person. The job opens as a conversation on your desk, in that colleague's own AI tool, or
+  the right person. It sits in its own corner of the office, next to a board of the jobs it handed
+  out. The job opens as a conversation on your desk, in that colleague's own AI tool, or
   carries on one they already have, and that tool still asks you what it always asks. When the job
   is done or stuck, the manager is told and takes the next step. If you would rather press **Start**
   on every job yourself, turn that on in Settings.
-- **From your phone** (Windows). Talk to the manager, answer permission questions and see what
+- **From your phone** (Windows). Talk to the manager or write to any crew member directly, in their
+  current conversation or a new one, send pictures along, answer permission questions and see what
   everyone is doing, while the computer at home does the work. See [Phone access](#phone-access).
 - **Tells you when you are needed.** A notification appears when an AI is waiting for your answer.
 - **Keeps your history.** Some tools delete old conversations. Crewroom saves its own readable copy
@@ -117,6 +124,14 @@ the computer (Crewroom carries its own).
 2. Choose a **PIN** there. The phone asks for it before it allows or starts anything.
 3. Press **Add a phone** and scan the code with the phone, with its Tailscale app on. The page opens
    in the phone's browser; "Add to Home Screen" gives it an icon.
+
+On the phone, the **Manager** tab is your conversation with the manager. The **Status** tab lists the
+open jobs and the crew: tap a job to read what it is doing, or tap a crew member to write to them
+directly. Each conversation says at the top which one it is and whether it is open on the computer;
+**Start a new conversation** sends your next message to a new one instead, and the old one stays as it
+is. A message is shown as typed on the computer only once it is, and in the conversation only once the
+AI tool has it. Add pictures with the picture button next to the message box; the AI is told where
+each one is saved and opens it from there.
 
 The computer must stay on with Crewroom open; Crewroom can keep it from sleeping while phone access
 is on. Only your own Tailscale sign-in reaches the page (it is never published to the internet), a
@@ -284,9 +299,12 @@ does it from the command line.
   `crewroom` and passes requests from your own sign-in to a server that listens on this computer only.
   Tailscale's service sees which devices connect; the page's traffic is encrypted between your devices.
   A paired phone can read the manager's conversation, the jobs' conversations and each member's latest
-  conversation, send the manager messages, answer permission questions and start or stop jobs; answering
-  and starting need the PIN. What it does is written to
-  `~/.crewroom/remote.jsonl`; only hashes of phone keys and of the PIN are stored.
+  conversation, write to the manager or to any member (in their current conversation or a new one),
+  send pictures along, answer permission questions and start or stop jobs; answering and starting need
+  the PIN. Pictures from the phone are kept only when they are PNG, JPEG, GIF or WebP files of 8 MB at
+  most, in `~/.crewroom/remote/inbox` for two weeks, and the message tells the AI where each one is.
+  What the phone does is written to `~/.crewroom/remote.jsonl`; only hashes of phone keys and of the
+  PIN are stored.
 
 ## The app
 
@@ -296,7 +314,7 @@ Settings) and avoids developer words.
 - **Welcome steps:** shows which AI tools and how many conversations were found (nothing is sent),
   sorts them into jobs with your own AI tool or by project folder, then lets you check the crew:
   rename, merge two people, or remove one.
-- **The office:** everyone works on one open floor, the common area, agents first. A room you open is a walled box with its own carpet; the people you seat in it share their work, and an AI that needs something from another room walks there to look it up. An AI can also walk to a colleague's desk and ask them a question: one of your own AI tools then really runs as that colleague, with their rules, notes and conversations, and you watch them work on the answer. Members with nothing running rest in the break room.
+- **The office:** everyone works on one open floor, the common area, agents first. A room you open is a walled box with its own carpet; the people you seat in it share their work, and an AI that needs something from another room walks there to look it up. An AI can also walk to a colleague's desk and ask them a question: one of your own AI tools then really runs as that colleague, with their rules, notes and conversations, and you watch them work on the answer. The manager has a desk in a corner of the common area, with a board of its jobs. Members with nothing running rest in the break room.
 - **The desk:** every conversation in one list, grouped by person. Read one as a chat or carry it on
   in its real terminal; move it to another person from its ⋯ menu, and sort the ones that belong to
   nobody with one button. Someone's card opens over the list, without leaving it.
@@ -306,7 +324,7 @@ Settings) and avoids developer words.
 - **Continue:** brings an open conversation's window (or Windows Terminal tab) to the front, or
   resumes it in a terminal when it is closed (Windows Terminal when it is installed). One running at
   the desk can be moved out to Windows Terminal from its ⋯ menu; it picks up where it stopped.
-- **New conversation:** one window asks who it is for, which AI tool and which folder, with the
+- **New conversation:** from the desk or the office, one window asks who it is for, which AI tool and which folder, with the
   usual choices already picked; terminal tools start in a clean terminal at the desk. Conversations
   started this way belong to that member for sure.
 - **Usage limits:** when Claude Code or Codex hits its limit, the member shows it. A freelancer can
@@ -376,11 +394,12 @@ members, and names or roles you edited in `crew.json` are kept.
 Installed copies update themselves from GitHub Releases (Windows; the Mac build does not update
 itself yet). To publish a version:
 
-1. Set the same version number in `Cargo.toml`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`
-   and `ui/package.json`.
+1. Set the same version number in `Cargo.toml`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`,
+   `ui/package.json` and `ui/package-lock.json` (Cargo updates `Cargo.lock` on the next build).
 2. Push a tag with that number, for example `git tag v0.7.0 && git push origin v0.7.0`.
 3. `.github/workflows/release.yml` builds the signed installer and drafts a release holding it and
-   `latest.json`. Publish the draft; from then on installed copies offer the update.
+   `latest.json`; `.github/workflows/mac.yml` adds the Mac `.dmg` to it. Publish the draft; from then
+   on installed copies offer the update.
 
 The installer is signed with a key whose public half is in `src-tauri/tauri.conf.json`. The private
 half is not in this repository: the workflow reads it from the repository secret

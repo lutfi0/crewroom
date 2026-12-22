@@ -24,10 +24,13 @@ pub struct Gate {
     pub status: Box<dyn Fn() -> Value + Send + Sync>,
     /// A job's or a member's conversation, to read.
     pub watch: Box<dyn Fn(&str) -> Option<Value> + Send + Sync>,
-    /// The manager's conversation.
-    pub chat: Box<dyn Fn() -> Value + Send + Sync>,
-    /// Sends a message to the manager: the phone's id, the text, and whether to start a new conversation.
-    pub send: Box<dyn Fn(&str, &str, bool) -> Result<(), String> + Send + Sync>,
+    /// A member's conversation to write in, the manager's when no id is given; none for an unknown member.
+    pub chat: Box<dyn Fn(Option<&str>) -> Option<Value> + Send + Sync>,
+    /// Sends a message: the phone's id, the member (none: the manager), the text, whether to start a new
+    /// conversation, and the ids of pictures sent before.
+    pub send: Box<dyn Fn(&str, Option<&str>, &str, bool, &[String]) -> Result<(), String> + Send + Sync>,
+    /// Keeps a picture the phone sent; gives the id a message takes it along by.
+    pub upload: Box<dyn Fn(&str, &[u8]) -> Result<String, String> + Send + Sync>,
     /// A picture of that conversation by its id: its kind and bytes.
     pub picture: Box<dyn Fn(&str) -> Option<(&'static str, Vec<u8>)> + Send + Sync>,
     /// Does what the phone asked for; the second argument says what it is.
@@ -72,7 +75,7 @@ fn reply(request: Request, code: u16, kind: &str, body: Vec<u8>, extra: Option<(
         ("Cache-Control", if kind.starts_with("image/") { "private, max-age=3600" } else { "no-store" }.to_string()),
         ("X-Content-Type-Options", "nosniff".to_string()),
         ("Referrer-Policy", "no-referrer".to_string()),
-        ("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'".to_string()),
+        ("Content-Security-Policy", "default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'".to_string()),
     ];
     for (k, v) in fixed.into_iter().chain(extra) {
         if let Ok(h) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
@@ -139,13 +142,17 @@ fn answer(gate: &Gate, mut request: Request) {
                 None => say(request, 404, json!({ "error": "not-found" })),
             }
         }
-        (method, "/api/status" | "/api/manager" | "/api/unlock" | "/api/act") => {
+        (method, p) if matches!(p, "/api/status" | "/api/manager" | "/api/unlock" | "/api/act" | "/api/upload") || p.starts_with("/api/member/") => {
             let known = cookie(&request).and_then(|k| devices().check(&k, (gate.now)()));
             let Some(phone) = known else { return say(request, 401, json!({ "error": "not-paired" })) };
+            // Whose conversation: none for the manager.
+            let whose: Option<String> = path.strip_prefix("/api/member/").map(str::to_string);
+            let whose = whose.as_deref().filter(|id| !id.is_empty());
+            let talking = path == "/api/manager" || whose.is_some();
             match (method, path.as_str()) {
                 (Method::Get, "/api/status") => say(request, 200, (gate.status)()),
-                (Method::Get, "/api/manager") => {
-                    let mut chat = (gate.chat)();
+                (Method::Get, _) if talking => {
+                    let Some(mut chat) = (gate.chat)(whose) else { return say(request, 404, json!({ "error": "not-found" })) };
                     let locks = devices();
                     chat["unlocked"] = json!(locks.unlocked(&phone.id, (gate.now)()));
                     chat["hasPin"] = json!(locks.has_pin());
@@ -179,13 +186,28 @@ fn answer(gate: &Gate, mut request: Request) {
                         Err(e) => say(request, 409, json!({ "error": e })),
                     }
                 }
-                (Method::Post, "/api/manager") => {
+                (Method::Post, _) if talking => {
                     if !same_origin(&request) {
                         return say(request, 403, json!({ "error": "forbidden" }));
                     }
                     let sent = sent(&mut request);
-                    match (gate.send)(&phone.id, sent["text"].as_str().unwrap_or(""), sent["new"] == true) {
+                    let pictures: Vec<String> = sent["pictures"].as_array().map(|a| a.iter().filter_map(|p| p.as_str().map(str::to_string)).collect()).unwrap_or_default();
+                    match (gate.send)(&phone.id, whose, sent["text"].as_str().unwrap_or(""), sent["new"] == true, &pictures) {
                         Ok(()) => say(request, 200, json!({})),
+                        Err(e) => say(request, 409, json!({ "error": e })),
+                    }
+                }
+                (Method::Post, "/api/upload") => {
+                    if !same_origin(&request) {
+                        return say(request, 403, json!({ "error": "forbidden" }));
+                    }
+                    let mut bytes = vec![];
+                    let read = std::io::Read::read_to_end(&mut std::io::Read::take(request.as_reader(), super::pictures::MAX_BYTES + 1), &mut bytes);
+                    if read.is_err() {
+                        return say(request, 400, json!({ "error": "unreadable" }));
+                    }
+                    match (gate.upload)(&phone.id, &bytes) {
+                        Ok(id) => say(request, 200, json!({ "id": id })),
                         Err(e) => say(request, 409, json!({ "error": e })),
                     }
                 }
@@ -224,6 +246,10 @@ mod tests {
         String::from_utf8_lossy(&out).into_owned()
     }
 
+    fn unpaired_of<'a>(headers: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+        headers.iter().copied().filter(|(k, _)| *k != "Cookie").collect()
+    }
+
     #[test]
     fn the_secret_must_match_exactly() {
         assert!(same_secret(Some("abc"), "abc"));
@@ -243,11 +269,16 @@ mod tests {
             secret: "s".into(),
             devices,
             status: Box::new(|| json!({ "hello": 1 })),
-            chat: Box::new(|| json!({ "manager": "M" })),
-            send: Box::new(move |_, text, _| {
-                got.lock().unwrap().push(text.to_string());
+            chat: Box::new(|id| match id {
+                None => Some(json!({ "who": "M" })),
+                Some("pixel") => Some(json!({ "who": "Pixel" })),
+                Some(_) => None,
+            }),
+            send: Box::new(move |_, to, text, fresh, pictures| {
+                got.lock().unwrap().push(format!("{}:{text}{}{}", to.unwrap_or("manager"), if fresh { ":new" } else { "" }, pictures.iter().map(|p| format!(":{p}")).collect::<String>()));
                 Ok(())
             }),
+            upload: Box::new(|_, bytes| if bytes.starts_with(b"PNG") { Ok("p1".into()) } else { Err("not-a-picture".into()) }),
             picture: Box::new(|id| (id == "abc").then(|| ("image/png", b"PNGDATA".to_vec()))),
             watch: Box::new(|id| (id == "j1").then(|| json!({ "who": "Unity", "turns": [] }))),
             act: Box::new(move |_, what| {
@@ -277,8 +308,21 @@ mod tests {
         assert!(ask(port, "POST", "/api/manager", &elsewhere, message).starts_with("HTTP/1.1 403"), "another site");
         let here = [ours[0], ours[1], ours[2], ("Cookie", cookie.as_str())];
         assert!(ask(port, "POST", "/api/manager", &here, message).starts_with("HTTP/1.1 200"));
-        assert!(ask(port, "GET", "/api/manager", &here, "").contains("manager"));
-        assert_eq!(*taken.lock().unwrap(), ["selam"]);
+        assert!(ask(port, "GET", "/api/manager", &here, "").contains(r#""who":"M""#));
+        // A member is written to directly, in a new conversation when asked, with a picture sent before.
+        assert!(ask(port, "GET", "/api/member/pixel", &here, "").contains("Pixel"));
+        assert!(ask(port, "GET", "/api/member/nobody", &here, "").starts_with("HTTP/1.1 404"));
+        assert!(ask(port, "GET", "/api/member/pixel", &unpaired_of(&here), "").starts_with("HTTP/1.1 401"));
+        assert!(ask(port, "POST", "/api/upload", &elsewhere, "PNG...").starts_with("HTTP/1.1 403"), "another site");
+        assert!(ask(port, "POST", "/api/upload", &unpaired_of(&here), "PNG...").starts_with("HTTP/1.1 401"));
+        assert!(ask(port, "POST", "/api/upload", &here, "<svg/>").starts_with("HTTP/1.1 409"));
+        assert!(ask(port, "POST", "/api/upload", &here, "PNG...").contains(r#""id":"p1""#));
+        assert!(ask(port, "POST", "/api/member/pixel", &elsewhere, message).starts_with("HTTP/1.1 403"), "another site");
+        let to_pixel = r#"{"text":"bak","new":true,"pictures":["p1"]}"#;
+        assert!(ask(port, "POST", "/api/member/pixel", &here, to_pixel).starts_with("HTTP/1.1 200"));
+        assert_eq!(*taken.lock().unwrap(), ["manager:selam", "pixel:bak:new:p1"]);
+        taken.lock().unwrap().clear();
+        taken.lock().unwrap().push("selam".into());
 
         // Nothing is allowed or started without the PIN; holding things back needs none.
         let start = r#"{"kind":"start","id":"j1"}"#;

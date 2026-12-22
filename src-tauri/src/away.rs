@@ -162,7 +162,7 @@ fn tell_manager(app: &AppHandle, dir: &Path) {
     let (app, dir) = (app.clone(), dir.to_path_buf());
     std::thread::spawn(move || {
         let lines: Vec<(String, &Job)> = news.iter().map(|(n, j)| (n.clone(), j)).collect();
-        if chat::deliver(&app, &lead, &chat::clean(&message(&lines, &notes)), false).is_ok() {
+        if chat::deliver(&app, &lead, &chat::clean(&message(&lines, &notes)), false, |_| {}).is_ok() {
             for (_, told) in &news {
                 // Only when nothing new happened to the job meanwhile.
                 if let Some(mut j) = jobs::get(&dir, &told.id).filter(|j| j.state == told.state && j.report == told.report) {

@@ -1,10 +1,10 @@
-// The phone's page: pairs once with the code from the computer, then talks to the manager and shows
-// who is doing what.
+// The phone's page: pairs once with the code from the computer, then talks to the manager or to any
+// member directly and shows who is doing what. It shows only what the computer reports as done.
 "use strict";
 const tr = (navigator.language || "").toLowerCase().startsWith("tr");
 const T = tr
-  ? { pairTitle: "Bu telefonu eşleştir", pairWhy: "Bilgisayarda Crewroom › Ayarlar › Telefondan erişim › Telefon ekle. Oradaki kodu yaz.", pair: "Eşleştir", badCode: "Kod yanlış ya da süresi dolmuş. Bilgisayarda yeni kod al.", offline: "Bilgisayara ulaşılamıyor", updated: "güncel", crew: "Ekip", jobs: "İşler", noJobs: "Açık iş yok.", working: "çalışıyor", waiting: "seni bekliyor", done: "bitirdi", off: "boşta", asked: "Başlat bekliyor", running: "sürüyor", stopping: "duruyor", manager: "Yönetici", limit: "kullanım limitinde", status: "Durum", write: "Yöneticiye yaz…", send: "Gönder", steps: "{n} adım", noManager: "Henüz yönetici yok. Bilgisayarda Crewroom'un ofis ekranından ekle.", empty: "Yöneticiye ne yapılmasını istediğini yaz.", opening: "Yönetici açılıyor, mesaj yazılıyor…", sent: "İletildi, cevap bekleniyor…", newTalk: "Yeni sohbet başlat", newNext: "Sıradaki mesaj yeni bir sohbet açacak. Vazgeçmek için dokun.", allow: "İzin soruyor", atComputer: "bilgisayardan", start: "Başlat", refuse: "Reddet", wantsStart: "{n} için iş bekliyor", carries: "Var olan sohbetine yazılacak", stop: "Durdur", stopAll: "Hepsini durdur", sure: "Emin misin? Tekrar dokun.", note: "Crewroom yöneticiye iş sonuçlarını bildirdi", back: "‹ Geri", nothing: "Henüz konuşma yok.", ended: "bitti", pinTitle: "PIN", pinOk: "Onayla", cancel: "Vazgeç", done_: "bitti", stuck: "takıldı", errors: { "wrong-pin": "PIN yanlış.", "no-pin": "Önce bilgisayarda bir PIN belirle: Ayarlar › Telefondan erişim.", "question-gone": "O soru artık ekranda değil.", "at-computer": "Bu cevap yalnızca bilgisayardan verilir.", "job-not-waiting": "Bu iş artık beklemiyor.", asking: "Ekranda cevap bekleyen bir soru var, mesaj gönderilmedi.", busy: "Önceki mesaj hâlâ gönderiliyor.", "open-elsewhere": "Yönetici sohbeti bilgisayarda başka bir pencerede açık. Orayı kapat ya da yeni sohbet başlat.", "no-tool": "Bilgisayarda yöneticiyi çalıştıracak bir yapay zekâ aracı bulunamadı.", "term-closed": "Yönetici açılır açılmaz kapandı.", "no-manager": "Henüz yönetici yok.", other: "Gönderilemedi: " } }
-  : { pairTitle: "Pair this phone", pairWhy: "On the computer: Crewroom › Settings › Phone access › Add a phone. Type the code shown there.", pair: "Pair", badCode: "That code is wrong or has expired. Get a new one on the computer.", offline: "Cannot reach the computer", updated: "up to date", crew: "Crew", jobs: "Jobs", noJobs: "No open jobs.", working: "working", waiting: "waiting for you", done: "done", off: "idle", asked: "waiting for Start", running: "running", stopping: "stopping", manager: "Manager", limit: "at its usage limit", status: "Status", write: "Write to the manager…", send: "Send", steps: "{n} steps", noManager: "There is no manager yet. Add one on the office screen in Crewroom on the computer.", empty: "Tell the manager what you want done.", opening: "Opening the manager and typing your message…", sent: "Delivered, waiting for the answer…", newTalk: "Start a new conversation", newNext: "Your next message opens a new conversation. Tap to cancel.", allow: "Asks for permission", atComputer: "at the computer", start: "Start", refuse: "Decline", wantsStart: "A job for {n} is waiting", carries: "Written into a conversation they already have", stop: "Stop", stopAll: "Stop all", sure: "Sure? Tap again.", note: "Crewroom told the manager how jobs went", back: "‹ Back", nothing: "No conversation yet.", ended: "ended", pinTitle: "PIN", pinOk: "Confirm", cancel: "Cancel", done_: "done", stuck: "stuck", errors: { "wrong-pin": "Wrong PIN.", "no-pin": "Set a PIN on the computer first: Settings › Phone access.", "question-gone": "That question is no longer on the screen.", "at-computer": "That answer is given at the computer only.", "job-not-waiting": "That job is not waiting any more.", asking: "A question is waiting on its screen, so the message was not sent.", busy: "The message before is still being sent.", "open-elsewhere": "The manager's conversation is open in another window on the computer. Close it there or start a new conversation.", "no-tool": "No AI tool on the computer can run the manager.", "term-closed": "The manager closed as soon as it opened.", "no-manager": "There is no manager yet.", other: "Not sent: " } };
+  ? { pairTitle: "Bu telefonu eşleştir", pairWhy: "Bilgisayarda Crewroom › Ayarlar › Telefondan erişim › Telefon ekle. Oradaki kodu yaz.", pair: "Eşleştir", badCode: "Kod yanlış ya da süresi dolmuş. Bilgisayarda yeni kod al.", offline: "Bilgisayara ulaşılamıyor", updated: "güncel", crew: "Ekip", jobs: "İşler", noJobs: "Açık iş yok.", working: "çalışıyor", waiting: "seni bekliyor", done: "bitirdi", off: "boşta", asked: "Başlat bekliyor", running: "sürüyor", stopping: "duruyor", manager: "Yönetici", limit: "kullanım limitinde", status: "Durum", write: "Yöneticiye yaz…", writeTo: "{n} için yaz…", send: "Gönder", attach: "Resim ekle", remove: "Kaldır", steps: "{n} adım", noManager: "Henüz yönetici yok. Bilgisayarda Crewroom'un ofis ekranından ekle.", empty: "Yöneticiye ne yapılmasını istediğini yaz.", opening: "Bilgisayarda sohbet açılıyor, mesaj yazılıyor…", openingNew: "Bilgisayarda yeni sohbet açılıyor, mesaj yazılıyor…", uploading: "Resimler gönderiliyor…", sent: "Bilgisayarda yazıldı. Sohbette görününce burada da görünecek.", newTalk: "Yeni sohbet başlat", newTalkWith: "{n} ile yeni sohbet başlat", newNext: "Sıradaki mesajın yeni bir sohbet açacak. Eski sohbet bilgisayarda olduğu gibi kalır.", stayHere: "Vazgeç, bu sohbette kal", inTalk: "Sohbet", newOne: "yeni sohbet, henüz mesaj yok", untitled: "adsız sohbet", openHere: "bilgisayarda açık", closedHere: "bilgisayarda kapalı, mesaj yazınca açılır", noTalk: "Henüz sohbet yok. İlk mesajın yeni bir sohbet açar.", pictureCount: "{n} resim", allow: "İzin soruyor", atComputer: "bilgisayardan", start: "Başlat", refuse: "Reddet", wantsStart: "{n} için iş bekliyor", carries: "Var olan sohbetine yazılacak", stop: "Durdur", stopAll: "Hepsini durdur", sure: "Emin misin? Tekrar dokun.", note: "Crewroom yöneticiye iş sonuçlarını bildirdi", back: "‹ Geri", nothing: "Henüz konuşma yok.", ended: "bitti", pinTitle: "PIN", pinOk: "Onayla", cancel: "Vazgeç", done_: "bitti", stuck: "takıldı", errors: { "wrong-pin": "PIN yanlış.", "no-pin": "Önce bilgisayarda bir PIN belirle: Ayarlar › Telefondan erişim.", "question-gone": "O soru artık ekranda değil.", "at-computer": "Bu cevap yalnızca bilgisayardan verilir.", "job-not-waiting": "Bu iş artık beklemiyor.", asking: "Ekranda cevap bekleyen bir soru var, mesaj gönderilmedi.", busy: "Önceki mesaj hâlâ gönderiliyor.", "open-elsewhere": "Bu sohbet bilgisayarda başka bir pencerede açık. Orayı kapat ya da yeni sohbet başlat.", "no-tool": "Bilgisayarda bu sohbeti açacak bir yapay zekâ aracı bulunamadı.", "term-closed": "Sohbet açılır açılmaz kapandı.", "no-manager": "Henüz yönetici yok.", "no-member": "Bu ekip üyesi artık yok.", "not-terminal": "Bu üyenin aracı bilgisayarda terminalde açılamıyor, telefondan yazılamaz.", "picture-gone": "Resim bilgisayara ulaşmadı, tekrar ekle.", "not-a-picture": "Bu dosya bir resim değil.", "too-large": "Resim çok büyük (en fazla 8 MB).", other: "Gönderilemedi: " } }
+  : { pairTitle: "Pair this phone", pairWhy: "On the computer: Crewroom › Settings › Phone access › Add a phone. Type the code shown there.", pair: "Pair", badCode: "That code is wrong or has expired. Get a new one on the computer.", offline: "Cannot reach the computer", updated: "up to date", crew: "Crew", jobs: "Jobs", noJobs: "No open jobs.", working: "working", waiting: "waiting for you", done: "done", off: "idle", asked: "waiting for Start", running: "running", stopping: "stopping", manager: "Manager", limit: "at its usage limit", status: "Status", write: "Write to the manager…", writeTo: "Write to {n}…", send: "Send", attach: "Add a picture", remove: "Remove", steps: "{n} steps", noManager: "There is no manager yet. Add one on the office screen in Crewroom on the computer.", empty: "Tell the manager what you want done.", opening: "Opening the conversation on the computer and typing your message…", openingNew: "Opening a new conversation on the computer and typing your message…", uploading: "Sending the pictures…", sent: "Typed on the computer. It shows here once it is in the conversation.", newTalk: "Start a new conversation", newTalkWith: "Start a new conversation with {n}", newNext: "Your next message opens a new conversation. The old one stays on the computer as it is.", stayHere: "Cancel, stay in this conversation", inTalk: "Conversation", newOne: "new conversation, no messages yet", untitled: "untitled conversation", openHere: "open on the computer", closedHere: "closed on the computer, opens when you write", noTalk: "No conversation yet. Your first message opens a new one.", pictureCount: "{n} picture(s)", allow: "Asks for permission", atComputer: "at the computer", start: "Start", refuse: "Decline", wantsStart: "A job for {n} is waiting", carries: "Written into a conversation they already have", stop: "Stop", stopAll: "Stop all", sure: "Sure? Tap again.", note: "Crewroom told the manager how jobs went", back: "‹ Back", nothing: "No conversation yet.", ended: "ended", pinTitle: "PIN", pinOk: "Confirm", cancel: "Cancel", done_: "done", stuck: "stuck", errors: { "wrong-pin": "Wrong PIN.", "no-pin": "Set a PIN on the computer first: Settings › Phone access.", "question-gone": "That question is no longer on the screen.", "at-computer": "That answer is given at the computer only.", "job-not-waiting": "That job is not waiting any more.", asking: "A question is waiting on its screen, so the message was not sent.", busy: "The message before is still being sent.", "open-elsewhere": "This conversation is open in another window on the computer. Close it there or start a new conversation.", "no-tool": "No AI tool on the computer can open this conversation.", "term-closed": "The conversation closed as soon as it opened.", "no-manager": "There is no manager yet.", "no-member": "This crew member is gone.", "not-terminal": "This member's tool cannot be opened in a terminal on the computer, so it cannot be written to from the phone.", "picture-gone": "The picture did not reach the computer. Add it again.", "not-a-picture": "That file is not a picture.", "too-large": "The picture is too large (8 MB at most).", other: "Not sent: " } };
 
 const $ = (id) => document.getElementById(id);
 const main = $("main");
@@ -17,8 +17,13 @@ let timer;
 let shown = "";
 let newNext = false;
 let failed = "";
-/** The job or member whose conversation is being read, on the status tab. */
+/** The job whose conversation is being read, on the status tab. */
 let watching;
+/** The member being talked to directly, on the status tab. */
+let talking;
+/** Pictures chosen to go with the next message: the file, its preview and, once sent, its id. */
+let picked = [];
+let uploading = false;
 /** Pictures the person has tapped to see larger. */
 const big = new Set();
 
@@ -45,12 +50,14 @@ function row(title, detail, badge, kind) {
   return r;
 }
 
-/** A row that opens what that job or colleague is doing. */
-function opens(r, id) {
+/** A row that opens a job's conversation (to read) or a member's (to write in). */
+function opens(r, id, member) {
   r.classList.add("opens");
   r.dataset.id = id;
   r.addEventListener("click", () => {
-    watching = id;
+    if (member) talking = id;
+    else watching = id;
+    newNext = false;
     pick("status");
   });
   return r;
@@ -82,7 +89,7 @@ function statusView(s) {
   out.push(el("h2", "", T.crew));
   for (const m of s.members) {
     const detail = [m.lead ? T.manager : "", m.limited ? T.limit : "", m.label].filter(Boolean).join(" · ");
-    out.push(opens(row(m.name, detail, T[m.presence] || m.presence, m.presence), m.id));
+    out.push(opens(row(m.name, detail, T[m.presence] || m.presence, m.presence), m.id, true));
   }
   return out;
 }
@@ -110,7 +117,9 @@ function picture(p) {
 function message(turn) {
   if (turn.role === "note") return el("p", "sysnote", T.note);
   const mine = turn.role !== "assistant";
-  const box = el("div", `msg ${mine ? "person" : "assistant"}`, mine ? turn.text : undefined);
+  // Where a picture from the phone was put is for the AI; the picture itself is shown below.
+  const text = mine ? turn.text.replace(/\s*\[(?:Picture from my phone:)[^\]]*\]/g, "").trim() : turn.text;
+  const box = el("div", `msg ${mine ? "person" : "assistant"}`, mine ? text : undefined);
   if (!mine) box.append(formatAnswer(turn.text));
   if (turn.pictures?.length) {
     const pics = el("div", "pics");
@@ -224,38 +233,78 @@ function jobCard(j) {
   return card;
 }
 
+const when = (iso) => {
+  const d = new Date(iso || "");
+  return isNaN(d) ? "" : d.toLocaleString(tr ? "tr" : undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+};
+
+/** Which conversation this is, as the computer says: the person always sees where a message goes. */
+function talkLine(s) {
+  const t = s.talk;
+  if (!t) return el("p", "talk", T.noTalk);
+  const name = t.new ? T.newOne : t.title || T.untitled;
+  return el("p", "talk", [`${T.inTalk}: ${name}`, when(t.started), s.open ? T.openHere : T.closedHere].filter(Boolean).join(" · "));
+}
+
 function chatView(s) {
-  if (!s.manager) return [el("p", "empty", T.noManager)];
   const out = [];
-  if (!s.turns.length && !s.sending) out.push(el("p", "empty", T.empty));
-  out.push(...s.turns.map(message));
+  if (talking) {
+    out.push(
+      button(T.back, "link", () => {
+        talking = undefined;
+        newNext = false;
+        pick("status");
+      }),
+      el("h2", "", s.who || ""),
+    );
+  }
+  if (!s.who) return [...out, el("p", "empty", T.noManager)];
+  const opening = s.sending && s.sending.fresh && !s.sending.error && !s.talk;
+  if (newNext) {
+    // The old conversation is not shown under a new one's heading.
+    const card = el("div", "card fresh");
+    card.append(el("p", "said", T.newNext), button(T.stayHere, "plain", () => {
+      newNext = false;
+      shown = "";
+      void poll();
+    }));
+    out.push(card);
+  } else {
+    if (!opening) out.push(talkLine(s));
+    if (!s.turns.length && !s.sending && s.talk && !talking) out.push(el("p", "empty", T.empty));
+    out.push(...s.turns.map(message));
+  }
   if (s.sending) {
-    out.push(el("div", "msg person pending", s.sending.text));
-    out.push(el("p", s.sending.error ? "error" : "empty", s.sending.error ? why(s.sending.error) : s.sending.typed ? T.sent : T.opening));
+    const mine = el("div", "msg person pending", s.sending.text);
+    if (s.sending.pictures) mine.append(el("div", "steps", T.pictureCount.replace("{n}", s.sending.pictures)));
+    out.push(mine);
+    const said = s.sending.error ? why(s.sending.error) : s.sending.typed ? T.sent : s.sending.fresh ? T.openingNew : T.opening;
+    out.push(el("p", s.sending.error ? "error" : "empty", said));
   }
   out.push(...(s.asks || []).map(askCard), ...(s.waiting || []).map(jobCard));
   if (failed) out.push(el("p", "error", failed));
-  const fresh = el("button", "link", newNext ? T.newNext : T.newTalk);
-  fresh.type = "button";
-  fresh.addEventListener("click", () => {
-    newNext = !newNext;
-    shown = "";
-    void poll();
-  });
-  out.push(fresh);
+  if (!newNext && s.talk) {
+    out.push(button(talking ? T.newTalkWith.replace("{n}", s.who) : T.newTalk, "link", () => {
+      newNext = true;
+      shown = "";
+      void poll();
+    }));
+  }
   return out;
 }
 
 function show(s) {
   // Redrawn only when something changed, so reading is not interrupted.
-  const text = JSON.stringify([tab, s, newNext, failed]);
+  const text = JSON.stringify([tab, talking, s, newNext, failed, picked.length, uploading]);
   if (text === shown) return;
   shown = text;
-  const chat = tab === "manager";
+  const chat = tab === "manager" || !!talking;
   // A conversation stays at its newest end unless the person has scrolled up to read.
   const atEnd = main.scrollHeight - main.scrollTop - main.clientHeight < 80 || !main.querySelector(".msg");
   main.replaceChildren(...(chat ? chatView(s) : watching ? watchView(s) : statusView(s)));
-  composer.hidden = !chat || !s.manager;
+  composer.hidden = !chat || !s.who;
+  input.placeholder = talking ? T.writeTo.replace("{n}", s.who || "") : T.write;
+  drawPicked();
   if ((chat || watching) && atEnd) main.scrollTop = main.scrollHeight;
 }
 
@@ -263,7 +312,7 @@ function pick(name) {
   tab = name;
   shown = "";
   for (const b of tabs.children) b.className = b.dataset.tab === tab ? "on" : "";
-  composer.hidden = true;
+  composer.hidden = attached.hidden = true;
   main.replaceChildren();
   void poll();
 }
@@ -273,6 +322,7 @@ function pairing(wrong) {
   clearTimeout(timer);
   note("", false);
   composer.hidden = tabs.hidden = true;
+  attached.hidden = true;
   closePin();
   const form = el("form");
   form.id = "pairing";
@@ -304,17 +354,18 @@ async function poll() {
   clearTimeout(timer);
   const asked = tab;
   const seen = watching;
+  const to = talking;
   try {
-    const r = await fetch(asked === "manager" ? "/api/manager" : seen ? `/api/talk/${encodeURIComponent(seen)}` : "/api/status");
+    const r = await fetch(chatUrl() || (seen ? `/api/talk/${encodeURIComponent(seen)}` : "/api/status"));
     if (r.status === 401) return pairing(false);
-    if (seen && r.status === 404) {
-      watching = undefined;
+    if ((seen || to) && r.status === 404) {
+      watching = talking = undefined;
       return pick("status");
     }
     if (!r.ok) throw new Error(String(r.status));
     const data = await r.json();
     // The person may have changed tabs while this was on its way.
-    if (asked !== tab || seen !== watching) return;
+    if (asked !== tab || seen !== watching || to !== talking) return;
     tabs.hidden = false;
     show(data);
     note(T.updated, false);
@@ -322,15 +373,23 @@ async function poll() {
     note(T.offline, true);
   }
   clearTimeout(timer);
-  timer = setTimeout(poll, tab === "manager" ? 2000 : 3000);
+  timer = setTimeout(poll, tab === "manager" || talking ? 2000 : 3000);
+}
+
+/** Where the open conversation is read and written, when one is open. */
+function chatUrl() {
+  if (tab === "manager") return "/api/manager";
+  return talking ? `/api/member/${encodeURIComponent(talking)}` : "";
 }
 
 input.placeholder = T.write;
-composer.querySelector("button").textContent = T.send;
+const sendButton = composer.querySelector("button[type=submit]");
+sendButton.textContent = T.send;
 for (const b of tabs.children) {
   b.textContent = b.dataset.tab === "manager" ? T.manager : T.status;
   b.addEventListener("click", () => {
-    watching = undefined;
+    watching = talking = undefined;
+    newNext = false;
     pick(b.dataset.tab);
   });
 }
@@ -338,26 +397,105 @@ input.addEventListener("input", () => {
   input.style.height = "auto";
   input.style.height = `${input.scrollHeight}px`;
 });
+// Pictures from the phone: shown before they go, sent with the next message.
+const attached = $("attached");
+const chooser = $("chooser");
+const attachButton = $("attach");
+attachButton.setAttribute("aria-label", T.attach);
+attachButton.title = T.attach;
+attachButton.addEventListener("click", () => chooser.click());
+chooser.addEventListener("change", () => {
+  for (const file of chooser.files) if (picked.length < 6) picked.push({ file, url: URL.createObjectURL(file) });
+  chooser.value = "";
+  drawPicked();
+});
+
+function drawPicked() {
+  attached.hidden = composer.hidden || !picked.length;
+  attached.replaceChildren(
+    ...picked.map((p) => {
+      const box = el("div", "chosen");
+      const img = el("img");
+      img.src = p.url;
+      img.alt = "";
+      box.append(img, button("×", "remove", () => {
+        URL.revokeObjectURL(p.url);
+        picked = picked.filter((x) => x !== p);
+        drawPicked();
+      }));
+      box.lastChild.setAttribute("aria-label", T.remove);
+      return box;
+    }),
+  );
+}
+
+/** A picture small enough to send: kept as it is when it already is, else redrawn smaller as JPEG. */
+async function prepared(file) {
+  if (file.size <= 3_000_000 && /^image\/(png|jpeg|gif|webp)$/.test(file.type)) return file;
+  const image = await createImageBitmap(file);
+  const scale = Math.min(1, 2048 / Math.max(image.width, image.height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.round(image.width * scale);
+  canvas.height = Math.round(image.height * scale);
+  canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
+  return new Promise((done, fail) => canvas.toBlob((b) => (b ? done(b) : fail(new Error("not-a-picture"))), "image/jpeg", 0.88));
+}
+
+/** Sends the chosen pictures that have not gone yet; gives their ids, or nothing when one failed. */
+async function upload() {
+  for (const p of picked) {
+    if (p.id) continue;
+    let body;
+    try {
+      body = await prepared(p.file);
+    } catch {
+      failed = why("not-a-picture");
+      return undefined;
+    }
+    const r = await fetch("/api/upload", { method: "POST", headers: { "Content-Type": body.type || "application/octet-stream" }, body });
+    if (r.status === 401) {
+      pairing(false);
+      return undefined;
+    }
+    if (!r.ok) {
+      failed = why((await r.json()).error);
+      return undefined;
+    }
+    p.id = (await r.json()).id;
+  }
+  return picked.map((p) => p.id);
+}
+
 composer.addEventListener("submit", async (e) => {
   e.preventDefault();
   const text = input.value.trim();
-  const button = composer.querySelector("button");
-  if (!text || button.disabled) return;
-  button.disabled = true;
+  const url = chatUrl();
+  if ((!text && !picked.length) || sendButton.disabled || !url) return;
+  sendButton.disabled = attachButton.disabled = true;
   failed = "";
   try {
-    const r = await fetch("/api/manager", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, new: newNext }) });
+    uploading = picked.some((p) => !p.id);
+    if (uploading) note(T.uploading, false);
+    const pictures = await upload();
+    uploading = false;
+    if (!pictures) return;
+    const r = await post(url, { text, new: newNext, pictures });
     if (r.status === 401) return pairing(false);
-    // The text stays in the box unless the computer took it.
+    // The text and pictures stay unless the computer took them.
     if (r.ok) {
       input.value = "";
       input.style.height = "auto";
       newNext = false;
+      for (const p of picked) URL.revokeObjectURL(p.url);
+      picked = [];
+      drawPicked();
     } else failed = why((await r.json()).error);
   } catch {
     failed = T.offline;
   } finally {
-    button.disabled = false;
+    uploading = false;
+    sendButton.disabled = attachButton.disabled = false;
+    shown = "";
   }
   await poll();
   main.scrollTop = main.scrollHeight;
