@@ -1,4 +1,6 @@
 import type { MemberView, OfficeState, Presence, Visitor } from "@crewroom/core";
+import { areaAt, edges, blank, BREAK, cell, makeRoom, COMMON, fits, type FloorMap, MAX, OUT, overlaps, placeInArea, roomChar, T, valid, withRooms } from "./floor/map.js";
+import { CELL_H, CELL_W, type Floor, placeDesks, moveDesk, type Spot } from "./floor/plan.js";
 import { type Ctx, INK, obox, px, shade, sprite, text, textWidth } from "./pixel.js";
 import { type Outfit, type Palette, type Theme, type ThemeCustom, themeById } from "./themes.js";
 
@@ -1160,8 +1162,6 @@ export interface Hit { id: string; kind: "member" | "visitor"; x: number; y: num
 export interface Label { text: string; x: number; y: number; maxW: number; sub?: { text: string; color: string } }
 export interface DrawResult { hits: Hit[]; labels: Label[] }
 
-const CELL_W = 64;
-const CELL_H = 74;
 const WALL_H = 34;
 
 const HEAD_H = 26;
@@ -1181,6 +1181,14 @@ interface Zone {
   back: boolean;
   /** The manager's corner: its first desk, with the job board in the place beside it. */
   corner?: boolean;
+  /** Places the person chose for desks here, and where each member's desk ended up, in `members` order. */
+  pins?: Record<string, Spot>;
+  spots?: Spot[];
+  /** On a drawn map: where the doorway is (null: none) and where a guest stands. */
+  door?: [number, number] | null;
+  guest?: [number, number];
+  /** Members of this zone who have no floor to put a desk on. */
+  homeless?: Set<string>;
 }
 
 /** How many desk places a zone takes, and which one the person at `i` sits in. */
@@ -1202,7 +1210,7 @@ const DOOR_W = 16;
 interface Layout { w: number; h: number; officeW: number; cols: number; breakX: number; zones: Zone[]; end: number }
 
 export interface RoomInfo { id: string; name: string; locked?: boolean }
-/** One trip into a closed room, ready to be shown: who went, where, and what they looked for. */
+/** One trip into another room, ready to be shown: who went, where, and what they looked for. */
 export interface Trek {
   at: string; from?: string; room: string; text: string; reading: boolean;
   /** A question put to the colleague `to`. `id` ties its two lines; the second one is `done` and carries the answer. */
@@ -1235,10 +1243,215 @@ function zoneList(members: MemberView[], known: RoomInfo[], live = false): Zone[
   const open = staffFirst(rest.filter((m) => !roomIdOf(m, known)));
   const common = z("common", words.common, words.nobody, lead ? [lead, ...open] : open);
   common.corner = !!lead;
+  if (live) common.pins = floorPlan?.desks;
   return [
     ...known.map((r, i) => z(`room:${r.id}`, r.name.toLocaleUpperCase(lang).slice(0, 18), words.emptyRoom, staffFirst(rest.filter((m) => roomIdOf(m, known) === r.id)), roomTint(i), !!r.locked)),
     common,
   ];
+}
+
+/** How wide the floor for desks is, and the places in the manager's corner no other desk may take. */
+const deskWidth = (officeW: number) => officeW - 12;
+const cornerSpots = (z: Zone): Spot[] => (z.corner ? [{ x: 0, y: 0 }, ...(z.cols > 1 ? [{ x: CELL_W, y: 0 }] : [])] : []);
+
+let floorPlan: Floor | undefined;
+
+/** The floor the person arranged; without one the desks stand in rows. */
+export function setFloor(f: Floor | undefined): void {
+  // While editing, the draft on screen is the truth; what arrives from outside waits for Save or Cancel.
+  if (!editing) floorPlan = clean(f);
+}
+function clean(f: Floor | undefined): Floor | undefined {
+  if (f?.version !== 1 || !f.desks || typeof f.desks !== "object") return;
+  return f.map && !valid(f.map) ? { ...f, map: undefined } : f;
+}
+
+let editing: { saved: Floor | undefined } | undefined;
+/** Whether the borders of the areas are shown as lines that can be pulled. */
+let handles = false;
+export function showHandles(on: boolean): void {
+  handles = on;
+}
+let preview: [[number, number], [number, number]] | undefined;
+export function setPreview(p: typeof preview): void {
+  preview = p;
+}
+/** Starts a draft, drawing the map from what is on screen if the person never drew one. */
+export function editStart(): boolean {
+  if (!drawn) return false;
+  editing = { saved: floorPlan };
+  floorPlan = { ...floorPlan, version: 1, desks: { ...floorPlan?.desks }, map: floorPlan?.map ?? toMap(drawn) };
+  return true;
+}
+export function editFloor(next?: Floor): Floor | undefined {
+  if (next) floorPlan = next;
+  return floorPlan;
+}
+/** Ends the draft. What was saved comes back; a Save arrives the usual way, through `setFloor`. */
+export function editStop(): void {
+  if (editing) floorPlan = editing.saved;
+  editing = undefined;
+}
+
+/** The last real office drawn, for picking things up. */
+let drawn: Layout | undefined;
+let dragging: { key: string; from: Spot; dx: number; dy: number } | undefined;
+
+/** A piece of furniture or wall decor on screen, with how far it may be moved from its own place. */
+interface Placed { key: string; x: number; y: number; w: number; h: number; min: Spot; max: Spot }
+let pieces: Placed[] = [];
+/** Set while the real office is drawn: only there do the person's places apply. */
+let arranging: { w: number; h: number } | undefined;
+const within = (v: number, lo: number, hi: number) => Math.min(Math.max(lo, hi), Math.max(lo, v));
+
+let wallTop = 0;
+
+/** Paints one piece where the person put it, and says how far that is from (x, y). A wall piece stays on the wall. */
+function piece(c: Ctx, key: string, x: number, y: number, w: number, h: number, paint: () => void, onWall = false): [number, number] {
+  if (!arranging) {
+    paint();
+    return [0, 0];
+  }
+  if (floorPlan?.map?.hidden.includes(key)) return [-9999, -9999];
+  // A wall piece belongs to the strip of wall it was hung on.
+  const strip = floorPlan?.map ? wallTop : 0;
+  const min = { x: -x, y: (onWall ? strip : WALL_H - 12) - y };
+  const max = { x: arranging.w - w - x, y: (onWall ? strip + WALL_H : arranging.h) - h - y };
+  const saved = floorPlan?.items?.[key];
+  const held = dragging?.key === key ? dragging : undefined;
+  const dx = within((held ? held.from.x + held.dx : saved?.x) || 0, min.x, max.x);
+  const dy = within((held ? held.from.y + held.dy : saved?.y) || 0, min.y, max.y);
+  pieces.push({ key, x: x + dx, y: y + dy, w, h, min, max });
+  c.save();
+  c.translate(dx, dy);
+  paint();
+  c.restore();
+  return [dx, dy];
+}
+
+const inside = (x: number, y: number, rx: number, ry: number, w: number, h: number) => x >= rx && x < rx + w && y >= ry && y < ry + h;
+
+/** The desk at these scene pixels, unless it is the manager's. */
+function deskUnder(x: number, y: number): { z: Zone; id: string; spot: Spot } | undefined {
+  for (const z of drawn?.zones ?? []) {
+    const i = z.spots?.findIndex((s, i) => !(z.corner && i === 0) && !z.homeless?.has(z.members[i]!.id) && inside(x, y, z.x + s.x, z.y + s.y, CELL_W, 64)) ?? -1;
+    if (i >= 0) return { z, id: z.members[i]!.id, spot: z.spots![i]! };
+  }
+  return;
+}
+const zoneOf = (id: string) => drawn?.zones.find((z) => z.members.some((m) => m.id === id));
+
+export const pieceAt = (x: number, y: number): string | undefined => [...pieces].reverse().find((p) => inside(x, y, p.x, p.y, p.w, p.h))?.key;
+
+/** What can be picked up at these scene pixels: a desk or a piece. */
+export function grab(x: number, y: number): string | undefined {
+  const d = deskUnder(x, y);
+  return d ? `desk:${d.id}` : pieceAt(x, y);
+}
+
+/** The held thing follows the pointer, this far from where it was picked up. */
+export function drag(key: string, dx: number, dy: number): void {
+  const id = key.startsWith("desk:") ? key.slice(5) : undefined;
+  const z = id ? zoneOf(id) : undefined;
+  const from = dragging?.key === key ? dragging.from
+    : id ? z?.spots?.[z.members.findIndex((m) => m.id === id)]
+    : (floorPlan?.items?.[key] ?? { x: 0, y: 0 });
+  if (from) dragging = { key, from, dx, dy };
+}
+
+/** Puts the held thing back where it was. */
+export function cancelDrag(): void {
+  dragging = undefined;
+}
+
+/** A change of seat the last drop asks for: the member was put down in another room, or in the common area. */
+let seatAsked: { id: string; room?: string } | undefined;
+export function takeSeat(): typeof seatAsked {
+  const s = seatAsked;
+  seatAsked = undefined;
+  return s;
+}
+
+/** Lets it go. Returns the floor to keep, or nothing when it cannot stand there. */
+export function drop(): Floor | undefined {
+  const held = dragging;
+  dragging = undefined;
+  if (!held || !drawn) return;
+  const base: Floor = { ...floorPlan, version: 1, desks: { ...floorPlan?.desks } };
+  if (!held.key.startsWith("desk:")) {
+    const p = pieces.find((p) => p.key === held.key);
+    if (!p) return;
+    const at = { x: within(held.from.x + held.dx, p.min.x, p.max.x), y: within(held.from.y + held.dy, p.min.y, p.max.y) };
+    return (floorPlan = { ...base, items: { ...base.items, [held.key]: at } });
+  }
+  const id = held.key.slice(5);
+  const z = zoneOf(id);
+  if (!z?.spots) return;
+  const to = { x: held.from.x + held.dx, y: held.from.y + held.dy };
+  if (!base.map) {
+    // Is the desk put down inside a room, or out of one? Rooms need a drawn map for that.
+    const cx = z.x + to.x + CELL_W / 2, cy = z.y + to.y + CELL_H / 2;
+    const target = drawn.zones.find((o) => o.room && inside(cx, cy, o.x - 2, o.headY, o.cols * CELL_W + 4, o.end + 3 - o.headY));
+    if (!z.room && !target) {
+      const at = Object.fromEntries(z.members.map((m, i) => [m.id, z.spots![i]!]));
+      const lead = z.corner ? z.members[0]?.id : undefined;
+      if (lead) delete at[lead];
+      const next = moveDesk(at, id, to, deskWidth(drawn.officeW), cornerSpots(z));
+      // Desks of people who are elsewhere for now keep their place.
+      return next ? (floorPlan = { ...base, desks: { ...base.desks, ...next } }) : undefined;
+    }
+  }
+  const map = base.map ?? toMap(drawn);
+  return dropOnMap(base, map, id, { x: z.x + held.dx + z.spots[z.members.findIndex((m) => m.id === id)]!.x, y: z.y - WALL_H + held.dy + z.spots[z.members.findIndex((m) => m.id === id)]!.y });
+}
+
+function dropOnMap(base: Floor, map: FloorMap, id: string, to: Spot): Floor | undefined {
+  // Every desk on screen keeps its place, so none moves on its own.
+  const at: Record<string, Spot> = {};
+  for (const z of drawn!.zones) z.members.forEach((m, i) => { if (!z.homeless?.has(m.id)) at[m.id] = { x: z.x + z.spots![i]!.x, y: z.y - WALL_H + z.spots![i]!.y }; });
+  const from = at[id];
+  const snap = (v: number) => Math.max(0, Math.round(v / 8) * 8);
+  const drop = from ? { x: from.x + Math.round((to.x - from.x) / 8) * 8, y: from.y + Math.round((to.y - from.y) / 8) * 8 } : { x: snap(to.x), y: snap(to.y) };
+  const area = areaAt(map, drop.x + CELL_W / 2, drop.y + 40);
+  const was = zoneOf(id)!.key;
+  const room = map.rooms[area];
+  const zoneKey = room ? `room:${room}` : area === COMMON ? "common" : undefined;
+  if (!zoneKey) return;
+  const hit = Object.keys(at).filter((o) => o !== id && overlaps(at[o]!, drop));
+  if (zoneKey !== was && room && (hit.length || !fits(map, area, drop))) {
+    // Put down anywhere in another room is enough: they get a free place there, and a small room grows one.
+    const used = Object.keys(at).filter((o) => o !== id).map((o) => at[o]!);
+    let spot = placeInArea(map, [""], area, [...used])[0];
+    if (!spot) {
+      map = makeRoom(map, area);
+      spot = placeInArea(map, [""], area, [...used])[0];
+    }
+    if (!spot) return;
+    at[id] = spot;
+  } else if (!fits(map, area, drop)) return;
+  else if (hit.length) {
+    // Two desks of the same room change places; anything else keeps them where they are.
+    const other = at[hit[0]!]!;
+    if (hit.length > 1 || zoneKey !== was || !from || Math.abs(other.x - drop.x) >= CELL_W / 2 || Math.abs(other.y - drop.y) >= CELL_H / 2) return;
+    at[hit[0]!] = from;
+    at[id] = other;
+  } else at[id] = drop;
+  if (zoneKey !== was) seatAsked = { id, room };
+  return (floorPlan = { ...base, map: { ...map, desks: { ...map.desks, ...at } } });
+}
+
+/** Turns the desk at these scene pixels: lying, upright facing right, upright facing left. */
+export function turnDesk(x: number, y: number): Floor | undefined {
+  for (const z of drawn?.zones ?? []) {
+    const i = z.spots ? z.spots.findIndex((s) => inside(x, y, z.x + s.x, z.y + s.y, CELL_W, 64)) : -1;
+    const id = z.members[i]?.id;
+    if (!id) continue;
+    const turns = { ...floorPlan?.turns };
+    const next = ((turns[id] ?? 0) + 1) % 3;
+    if (next === 1 || next === 2) turns[id] = next;
+    else delete turns[id];
+    return (floorPlan = { ...floorPlan, version: 1, desks: { ...floorPlan?.desks }, turns });
+  }
 }
 
 function layout(w: number, h: number, zones: Zone[] = []): Layout {
@@ -1254,7 +1467,11 @@ function layout(w: number, h: number, zones: Zone[] = []): Layout {
       zn.cols = cols;
       zn.headY = at;
       zn.y = at + HEAD_H;
-      zn.end = zn.y + (zn.members.length ? Math.ceil(places(zn) / cols) * CELL_H : EMPTY_H);
+      // The manager's desk never moves: it is the first place of its corner.
+      const ids = zn.members.slice(zn.corner ? 1 : 0).map((m) => m.id);
+      const spots = placeDesks(ids, cols, deskWidth(officeW), zn.pins ?? {}, cornerSpots(zn));
+      zn.spots = zn.corner ? [{ x: 0, y: 0 }, ...spots] : spots;
+      zn.end = zn.y + (zn.spots.length ? Math.max(...zn.spots.map((s) => s.y)) + CELL_H : EMPTY_H);
       at = zn.end + 6;
       i++;
       continue;
@@ -1275,6 +1492,7 @@ function layout(w: number, h: number, zones: Zone[] = []): Layout {
     }
     const tall = Math.max(...row.map((r) => (r.members.length ? Math.ceil(r.members.length / r.cols) * CELL_H : ROOM_EMPTY_H)));
     for (const r of row) {
+      r.spots = r.members.map((_, i) => ({ x: (i % r.cols) * CELL_W, y: Math.floor(i / r.cols) * CELL_H }));
       r.back = at > WALL_H + 5;
       r.headY = at;
       r.y = at + HEAD_H;
@@ -1329,10 +1547,10 @@ function signLines(name: string, max: number): string[] {
 }
 
 /** The company's own sign, hung on the wall between the first two windows in the theme's sign colours. */
-function companySign(c: Ctx, L: Layout, windows: number[]): void {
+function companySign(c: Ctx, L: Pick<Layout, "officeW">, windows: number[], ww: number, hang = piece): void {
   if (!companyName || !windows.length) return;
-  const x0 = windows[0]! + 36;
-  const x1 = (windows[1] ?? L.officeW - 50) - 2;
+  const x0 = windows[0]! + ww + 2;
+  const x1 = (windows[ww > 34 ? 2 : 1] ?? L.officeW - 50) - 2;
   const room = x1 - x0;
   if (room < 24) return;
   const lines = signLines(companyName, room - 8);
@@ -1341,18 +1559,63 @@ function companySign(c: Ctx, L: Layout, windows: number[]): void {
   const h = lines.length === 2 ? 19 : 13;
   const x = x0 + Math.floor((room - w) / 2);
   const y = lines.length === 2 ? 4 : 6;
-  // Two short hooks it hangs from.
-  px(c, INK, x + 3, y - 3, 1, 3);
-  px(c, INK, x + w - 4, y - 3, 1, 3);
-  obox(c, x, y, w, h, P.sign, { glint: false });
-  lines.forEach((l, i) => text(c, l, x + 4 + Math.floor((tw - textWidth(l)) / 2), y + 4 + i * 7, P.signText));
+  hang(c, "company", x, y, w, h, () => {
+    // Two short hooks it hangs from.
+    px(c, INK, x + 3, y - 3, 1, 3);
+    px(c, INK, x + w - 4, y - 3, 1, 3);
+    obox(c, x, y, w, h, P.sign, { glint: false });
+    lines.forEach((l, i) => text(c, l, x + 4 + Math.floor((tw - textWidth(l)) / 2), y + 4 + i * 7, P.signText));
+  }, true);
 }
 
-function wall(c: Ctx, L: Layout): void {
+/** Floors and walls the person can pick, over the theme's own look. */
+export const FLOORS: Record<string, { kind: Theme["floor"]; a: string; b: string; seam: string }> = {
+  parquet: { kind: "planks", a: "#c99662", b: "#bd8a57", seam: "#8d613a" },
+  ceramic: { kind: "terracotta", a: "#eae7df", b: "#e2ded4", seam: "#b9b3a6" },
+  carpet: { kind: "carpet", a: "#66769a", b: "#7687ab", seam: "#4d5a78" },
+  checker: { kind: "tiles", a: "#eeeae0", b: "#4c4b58", seam: "#333333" },
+  concrete: { kind: "concrete", a: "#b9b8b3", b: "#a9a8a2", seam: "#8c8b86" },
+};
+export const WALLS: Record<string, { kind: Theme["wall"] | "glass"; color: string }> = {
+  paint: { kind: "plaster", color: "#e8e3d6" },
+  white: { kind: "panels", color: "#f4f4f0" },
+  brick: { kind: "brick", color: "#b26a50" },
+  wood: { kind: "wood", color: "#ab7a4e" },
+  glass: { kind: "glass", color: "#cfe6f5" },
+};
+
+/** Paints with a floor or wall the person picked, or with the theme's. */
+function floorAs(c: Ctx, id: string | undefined, x0: number, x1: number, y0: number, y1: number): void {
+  const f = id ? FLOORS[id] : undefined;
+  if (!f) return floor(c, x0, x1, y0, y1);
+  const keep = P;
+  P = { ...P, floorA: f.a, floorB: f.b, seam: f.seam };
+  floor(c, x0, x1, y0, y1, f.kind);
+  P = keep;
+}
+function wallAs(c: Ctx, id: string | undefined, L: Layout): void {
+  const w = id ? WALLS[id] : undefined;
+  if (!w) return wall(c, L);
+  if (w.kind === "glass") {
+    // A glass front: sky behind thin frames, from the ceiling to the skirting.
+    sky(c, 0, 0, L.w, WALL_H - 2);
+    for (let x = 0; x < L.w; x += 24) px(c, "#5a6a7a", x, 0, 2, WALL_H - 2);
+    px(c, "rgba(255,255,255,0.35)", 0, 8, L.w, 1);
+    px(c, "#5a6a7a", 0, 0, L.w, 2);
+    px(c, INK, 0, WALL_H - 2, L.w, 2);
+    return;
+  }
+  const keep = P;
+  P = { ...P, wall: w.color, wallDark: shade(w.color, -0.09) };
+  wall(c, L, w.kind);
+  P = keep;
+}
+
+function wall(c: Ctx, L: Layout, kind: Theme["wall"] = TH.wall): void {
   const top = WALL_H - 8;
   px(c, P.wall, 0, 0, L.w, WALL_H);
   const d = P.wallDark;
-  switch (TH.wall) {
+  switch (kind) {
     case "stripes":
       for (let x = 0; x < L.w; x += 6) px(c, d, x, 0, 1, top);
       break;
@@ -1363,12 +1626,12 @@ function wall(c: Ctx, L: Layout): void {
       break;
     case "brick":
     case "stone": {
-      const bw = TH.wall === "stone" ? 12 : 8, bh = TH.wall === "stone" ? 7 : 4;
+      const bw = kind === "stone" ? 12 : 8, bh = kind === "stone" ? 7 : 4;
       for (let y = 0, r = 0; y < top; y += bh, r++) {
         px(c, d, 0, y, L.w, 1);
         for (let x = (r % 2) * Math.floor(bw / 2); x < L.w; x += bw) {
           px(c, d, x, y, 1, bh);
-          if (TH.wall === "stone" && rnd(x * 7 + y) > 0.6) px(c, shade(P.wall, 0.08), x + 2, y + 2, bw - 4, bh - 3);
+          if (kind === "stone" && rnd(x * 7 + y) > 0.6) px(c, shade(P.wall, 0.08), x + 2, y + 2, bw - 4, bh - 3);
         }
       }
       break;
@@ -1441,9 +1704,9 @@ function wall(c: Ctx, L: Layout): void {
   }
 }
 
-function floor(c: Ctx, x0: number, x1: number, y0: number, y1: number): void {
+function floor(c: Ctx, x0: number, x1: number, y0: number, y1: number, kind: Theme["floor"] = TH.floor): void {
   const w = x1 - x0;
-  switch (TH.floor) {
+  switch (kind) {
     case "planks":
       for (let y = y0, row = 0; y < y1; y += 7, row++) {
         px(c, row % 2 ? P.floorA : P.floorB, x0, y, w, 7);
@@ -1521,9 +1784,18 @@ function room(c: Ctx, L: Layout, t: number): void {
   px(c, INK, L.breakX - 1, WALL_H, 2, L.h - WALL_H - 46);
   px(c, shade(P.wall, -0.1), L.breakX, WALL_H, 1, L.h - WALL_H - 46);
 
+  wallDecor(c, L, t);
+}
+
+/** What hangs on a stretch of wall whose top is at 0; the caller moves it where the stretch is. */
+function wallDecor(c: Ctx, L: Pick<Layout, "w" | "officeW" | "breakX">, t: number, hang = piece): void {
   const windows: number[] = [];
+  const style = arranging ? floorPlan?.map?.windows : undefined;
+  const ww = style === "wide" ? 62 : style === "glass" ? 78 : 34;
   for (let x = 16; x + 34 < L.officeW - 50; x += 84) {
-    if (!TH.noWindows) windowPane(c, x, 4, 34, 20, t);
+    const hh = style === "glass" ? 26 : 20, wy = style === "glass" ? 1 : 4;
+    // Wide windows leave their second place to the company sign.
+    if (!TH.noWindows && style !== "none" && !(companyName && ww > 34 && windows.length === 1)) hang(c, `window:${windows.length}`, x, wy, ww, hh, () => windowPane(c, x, wy, ww, hh, t), true);
     windows.push(x);
   }
   if (TH.lights) {
@@ -1544,21 +1816,23 @@ function room(c: Ctx, L: Layout, t: number): void {
   }
   if (TH.decor === "banner") windows.forEach((x, i) => { if (i < windows.length - 1 || windows.length === 1) banner(c, x + 46, 4, TH.shirts[i % TH.shirts.length]!); });
   if (TH.torches) windows.forEach((x) => torch(c, x - 8, 6, t));
-  clock(c, L.officeW - 46, 8);
-  if (TH.decor !== "banner") picture(c, L.officeW - 30, 6, t);
-  else banner(c, L.officeW - 30, 4, "#1f3f7a");
-  shelf(c, L.w - 34, 2, 28, 30, 7);
+  hang(c, "clock", L.officeW - 46, 8, 7, 7, () => clock(c, L.officeW - 46, 8), true);
+  hang(c, "picture", L.officeW - 31, 4, 18, 14, () => (TH.decor !== "banner" ? picture(c, L.officeW - 30, 6, t) : banner(c, L.officeW - 30, 4, "#1f3f7a")), true);
+  hang(c, "shelf", L.w - 34, 2, 28, 30, () => shelf(c, L.w - 34, 2, 28, 30, 7), true);
   const [a, b] = TH.sign[lang];
   const room = L.w - L.breakX - 44;
   // Both words when they fit, else the first one.
   const label = b && textWidth(`${a} ${b}`) + 8 <= room ? `${a} ${b}` : a;
   const sw = Math.min(room, textWidth(label) + 8);
-  obox(c, L.breakX + 8, 6, Math.max(sw, 30), 13, P.sign, { glint: false });
-  text(c, label, L.breakX + 12, 10, P.signText);
-  companySign(c, L, windows);
+  hang(c, "sign", L.breakX + 8, 6, Math.max(sw, 30), 13, () => {
+    obox(c, L.breakX + 8, 6, Math.max(sw, 30), 13, P.sign, { glint: false });
+    text(c, label, L.breakX + 12, 10, P.signText);
+  }, true);
+  companySign(c, L, windows, ww, hang);
 }
 
 function barCounter(c: Ctx, x0: number): void {
+  // Drawn against a wall that ends at WALL_H; `breakRoom` moves it where its area starts.
   obox(c, x0, WALL_H - 2, 30, 12, shade(P.table, -0.1));
   switch (TH.bar) {
     case "coffee":
@@ -1577,26 +1851,40 @@ function barCounter(c: Ctx, x0: number): void {
   sprite(c, ["oooo.", "oMMoo", "oBBo.", ".oo.."], x0 + 18, WALL_H - 5, { o: INK, M: P.mug, B: P.mugBand });
 }
 
-function breakRoom(c: Ctx, L: Layout): [number, number][] {
+function breakRoom(c: Ctx, L: Pick<Layout, "w" | "h" | "breakX">, top = WALL_H): [number, number][] {
   const x0 = L.breakX + 6;
-  barCounter(c, x0);
+  piece(c, "bar", x0, top - 16, 30, 26, () => {
+    c.save();
+    c.translate(0, top - WALL_H);
+    barCounter(c, x0);
+    c.restore();
+  });
   const cw = Math.min(66, L.w - x0 - 10);
-  const cy = WALL_H + 30;
+  const cy = top + 30;
   const seats: [number, number][] = [];
   for (let s = x0 + 6; s < x0 + cw - 8 && seats.length < 4; s += 15) seats.push([s, cy - 16]);
-  obox(c, x0 + 2, cy - 12, cw, 10, shade(P.couch, -0.08));
+  const [sofaX, sofaY] = piece(c, "couch", x0, cy - 12, cw + 5, 17, () => obox(c, x0 + 2, cy - 12, cw, 10, shade(P.couch, -0.08)));
   // sleepers sit between the backrest and the seat, so the seat is drawn after them (see draw()).
   couchFront = () => {
+    c.save();
+    c.translate(sofaX, sofaY);
     obox(c, x0 + 2, cy - 4, cw, 9, P.couch);
     for (let s = x0 + 8; s < x0 + cw - 6; s += 15) px(c, P.cushion, s, cy - 3, 11, 1);
     obox(c, x0, cy - 8, 5, 13, shade(P.couch, -0.15));
     obox(c, x0 + cw, cy - 8, 5, 13, shade(P.couch, -0.15));
+    c.restore();
   };
-  obox(c, x0 + 6, cy + 14, Math.min(54, cw - 6), 18, P.rug, { glint: false });
-  px(c, P.rugLine, x0 + 10, cy + 18, Math.min(46, cw - 14), 1);
-  px(c, P.rugLine, x0 + 10, cy + 27, Math.min(46, cw - 14), 1);
-  plant(c, L.w - 18, L.h - 18);
-  plant(c, L.breakX + 4, L.h - 18);
+  piece(c, "rug", x0 + 6, cy + 14, Math.min(54, cw - 6), 18, () => {
+    obox(c, x0 + 6, cy + 14, Math.min(54, cw - 6), 18, P.rug, { glint: false });
+    px(c, P.rugLine, x0 + 10, cy + 18, Math.min(46, cw - 14), 1);
+    px(c, P.rugLine, x0 + 10, cy + 27, Math.min(46, cw - 14), 1);
+  });
+  // The couch's own places move with it.
+  for (const s of seats) {
+    s[0] += sofaX;
+    s[1] += sofaY;
+  }
+  [L.w - 18, L.breakX + 4].forEach((px0, i) => piece(c, `plant:${i}`, px0, L.h - 18, 14, 14, () => plant(c, px0, L.h - 18)));
   for (let y = cy + 40; y < L.h - 30; y += 30) {
     for (let x = x0 + 4; x < L.w - 22; x += 22) seats.push([x, y - 2]);
   }
@@ -1610,12 +1898,12 @@ let lobbyPrev = new Map<string, [number, number]>();
 const leavers: { x: number; y: number; since: number }[] = [];
 const LEAVE_MS = 1100;
 
-function lobby(c: Ctx, L: Layout): [number, number][] {
+function lobby(c: Ctx, L: Pick<Layout, "h" | "officeW">, x0 = 0): [number, number][] {
   const y = L.h - 10;
-  obox(c, 14, y - 2, 32, 9, P.sign, { glint: false });
-  text(c, "HI", 26, y + 1, P.signText);
+  obox(c, x0 + 14, y - 2, 32, 9, P.sign, { glint: false });
+  text(c, "HI", x0 + 26, y + 1, P.signText);
   const spots: [number, number][] = [];
-  for (let x = 54; x < L.officeW - 24 && spots.length < 6; x += 20) spots.push([x, L.h - 26]);
+  for (let x = x0 + 54; x < L.officeW - 24 && spots.length < 6; x += 20) spots.push([x, L.h - 26]);
   return spots;
 }
 
@@ -1723,6 +2011,25 @@ function helper(c: Ctx, x: number, y: number, t: number): void {
   sprite(c, [".ooo.", "osSso", ".ooo.", "oCCCo", "oCCCo", ".o.o."], x, y - b, { o: INK, s: "#f6d5b8", S: "#e8c4a4", C: "#9fd6c9" });
 }
 
+/** A desk standing upright: seen from its end, the person beside it, the screen edge-on across from them. */
+function sideDesk(c: Ctx, x: number, y: number, staff: boolean, look: Look, pres: Presence, turn: 1 | 2, t: number): void {
+  // Drawn facing right; facing left is the same picture mirrored across the cell.
+  const at = (dx: number, w: number) => (turn === 1 ? x + dx : x + CELL_W - dx - w);
+  const top = staff ? P.desk : P.table;
+  obox(c, at(12, 12), y + 24, 12, 5, shade(P.table, -0.3), { glint: false });
+  if (staff) sprite(c, CHAIR, at(12, 14), y + 17, { o: INK, C: P.chair, H: shade(P.chair, 0.35), D: shade(P.chair, -0.25) });
+  const seated = pres === "working" || pres === "done";
+  if (seated) person(c, at(13, 14), y + 17, look, { seated: true, type: pres === "working" ? Math.floor(t / 150) : undefined });
+  if (pres === "waiting") person(c, at(8, 14), y + 9, look, { wave: Math.floor(t / 350) % 2 === 0 });
+  if (staff && pres !== "off") badge(c, at(pres === "waiting" ? 8 : 13, 14), seated ? y + 17 : y + 9);
+  px(c, "rgba(43,30,30,0.25)", at(27, 20), y + 46, 20, 3);
+  obox(c, at(27, 20), y + 9, 20, 30, top);
+  obox(c, at(27, 20), y + 38, 20, 9, staff ? P.deskFront : shade(P.table, -0.2), { glint: false });
+  obox(c, at(40, 5), y + 13, 5, 18, P.bezel, { glint: false });
+  px(c, screenColor(pres), at(39, 2), y + 15, 2, 14);
+  obox(c, at(30, 5), y + 17, 5, 12, P.keyboard, { glint: false });
+}
+
 function deskCell(c: Ctx, x: number, y: number, m: MemberView, look: Look, selected: boolean, t: number, away = false, asked?: "working" | "done"): void {
   // Someone who walked off to another room has left the chair empty until they are back. Someone a colleague
   // came to with a question is at the desk working on it, whatever they were doing before.
@@ -1735,6 +2042,9 @@ function deskCell(c: Ctx, x: number, y: number, m: MemberView, look: Look, selec
     px(c, col, x + CELL_W - 3, y, 2, 64);
   }
   const staff = !!m.profile;
+  const turn = floorPlan?.turns?.[m.id];
+  if (arranging && turn) sideDesk(c, x, y, staff, look, pres, turn, t);
+  else {
   if (staff) {
     if (TH.throne) {
       // A crown of blades behind the chair.
@@ -1768,6 +2078,7 @@ function deskCell(c: Ctx, x: number, y: number, m: MemberView, look: Look, selec
     px(c, INK, x + 9, y + 33, 2, 12);
     px(c, INK, x + 53, y + 33, 2, 12);
     freeDevice(c, x, y, pres, t);
+  }
   }
   if (pres === "working") bubble(c, x + 32, y - 1, "…", t);
   if (pres === "waiting" && !m.limit) bubble(c, x + 32, y - 8, "!", t);
@@ -1855,6 +2166,8 @@ export function drawLoading(c: Ctx, t: number): void {
 /** Scene height needed to show these members' desks at scene width `w`. */
 export function sceneHeight(w: number, members: MemberView[]): number {
   // 46 = the lobby row (visitors and the HI sign) under the last desk's name tags.
+  const m = floorPlan?.map;
+  if (m) return m.rows * T + WALL_H + (editing ? 8 * T : 0);
   return layout(w, 0, zoneList(members, rooms, true)).end + 46;
 }
 
@@ -1872,15 +2185,31 @@ const isLeadMember = (m: MemberView) => !!(m as unknown as { lead?: boolean }).l
 function managerCorner(c: Ctx, z: Zone, signW: number): void {
   const wide = z.cols > 1 ? 2 : 1;
   const x = z.x, y = z.y, w = wide * CELL_W, h = CELL_H - 4;
+  leadRug(c, x, y, w, h);
+  leadSign(c, 6 + signW + 4, z.headY + 2);
+  if (wide > 1) jobBoard(c, x + CELL_W + 14, y + 12);
+}
+
+function leadRug(c: Ctx, x: number, y: number, w: number, h: number): void {
   px(c, mix(P.floorA, LEAD_TINT, 0.5), x, y, w, h);
   px(c, shade(LEAD_TINT, 0.25), x + 2, y + 2, w - 4, 1);
   px(c, shade(LEAD_TINT, 0.25), x + 2, y + h - 3, w - 4, 1);
+}
+function leadSign(c: Ctx, x: number, y: number): void {
   const label = ZONE_WORDS[lang].lead;
-  const sx = 6 + signW + 4;
-  obox(c, sx, z.headY + 2, textWidth(label) + 13, 12, P.sign, { glint: false });
-  px(c, LEAD_TINT, sx + 2, z.headY + 4, 3, 8);
-  text(c, label, sx + 8, z.headY + 6, P.signText);
-  if (wide > 1) jobBoard(c, x + CELL_W + 14, y + 12);
+  obox(c, x, y, textWidth(label) + 13, 12, P.sign, { glint: false });
+  px(c, LEAD_TINT, x + 2, y + 2, 3, 8);
+  text(c, label, x + 8, y + 4, P.signText);
+}
+
+/** The building's front door: two glass leaves in the bottom wall. */
+function entrance(c: Ctx, x: number, bottom: number): void {
+  px(c, INK, x - 2, bottom - 11, 36, 11);
+  for (const dx of [0, 17]) {
+    px(c, "#cfe6f5", x + dx, bottom - 10, 15, 9);
+    px(c, "#ffffff", x + dx + 2, bottom - 8, 4, 2);
+  }
+  for (const dx of [12, 18]) px(c, "#f0c75e", x + dx, bottom - 6, 2, 3);
 }
 
 /** One room: its carpet, four walls with a face to them, an open door at the front and the sign with its name. */
@@ -2131,11 +2460,13 @@ export interface SceneProbe {
   /** Scene width, and the top-left corner of each member's desk place, in scene pixels. */
   w: number;
   desks: Record<string, [number, number]>;
+  /** Furniture and wall pieces: left, top, width and height. */
+  pieces: Record<string, number[]>;
   /** Members drawn asleep in the break room, and members whose chair is empty because they are out on a visit. */
   resting: string[];
   away: string[];
 }
-let probe: SceneProbe = { zones: [], walkers: [], asked: {}, w: 0, desks: {}, resting: [], away: [] };
+let probe: SceneProbe = { zones: [], walkers: [], asked: {}, w: 0, desks: {}, pieces: {}, resting: [], away: [] };
 export function sceneProbe(): SceneProbe {
   return probe;
 }
@@ -2163,17 +2494,19 @@ function walkers(c: Ctx, L: Layout, deskAt: Map<string, [number, number]>, t: nu
     const home: [number, number] = desk ? [desk[0] + 25, desk[1] + 5] : [20, L.h - 26];
     const homeZone = who ? L.zones.find((z) => z.members.includes(who)) : undefined;
     // Just outside the doorway, in the corridor.
-    const door = (z: Zone): [number, number] => [z.x + DOOR_X + 1, z.end - 12];
+    const door = (z: Zone): [number, number] => z.door ?? [z.x + DOOR_X + 1, z.end - 12];
     const n = places(target);
     // With a question they stand behind the desk, beside the colleague. For a look they stand on the rug at
     // the free desk place; in a full room, just inside the door.
     const spot: [number, number] =
       hostDesk ? [hostDesk[0] + 42, hostDesk[1] + 5]
+      : target.guest ? target.guest
       : n === 0 ? [target.x + 25, target.y + 14]
       : n % target.cols !== 0 ? [target.x + (n % target.cols) * CELL_W + 25, target.y + Math.floor(n / target.cols) * CELL_H + 16]
       : [target.x + DOOR_X + 1, target.end - 30];
     const pts: [number, number][] = [home];
-    if (homeZone !== target) {
+    // On a drawn map without a door on the way, they walk straight.
+    if (homeZone !== target && target.door !== null && homeZone?.door !== null) {
       if (homeZone?.room) pts.push(door(homeZone));
       if (target.room) {
         // Along the corridor first, then across to the other door.
@@ -2226,15 +2559,371 @@ function walkers(c: Ctx, L: Layout, deskAt: Map<string, [number, number]>, t: nu
   }
 }
 
+const AREA_ORDER = (a: string, b: string) => a.localeCompare(b);
+
+/** The map of the office as it is on screen, so drawing by hand starts from what the person sees. */
+function toMap(L: Layout): FloorMap {
+  const rooms = L.zones.filter((z) => z.room);
+  const chars = "abcdefghijklmnopqrstuvwxyz";
+  // Whole cells only, so the drawn map is never wider than the window it came from.
+  const map = blank(Math.floor(L.w / T), Math.ceil((L.h - WALL_H) / T), (cx, cy) => {
+    const x = cx * T + T / 2, y = cy * T + T / 2 + WALL_H;
+    if (x >= L.breakX) return BREAK;
+    const i = rooms.findIndex((z) => x >= z.x - 2 && x < z.x + z.cols * CELL_W + 2 && y >= (z.back ? z.headY : WALL_H) && y < z.end + 4);
+    return i >= 0 ? chars[i % 26]! : COMMON;
+  });
+  rooms.forEach((z, i) => {
+    map.rooms[chars[i % 26]!] = z.key.slice(5);
+    // The door is where the automatic room had it: in its front wall.
+    const cx = Math.floor((z.x + DOOR_X + DOOR_W / 2) / T), cy = Math.floor((z.end + 3 - WALL_H) / T);
+    for (let y = cy; y >= 0; y--) {
+      if (cell(map, cx, y) === chars[i % 26] && cell(map, cx, y + 1) !== chars[i % 26]) {
+        map.doors.push(`${cx},${y},S`);
+        break;
+      }
+    }
+  });
+  for (const z of L.zones) {
+    z.members.forEach((m, i) => {
+      const s = z.spots?.[i];
+      if (s) map.desks[m.id] = { x: z.x + s.x, y: z.y + s.y - WALL_H };
+    });
+  }
+  return map;
+}
+
+/** The areas of a drawn map as zones: desks placed on their floor, the manager first on the common floor. */
+function mapLayout(saved: FloorMap, members: MemberView[]): Layout {
+  const m = withRooms(saved, rooms.map((r) => r.id));
+  const zones = zoneList(members, rooms, true);
+  const used: Spot[] = [];
+  const w = m.cols * T, h = m.rows * T + WALL_H;
+  const cells = (ch: string) => m.cells.flatMap((r, y) => [...r].flatMap((c, x) => (c === ch ? [{ x: x * T, y: y * T }] : [])));
+  const common = zones[zones.length - 1]!;
+  const stand = cells(COMMON)[0] ?? { x: 0, y: 0 };
+  for (const z of zones) {
+    const ch = z.room ? Object.keys(m.rooms).find((c) => m.rooms[c] === z.key.slice(5)) : COMMON;
+    let ids = z.members.map((x) => x.id);
+    // A member whose room has no floor stands in the common area.
+    let spots: (Spot | undefined)[] = ids.map(() => undefined);
+    if (ch && cells(ch).length) {
+      if (z.corner) {
+        // The manager goes first, and the place beside the desk is kept for the job board.
+        const [lead] = placeInArea(m, [ids[0]!], ch, used);
+        if (lead) used.push({ x: lead.x + CELL_W, y: lead.y });
+        spots = [lead, ...placeInArea(m, ids.slice(1), ch, used)];
+      } else spots = placeInArea(m, ids, ch, used);
+    }
+    z.homeless = new Set(ids.filter((_, i) => !spots[i]));
+    const at = ch ? (cells(ch)[0] ?? stand) : stand;
+    z.spots = spots.map((s, i) => s ?? { x: at.x + (i % 4) * 16, y: at.y + Math.floor(i / 4) * 16 });
+    z.x = 0;
+    z.y = WALL_H;
+    z.cols = 1;
+    z.headY = WALL_H + at.y - 2;
+    z.end = h;
+    const mine = m.doors.map((d) => d.split(",")).filter(([x, y, s]) => ch && z.room && [cell(m, +x!, +y!), s === "S" ? cell(m, +x!, +y! + 1) : cell(m, +x! + 1, +y!)].includes(ch))[0];
+    // The open floor needs no door; a room without one makes visitors walk straight.
+    z.door = !z.room ? undefined : mine ? [+mine[0]! * T + 1 + (mine[2] === "E" ? T - 8 : 0), WALL_H + +mine[1]! * T + (mine[2] === "S" ? T - 12 : 0)] : null;
+    const free = ch ? placeInArea(m, ["\0guest"], ch, [...used])[0] : undefined;
+    z.guest = free ? [free.x + 25, WALL_H + free.y + 16] : [at.x, WALL_H + at.y];
+  }
+  const brk = cells(BREAK);
+  return { w, h, officeW: w, breakX: brk.length ? Math.min(...brk.map((c) => c.x)) : w, cols: 1, zones: [...zones.filter((z) => z !== common), common], end: h };
+}
+
+/** Floors, walls, doors and signs of a drawn map. */
+function mapScene(c: Ctx, L: Layout, m: FloorMap, sceneW: number, sceneH: number, t: number): boolean {
+  const chars = [...new Set(m.cells.join(""))].filter((x) => x !== OUT).sort(AREA_ORDER);
+  const each = (fn: (ch: string, x: number, y: number, cx: number, cy: number) => void) =>
+    m.cells.forEach((r, cy) => [...r].forEach((ch, cx) => fn(ch, cx * T, cy * T + WALL_H, cx, cy)));
+  px(c, shade(P.trim, -0.6), 0, 0, sceneW, sceneH);
+  for (const ch of chars) {
+    const style = m.styles[ch];
+    c.save();
+    c.beginPath();
+    each((a, x, y) => { if (a === ch) c.rect(x, y, T, T); });
+    c.clip();
+    if (ch === BREAK && !style?.floor) {
+      each((a, x, y) => {
+        if (a !== BREAK) return;
+        for (let j = 0; j < T; j += 8) for (let i = 0; i < T; i += 8) px(c, ((x + i + y + j - WALL_H) / 8) % 2 ? P.breakA : P.breakB, x + i, y + j, 8, 8);
+      });
+    } else {
+      floorAs(c, style?.floor, 0, L.w, WALL_H, L.h);
+      const z = m.rooms[ch] ? L.zones.find((z) => z.key === `room:${m.rooms[ch]}`) : undefined;
+      // A room keeps its colour unless the person chose its floor.
+      if (z && !style?.floor) {
+        c.globalAlpha = 0.45;
+        px(c, z.tint, 0, WALL_H, L.w, L.h - WALL_H);
+        c.globalAlpha = 1;
+      }
+    }
+    c.restore();
+  }
+  // Outer walls: every stretch of floor with nothing above it has a wall standing behind it.
+  const runs: { x: number; y: number; w: number }[] = [];
+  m.cells.forEach((r, cy) => {
+    for (let cx = 0; cx < m.cols; cx++) {
+      if (r[cx] === OUT || cell(m, cx, cy - 1) !== OUT) continue;
+      const last = runs[runs.length - 1];
+      if (last && last.y === cy * T && last.x + last.w === cx * T) last.w += T;
+      else runs.push({ x: cx * T, y: cy * T, w: T });
+    }
+  });
+  const main = [...runs].sort((a, b) => a.y - b.y || b.w - a.w)[0];
+  for (const run of runs) {
+    // Each area along the stretch paints its own wall.
+    for (let x = run.x, end = x; x < run.x + run.w; x = end) {
+      const ch = cell(m, x / T, run.y / T);
+      while (end < run.x + run.w && cell(m, end / T, run.y / T) === ch) end += T;
+      c.save();
+      c.beginPath();
+      c.rect(x, run.y, end - x, WALL_H);
+      c.clip();
+      c.translate(0, run.y);
+      wallAs(c, m.styles[ch]?.wall, { ...L, w: m.cols * T });
+      c.restore();
+      if (x > run.x) px(c, INK, x - 1, run.y, 2, WALL_H);
+    }
+    px(c, INK, run.x, run.y, run.w, 1);
+    px(c, INK, run.x, run.y, 1, WALL_H);
+    px(c, INK, run.x + run.w - 1, run.y, 1, WALL_H);
+  }
+  // Edges: around the building, and between areas.
+  each((ch, x, y, cx, cy) => {
+    if (ch === OUT) return;
+    if (cell(m, cx - 1, cy) === OUT) px(c, INK, x, y, 2, T);
+    if (cell(m, cx + 1, cy) === OUT) px(c, INK, x + T - 2, y, 2, T);
+    if (cell(m, cx, cy + 1) === OUT) px(c, INK, x, y + T - 3, T, 3);
+    for (const [side, other] of [["E", cell(m, cx + 1, cy)], ["S", cell(m, cx, cy + 1)]] as const) {
+      if (other === OUT || other === ch) continue;
+      const vertical = side === "E";
+      const [wx, wy, ww, wh] = vertical ? [x + T - 2, y, 4, T] : [x, y + T - 2, T, 4];
+      const roomed = m.rooms[ch] || m.rooms[other];
+      if (!roomed) {
+        px(c, INK, vertical ? x + T - 1 : wx, vertical ? wy : y + T - 1, vertical ? 1 : ww, vertical ? wh : 1);
+        continue;
+      }
+      const locked = [ch, other].some((a) => L.zones.find((z) => z.key === `room:${m.rooms[a]}`)?.locked);
+      if (m.doors.includes(`${cx},${cy},${side}`)) {
+        px(c, locked ? INK : shade(P.shelf, 0.1), wx, wy, ww, wh);
+        if (locked) {
+          px(c, shade(P.shelf, 0.1), wx + 1, wy + 1, ww - 2, wh - 2);
+          padlock(c, wx + (ww >> 1) - 3, wy + (wh >> 1) - 4);
+        } else {
+          px(c, "#f0c75e", wx, wy, vertical ? ww : 2, vertical ? 2 : wh);
+          px(c, "#f0c75e", vertical ? wx : wx + ww - 2, vertical ? wy + wh - 2 : wy, vertical ? ww : 2, vertical ? 2 : wh);
+        }
+        continue;
+      }
+      px(c, INK, wx, wy, ww, wh);
+      const skin = WALLS[m.styles[m.rooms[ch] ? ch : other]?.wall ?? ""]?.color ?? P.wall;
+      px(c, skin, vertical ? wx + 1 : wx, vertical ? wy : wy + 1, vertical ? 2 : ww, vertical ? wh : 2);
+    }
+  });
+  // Walls across a room have a face, like the back wall, and a doorway with its door standing open.
+  each((ch, x, y, cx, cy) => {
+    const other = cell(m, cx, cy + 1);
+    if (ch === OUT || other === OUT || other === ch || !(m.rooms[ch] || m.rooms[other])) return;
+    const skin = WALLS[m.styles[m.rooms[ch] ? ch : other]?.wall ?? ""]?.color ?? P.wall;
+    const line = y + T;
+    if (!m.doors.includes(`${cx},${cy},S`)) {
+      px(c, INK, x, line - 12, T, 15);
+      px(c, shade(skin, 0.12), x, line - 11, T, 2);
+      px(c, skin, x, line - 9, T, 9);
+      px(c, shade(skin, -0.12), x, line, T, 2);
+      if (cell(m, cx - 1, cy) === OUT) px(c, INK, x, line - 12, 2, 15);
+      if (cell(m, cx + 1, cy) === OUT) px(c, INK, x + T - 2, line - 12, 2, 15);
+      c.globalAlpha = 0.16;
+      px(c, INK, x, line + 3, T, 3);
+      c.globalAlpha = 1;
+      return;
+    }
+    const z = L.zones.find((z) => z.room && [m.rooms[ch], m.rooms[other]].includes(z.key.slice(5)));
+    const tint = z?.tint ?? P.shelf;
+    const locked = [ch, other].some((a) => L.zones.find((z) => z.key === `room:${m.rooms[a]}`)?.locked);
+    // The posts beside the doorway; the right one stays inside this cell, or the next wall would cover it.
+    for (const sx of [x - 2, x + T - 2]) px(c, INK, sx, line - 12, 2, 15);
+    px(c, shade(tint, -0.25), x, line - 2, T, 5);
+    px(c, shade(tint, 0.2), x + 2, line - 1, T - 4, 3);
+    if (locked) {
+      obox(c, x, line - 12, T, 14, shade(P.shelf, 0.1), { glint: false });
+      padlock(c, x + T / 2 - 3, line - 8);
+    } else {
+      obox(c, x - 2, line, 5, 11, shade(P.shelf, 0.1), { glint: false });
+      px(c, "#f0c75e", x + 1, line + 6, 1, 2);
+    }
+  });
+  // The break room's sign hangs on the back wall only when the break room is right under it.
+  const breakBelow = !!main && main.x + main.w > L.breakX + 60 && cell(m, Math.floor((L.breakX + 8) / T), main.y / T) === BREAK;
+  // The decoration hangs on the main stretch of wall; the others only get windows.
+  for (const run of runs) {
+    wallTop = run.y;
+    const hang: typeof piece = (cc, key, x, y, w, h, paint, onWall) => {
+      // What does not fit on this stretch is left off it, and so is a break room sign with no break room below.
+      const under = (at: number) => cell(m, Math.floor((run.x + at) / T), run.y / T);
+      if ((key === "sign" && !breakBelow) || x < 0 || x + w > run.w || (key.startsWith("window:") && under(x) !== under(x + w - 1))) return [0, 0];
+      return piece(cc, key, run.x + x, run.y + y, w, h, () => { cc.save(); cc.translate(run.x, run.y); paint(); cc.restore(); }, onWall);
+    };
+    if (run === main) {
+      const split = L.breakX - run.x;
+      const brk = breakBelow && split > 60 && split < run.w - 40;
+      // Without a break room end, the clock and picture stop short of the bookshelf.
+      wallDecor(c, { w: run.w, officeW: brk ? split : run.w - 40, breakX: brk ? split : Math.max(0, run.w - 150) }, t, hang);
+    } else if (!TH.noWindows && m.windows !== "none") {
+      for (let x = 16, i = 0; x + 34 < run.w; x += 84, i++) hang(c, `window:${run.x},${run.y}:${i}`, x, 4, 34, 20, () => windowPane(c, x, 4, 34, 20, t), true);
+    }
+  }
+  wallTop = 0;
+  return breakBelow;
+}
+
+/** The lowest stretch of open floor wide enough for the front door, with nothing under it. */
+function frontWall(m: FloorMap): { x0: number; x1: number; y: number } | undefined {
+  for (let cy = m.rows - 1; cy >= 0; cy--) {
+    for (let cx = 0, run = 0; cx < m.cols; cx++) {
+      run = cell(m, cx, cy) === COMMON && cell(m, cx, cy + 1) === OUT ? run + 1 : 0;
+      if (run < 4) continue;
+      let end = cx + 1;
+      while (cell(m, end, cy) === COMMON && cell(m, end, cy + 1) === OUT) end++;
+      return { x0: (cx + 1 - run) * T, x1: end * T, y: (cy + 1) * T + WALL_H };
+    }
+  }
+  return undefined;
+}
+
+/** The areas' names, painted over the furniture so nothing hides them. */
+function mapSigns(c: Ctx, L: Layout, m: FloorMap, breakBelow: boolean): void {
+  if (!breakBelow) {
+    const cy = m.cells.findIndex((r) => r.includes(BREAK));
+    if (cy >= 0) {
+      const x = m.cells[cy]!.indexOf(BREAK) * T + 40, y = cy * T + WALL_H + 3, label = TH.sign[lang].filter(Boolean).join(" ");
+      obox(c, x, y, textWidth(label) + 8, 12, P.sign, { glint: false });
+      text(c, label, x + 4, y + 4, P.signText);
+    }
+  }
+  for (const z of L.zones) {
+    const ch = z.room ? Object.keys(m.rooms).find((k) => m.rooms[k] === z.key.slice(5)) : COMMON;
+    if (!ch || !m.cells.join("").includes(ch)) continue;
+    const sx = (m.cells.find((r) => r.includes(ch))!.indexOf(ch)) * T + 4, sy = z.headY + 5;
+    const w = textWidth(z.label) + (z.room ? 13 : 8) + (z.locked ? 9 : 0);
+    obox(c, sx, sy, w, 12, P.sign, { glint: false });
+    if (z.room) px(c, z.tint, sx + 2, sy + 2, 3, 8);
+    text(c, z.label, sx + (z.room ? 8 : 4), sy + 4, P.signText);
+    if (z.locked) padlock(c, sx + w - 10, sy + 2);
+  }
+}
+
+/** Furniture the person added. */
+function extras(c: Ctx, m: FloorMap): void {
+  for (const e of m.extra) {
+    const x = e.x, y = e.y;
+    const paint: Record<string, [number, number, () => void]> = {
+      plant: [14, 14, () => plant(c, x, y)],
+      couch: [45, 17, () => {
+        obox(c, x + 2, y, 40, 10, shade(P.couch, -0.08));
+        obox(c, x + 2, y + 8, 40, 9, P.couch);
+        obox(c, x, y + 4, 5, 13, shade(P.couch, -0.15));
+        obox(c, x + 40, y + 4, 5, 13, shade(P.couch, -0.15));
+      }],
+      rug: [48, 20, () => {
+        obox(c, x, y, 48, 20, P.rug, { glint: false });
+        px(c, P.rugLine, x + 4, y + 5, 40, 1);
+        px(c, P.rugLine, x + 4, y + 14, 40, 1);
+      }],
+      shelf: [28, 30, () => shelf(c, x, y, 28, 30, e.x + e.y)],
+      table: [40, 22, () => {
+        obox(c, x, y, 40, 10, P.table);
+        obox(c, x + 2, y + 9, 36, 5, shade(P.table, -0.2), { glint: false });
+        px(c, INK, x + 4, y + 14, 3, 8);
+        px(c, INK, x + 33, y + 14, 3, 8);
+      }],
+      meeting: [72, 40, () => {
+        const chair = (cx: number, cy: number) => obox(c, cx, cy, 12, 9, shade(P.couch, -0.1), { glint: false });
+        for (const i of [0, 1, 2]) chair(x + 10 + i * 20, y);
+        obox(c, x, y + 8, 72, 20, P.table);
+        obox(c, x + 2, y + 26, 68, 5, shade(P.table, -0.2), { glint: false });
+        px(c, CREAM, x + 18, y + 14, 9, 6);
+        px(c, CREAM, x + 44, y + 17, 9, 6);
+        for (const i of [0, 1, 2]) chair(x + 10 + i * 20, y + 30);
+      }],
+      board: [44, 30, () => {
+        obox(c, x, y, 44, 22, "#f4f4f0", { glint: false });
+        px(c, "#4f7cff", x + 5, y + 5, 18, 2);
+        px(c, "#4f7cff", x + 5, y + 10, 28, 1);
+        px(c, "#e0605a", x + 5, y + 14, 14, 1);
+        px(c, "#3cc49a", x + 30, y + 13, 8, 5);
+        for (const lx of [6, 35]) px(c, INK, x + lx, y + 22, 3, 8);
+      }],
+    };
+    const k = paint[e.kind];
+    if (k) piece(c, `x:${e.id}`, x, y, k[0], k[1], k[2]);
+  }
+}
+
+/** Areas of the drawn map where somebody has no floor for a desk. */
+export function noSpace(): { area: string; label: string }[] {
+  if (!floorPlan?.map || !drawn) return [];
+  return drawn.zones.filter((z) => z.homeless?.size).map((z) => ({ area: z.room ? `room:${z.key.slice(5)}` : COMMON, label: z.label }));
+}
+
+/** The floor with more space for that area; a room that has no floor yet gets its first. */
+export function grown(area: string): Floor | undefined {
+  if (!floorPlan?.map) return;
+  const map = { ...floorPlan.map, rooms: { ...floorPlan.map.rooms } };
+  const ch = area.startsWith("room:") ? roomChar(map, area.slice(5)) : area;
+  return { ...floorPlan, map: makeRoom(map, ch) };
+}
+
+/** Scene width a drawn map needs; 0 when the office draws itself and takes the window's width. */
+export function sceneWidth(): number {
+  const m = floorPlan?.map;
+  return m ? m.cols * T : 0;
+}
+
 /** `live` is the real office: it shows the rooms and the visits. Without it (a theme preview) everyone is on the open floor. */
 export function draw(c: Ctx, w: number, h: number, state: OfficeState | undefined, selected: string | undefined, t: number, live = false): DrawResult {
-  const L = layout(w, h, state ? zoneList(state.members, live ? rooms : [], live) : []);
+  const map = live && state && floorPlan?.map ? withRooms(floorPlan.map, rooms.map((r) => r.id)) : undefined;
+  const L = map ? mapLayout(map, state!.members) : layout(w, h, state ? zoneList(state.members, live ? rooms : [], live) : []);
   const hits: Hit[] = [];
   const labels: Label[] = [];
-  room(c, L, t);
-  if (state) zones(c, L);
-  const seats = breakRoom(c, L);
-  const spots = lobby(c, L);
+  arranging = live ? { w, h } : undefined;
+  if (live) pieces = [];
+  const breakBelow = map ? mapScene(c, L, map, w, h, t) : (room(c, L, t), false);
+  if (state && !map) zones(c, L);
+  if (live) drawn = L;
+  let held: (() => void) | undefined;
+  let seats: [number, number][] = [];
+  let spots: [number, number][] = [];
+  if (map) {
+    const box = (ch: string) => {
+      const at = map.cells.flatMap((r, y) => [...r].flatMap((cc, x) => (cc === ch ? [[x * T, y * T + WALL_H] as const] : [])));
+      if (!at.length) return;
+      return { x0: Math.min(...at.map((a) => a[0])), x1: Math.max(...at.map((a) => a[0])) + T, y0: Math.min(...at.map((a) => a[1])), y1: Math.max(...at.map((a) => a[1])) + T };
+    };
+    const b = box(BREAK), f = box(COMMON) ?? { x0: 0, x1: L.w, y0: WALL_H, y1: L.h };
+    if (b) seats = breakRoom(c, { breakX: b.x0, w: b.x1, h: b.y1 }, b.y0 + 16);
+    else couchFront = () => undefined;
+    const front = frontWall(map);
+    spots = front ? lobby(c, { officeW: front.x1, h: front.y - 8 }, front.x0) : lobby(c, { officeW: f.x1, h: f.y1 }, f.x0);
+    if (front) entrance(c, front.x0 + 14, front.y);
+    const lead = L.zones.find((z) => z.corner);
+    const at = lead && !lead.homeless?.has(lead.members[0]!.id) ? lead.spots![0] : undefined;
+    // The corner is two desks wide only where that is still open floor.
+    const wide = !!at && fits(map, COMMON, { x: at.x + CELL_W, y: at.y });
+    if (at) leadRug(c, at.x + 2, WALL_H + at.y, (wide ? CELL_W * 2 : CELL_W) - 4, CELL_H - 4);
+    extras(c, map);
+    // The manager's board stands beside its desk, under its sign.
+    if (at && wide) {
+      jobBoard(c, at.x + CELL_W + 14, WALL_H + at.y + 14);
+      leadSign(c, at.x + CELL_W + 8, WALL_H + at.y);
+    }
+    mapSigns(c, L, map, breakBelow);
+  } else {
+    seats = breakRoom(c, L);
+    spots = lobby(c, L);
+  }
   // The sign sits where the plant stood, so the plant moves out of the corner once the zones are drawn.
   if (!state) plant(c, 2, WALL_H);
   if (!state) {
@@ -2246,23 +2935,34 @@ export function draw(c: Ctx, w: number, h: number, state: OfficeState | undefine
   let seat = 0;
   const away = live ? awayNow(t) : new Set<string>();
   const asked = live ? askedNow(t) : new Map<string, "working" | "done">();
-  if (live) probe = { zones: L.zones.map((z) => ({ key: z.key, label: z.label, room: z.room, x: z.x, cols: z.cols, members: z.members.map((m) => m.id) })), walkers: [], asked: Object.fromEntries(asked), w, desks: {}, resting: [], away: [...away] };
+  if (live) probe = { zones: L.zones.map((z) => ({ key: z.key, label: z.label, room: z.room, x: z.x, cols: z.cols, members: z.members.map((m) => m.id) })), walkers: [], asked: Object.fromEntries(asked), w, desks: {}, pieces: {}, resting: [], away: [...away] };
   const deskAt = new Map<string, [number, number]>();
   const placed = L.zones.flatMap((z) => z.members.map((m, i) => ({ m, i, z })));
   placed.forEach(({ m, i, z }) => {
     const at = z.cols > 1 ? placeOf(z, i) : i;
     const col = at % z.cols, row = Math.floor(at / z.cols);
-    const x = z.x + col * CELL_W, y = z.y + row * CELL_H;
+    const spot = z.spots?.[i] ?? { x: col * CELL_W, y: row * CELL_H };
+    const x = z.x + spot.x, y = z.y + spot.y;
     const look = lookFor(m.id, !!m.profile);
     deskAt.set(m.id, [x, y]);
     if (live) probe.desks[m.id] = [x, y];
-    deskCell(c, x, y, m, look, m.id === selected, t, away.has(m.id), asked.get(m.id));
+    const desk = (dx: number, dy: number) => deskCell(c, x + dx, y + dy, m, look, m.id === selected, t, away.has(m.id), asked.get(m.id));
+    // A desk in the hand is drawn last, above the others.
+    if (live && dragging?.key === `desk:${m.id}`) held = () => desk(dragging!.dx, dragging!.dy);
+    else if (z.homeless?.has(m.id)) {
+      // No floor for a desk: they stand where their area is, with their name.
+      person(c, x, y, look);
+      plate(c, x + 7, y + 22, m.name, m.activity.presence, !!m.profile);
+      hits.push({ id: m.id, kind: "member", x, y, w: 14, h: 22 });
+      return;
+    } else desk(0, 0);
     hits.push({ id: m.id, kind: "member", x, y, w: CELL_W, h: 64 });
     const tool = m.profile?.tool;
     labels.push({ text: m.role, x: x + 32, y: y + 62, maxW: CELL_W - 4, ...(tool ? { sub: { text: toolName(tool), color: toolColor(tool) } } : {}) });
     if (m.activity.presence === "off") {
       // The couch seat stays theirs while they are out on a visit or up answering a question.
-      const s = seats[seat++];
+      // Without a free place to rest they doze at their own desk.
+      const s = seats[seat++] ?? (map ? ([x + 25, y + 13] as [number, number]) : undefined);
       if (!s || away.has(m.id) || asked.has(m.id)) return;
       if (live) probe.resting.push(m.id);
       const [sx, sy] = s;
@@ -2307,5 +3007,25 @@ export function draw(c: Ctx, w: number, h: number, state: OfficeState | undefine
     person(c, l.x, l.y + Math.round(p * 34), vlook, { bob: Math.floor(t / 130) % 2 });
   }
   if (live) walkers(c, L, deskAt, t, labels);
+  held?.();
+  if (live) drawn = L;
+  if (map && handles) {
+    for (const e of edges(map)) {
+      const across = e.line * T, a = e.from * T, len = (e.to - e.from) * T;
+      const flat = e.axis === "y";
+      let mid = a + len / 2;
+      if (flat && map.doors.includes(`${Math.floor(mid / T)},${e.line - 1},S`)) mid += 24;
+      px(c, "#ffcc33", flat ? a : across - 1, (flat ? across - 1 : a) + WALL_H, flat ? len : 2, flat ? 2 : len);
+      obox(c, (flat ? mid - 7 : across - 3), (flat ? across - 3 : mid - 7) + WALL_H, flat ? 14 : 6, flat ? 6 : 14, "#ffcc33", { glint: false });
+    }
+  }
+  if (live && preview) {
+    const [[ax, ay], [bx, by]] = preview;
+    c.globalAlpha = 0.35;
+    px(c, "#ffcc33", Math.min(ax, bx) * T, Math.min(ay, by) * T + WALL_H, (Math.abs(ax - bx) + 1) * T, (Math.abs(ay - by) + 1) * T);
+    c.globalAlpha = 1;
+  }
+  if (live) probe.pieces = Object.fromEntries(pieces.map((p) => [p.key, [p.x, p.y, p.w, p.h]]));
+  arranging = undefined;
   return { hits, labels };
 }

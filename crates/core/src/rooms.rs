@@ -1,7 +1,6 @@
-//! Rooms: crew members who share their work. Inside a room everyone reaches everyone's conversations;
-//! a member in no room stands in the common area, which is open to all. Another room is closed: going
-//! there is a visit, and every visit is written down so the person sees who went where and what they read.
-//! A locked room has no visits at all: nobody outside it can look in or ask anyone in it.
+//! Rooms: crew members who share their work. An open room's work, like the common area's, can be read by
+//! everyone; a look into another room is written down so the person sees who went where and what they read.
+//! A locked room is closed: nobody outside it can look in or ask anyone in it.
 use crate::redact::{redact, RedactOpts};
 use crate::staff::crew::{now_iso, Crew, CrewMember};
 use crate::staff::staffing::slug;
@@ -19,7 +18,7 @@ pub struct Room {
     pub name: String,
     #[serde(default)]
     pub created_at: String,
-    /// Private to the people in it: no visits and no questions from outside.
+    /// Private to the people in it: nothing is read and nobody is asked from outside.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub locked: bool,
     #[serde(flatten)]
@@ -52,30 +51,30 @@ pub fn private_to_lead(who: Option<&CrewMember>, target: &CrewMember) -> bool {
     target.is_lead() && who.map_or(true, |w| w.id != target.id)
 }
 
-/// Whether `who` reaches `target`'s work without a visit: the common area is open to all, a room only
-/// to its own members. `who` is None for a conversation Crewroom could not place.
+/// Whether `who` may see `target`'s work: everything but the manager's and another locked room's. `who`
+/// is None for a conversation Crewroom could not place.
 pub fn can_reach(crew: &Crew, who: Option<&CrewMember>, target: &CrewMember) -> bool {
     if private_to_lead(who, target) {
         return false;
     }
-    match room_of(crew, target) {
+    match room_of(crew, target).filter(|r| r.locked) {
         None => true,
         Some(room) => who.and_then(|w| room_of(crew, w)).map_or(false, |mine| mine.id == room.id),
     }
 }
 
-/// Everyone `who` reaches without a visit: their room first, then the common area.
+/// Everyone `who` may see the work of: their own room first, then the rest.
 pub fn reach<'a>(crew: &'a Crew, who: Option<&CrewMember>) -> Vec<&'a CrewMember> {
     let mine = who.and_then(|w| room_of(crew, w)).map(|r| r.id.as_str());
-    let mut out: Vec<&CrewMember> = crew.members.iter().filter(|m| mine.is_some() && room_of(crew, m).map(|r| r.id.as_str()) == mine).collect();
-    out.extend(common(crew).into_iter().filter(|m| !private_to_lead(who, m)));
+    let mut out: Vec<&CrewMember> = crew.members.iter().filter(|m| can_reach(crew, who, m)).collect();
+    out.sort_by_key(|m| mine.is_none() || room_of(crew, m).map(|r| r.id.as_str()) != mine);
     out
 }
 
-/// The rooms closed to `who`: every room but their own.
+/// The rooms closed to `who`: every locked room but their own.
 pub fn closed_rooms<'a>(crew: &'a Crew, who: Option<&CrewMember>) -> Vec<&'a Room> {
     let mine = who.and_then(|w| room_of(crew, w)).map(|r| r.id.as_str());
-    crew.rooms.iter().filter(|r| Some(r.id.as_str()) != mine).collect()
+    crew.rooms.iter().filter(|r| r.locked && Some(r.id.as_str()) != mine).collect()
 }
 
 fn clean_name(name: &str) -> Result<String> {
@@ -88,12 +87,18 @@ fn clean_name(name: &str) -> Result<String> {
 
 /// Opens a new, empty room. Returns the crew and the room's id.
 pub fn add_room(crew: &Crew, name: &str, now: Option<&str>) -> Result<(Crew, String)> {
+    add_room_avoiding(crew, name, now, &|_| false)
+}
+
+/// Like [`add_room`], never giving an id that is `taken`: a closed room's notes stay behind under its id,
+/// and a new room must not pick them up.
+pub fn add_room_avoiding(crew: &Crew, name: &str, now: Option<&str>, taken: &dyn Fn(&str) -> bool) -> Result<(Crew, String)> {
     let name = clean_name(name)?;
     let now = now.map(str::to_string).unwrap_or_else(now_iso);
     let base = Some(slug(&name)).filter(|s| !s.is_empty()).unwrap_or_else(|| "room".into());
     let mut id = base.clone();
     let mut i = 2;
-    while crew.rooms.iter().any(|r| r.id == id) {
+    while crew.rooms.iter().any(|r| r.id == id) || taken(&id) {
         id = format!("{base}-{i}");
         i += 1;
     }
@@ -112,7 +117,7 @@ pub fn rename_room(crew: &Crew, id: &str, name: &str, now: Option<&str>) -> Resu
     Ok(next)
 }
 
-/// Locks a room, so nobody outside it can look in or ask anyone in it, or opens it again for visits.
+/// Locks a room, so nobody outside it can look in or ask anyone in it, or opens it again.
 pub fn lock_room(crew: &Crew, id: &str, locked: bool, now: Option<&str>) -> Result<Crew> {
     let mut next = crew.clone();
     let room = next.rooms.iter_mut().find(|r| r.id == id).ok_or_else(|| anyhow!("Unknown room."))?;
@@ -159,7 +164,7 @@ pub fn seat_member(crew: &Crew, member_id: &str, room: Option<&str>, now: Option
     Ok(next)
 }
 
-/// One trip, as it happened. Either a look into a closed room (who went, where, what they looked for and
+/// One trip, as it happened. Either a look into another room (who went, where, what they looked for and
 /// what they read), or a question put to a colleague at their desk (`to`, `ask`), which is written down
 /// twice under one `id`: when the visitor arrives, and when the colleague has answered or could not.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -273,20 +278,31 @@ mod tests {
     }
 
     #[test]
-    fn a_room_is_open_to_its_members_and_the_common_area_to_everyone() {
+    fn only_a_locked_room_is_closed_to_those_outside_it() {
         let c = crew();
         assert_eq!(ids(mates(&c, "3d-atolye")), vec!["printer", "blender"]);
         assert_eq!(ids(common(&c)), vec!["admin"]);
-        assert_eq!(ids(reach(&c, Some(by(&c, "blender")))), vec!["printer", "blender", "admin"]);
-        assert_eq!(ids(reach(&c, Some(by(&c, "admin")))), vec!["admin"]);
-        assert_eq!(ids(reach(&c, None)), vec!["admin"]);
-        assert!(can_reach(&c, Some(by(&c, "blender")), by(&c, "printer")));
-        assert!(can_reach(&c, Some(by(&c, "writer")), by(&c, "admin")));
-        assert!(!can_reach(&c, Some(by(&c, "writer")), by(&c, "printer")));
+        // Room mates come first, then everyone else in an open room or the common area.
+        assert_eq!(ids(reach(&c, Some(by(&c, "writer")))), vec!["writer", "printer", "blender", "admin"]);
+        assert!(can_reach(&c, Some(by(&c, "admin")), by(&c, "printer")));
+        assert!(can_reach(&c, None, by(&c, "printer")));
+        assert!(closed_rooms(&c, None).is_empty());
+
+        let c = lock_room(&c, "3d-atolye", true, Some("t")).unwrap();
+        assert_eq!(ids(reach(&c, Some(by(&c, "writer")))), vec!["writer", "admin"]);
+        assert_eq!(ids(reach(&c, Some(by(&c, "blender")))), vec!["printer", "blender", "admin", "writer"]);
         assert!(!can_reach(&c, Some(by(&c, "admin")), by(&c, "printer")));
         assert!(!can_reach(&c, None, by(&c, "printer")));
+        assert!(can_reach(&c, Some(by(&c, "blender")), by(&c, "printer")));
         assert_eq!(closed_rooms(&c, Some(by(&c, "writer"))).iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["3d-atolye"]);
-        assert_eq!(closed_rooms(&c, None).len(), 2);
+        assert!(closed_rooms(&c, Some(by(&c, "blender"))).is_empty());
+    }
+
+    #[test]
+    fn a_new_room_never_takes_the_id_of_left_over_notes() {
+        let c = crew();
+        let (_, id) = add_room_avoiding(&c, "Ofis", None, &|id| id == "ofis").unwrap();
+        assert_eq!(id, "ofis-2");
     }
 
     #[test]

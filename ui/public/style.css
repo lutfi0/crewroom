@@ -67,6 +67,12 @@ main { flex: 1; display: flex; min-height: 0; }
 /* The scene scrolls without a scrollbar: a reserved scrollbar gutter showed the brown background as a stripe beside the break room. */
 #officeWrap::-webkit-scrollbar { display: none; }
 #office { position: absolute; top: 0; left: 0; width: 100%; height: 100%; image-rendering: pixelated; cursor: pointer; }
+/* The editor's toolbar floats over the office; closed, it is one button in the corner. */
+#editBar { position: sticky; top: 8px; left: 8px; z-index: 2; width: fit-content; margin-left: auto; padding-right: 8px; }
+#editBar.open { width: calc(100% - 16px); margin: 0; background: var(--paper); border: 3px solid var(--line); padding: 8px; }
+#editBar .editrow { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 4px; }
+#editBar select, #editBar input { width: auto; }
+#editBar .editwarn { margin-top: 6px; font-weight: 700; }
 .overlay { position: absolute; inset: 0; display: grid; place-items: center; font-weight: 700; background: var(--veil); }
 .overlay[hidden] { display: none; }
 .loadbox { display: flex; flex-direction: column; align-items: center; gap: 14px; padding: 0 16px; max-width: 100%; }

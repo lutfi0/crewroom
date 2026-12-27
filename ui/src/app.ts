@@ -2,7 +2,9 @@ import type { MemberView, OfficeState, SessionRef } from "@crewroom/core";
 import { demoApi } from "./demo.js";
 import { type DeskRow, type DeskTalk, initDesk, type TermApi } from "./desk.js";
 import { ago, aiName, appName, busyText, day, type Key, lang, setLang, t, time, toolName, where } from "./i18n.js";
-import { currentTheme, draw, drawLoading, type Hit, portrait, roomTint, SCALE, sceneHeight, setAgentInfo, setCompanyName, setJobs, setRooms, setSceneLanguage, setTheme, setVisits, signIcon, toolColor } from "./office.js";
+import type { Floor } from "./floor/plan.js";
+import { createEditor } from "./floor/editor.js";
+import { cancelDrag, currentTheme, drag, draw, drawLoading, drop, editFloor, grab, sceneWidth, takeSeat, turnDesk, setFloor, type Hit, portrait, roomTint, SCALE, sceneHeight, setAgentInfo, setCompanyName, setJobs, setRooms, setSceneLanguage, setTheme, setVisits, signIcon, toolColor } from "./office.js";
 import { shade } from "./pixel.js";
 import { CATEGORIES, THEMES, type ThemeCustom } from "./themes.js";
 
@@ -20,6 +22,7 @@ export interface Settings {
   onboarded: boolean;
   connected: boolean;
   seen: Record<string, string>;
+  roomsNotice?: boolean;
   appearance: "system" | "light" | "dark";
   theme: string;
   themeCustom: ThemeCustom;
@@ -68,6 +71,7 @@ export interface View {
   leftOut: number;
   recent: Recent[];
   rooms?: Room[];
+  floor?: Floor;
   visits?: Visit[];
   /** The manager's jobs, newest last. */
   jobs?: Job[];
@@ -159,6 +163,7 @@ export interface Api {
   removeRoom: Fn<[string]>;
   lockRoom: Fn<[string, boolean]>;
   seatMember: Fn<[string, string?]>;
+  saveFloor: Fn<[Floor | null]>;
   roomNotes: Fn<[string]>;
   setSettings: Fn<[Partial<Settings>]>;
   reset: Fn<[]>;
@@ -237,6 +242,8 @@ const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (ch) => `&#${ch.
 const members = () => view?.office?.members ?? [];
 const memberById = (id?: string) => members().find((m) => m.id === id);
 const roomsNow = () => view?.rooms ?? [];
+/** The locked room a member sits in; their work opens up when they leave the crew. */
+const lockedRoomOf = (m: unknown) => roomsNow().find((r) => r.locked && r.id === (m as { room?: string }).room);
 const roomIdOf = (m: MemberView) => {
   const r = (m as unknown as { room?: string }).room;
   return roomsNow().some((x) => x.id === r) ? r : undefined;
@@ -311,6 +318,7 @@ function explain(e: unknown): string {
   if (msg === "busy") return t("errBusy");
   if (msg === "no-tool") return t("errNoTool");
   if (msg === "lead-private") return t("errLeadPrivate");
+  if (msg === "the worker's room was locked after the job was handed out") return t("errRoomLocked");
   if (msg.startsWith("not-a-folder:")) return t("errNotFolder", { path: msg.slice(13) });
   if (msg.startsWith("too-broad:")) return t("errTooBroad", { path: msg.slice(10) });
   if (msg.startsWith("not-installed:")) return t("errToolMissing", { tool: msg.slice(14) });
@@ -447,14 +455,17 @@ function resize(): void {
     if (width < 1 || height < 1) return;
     // Big windows get bigger pixels; small ones fall back to 2 and scroll if the desks still do not fit.
     scale = 2;
+    const wide = sceneWidth();
     for (const s of [SCALE + 3, SCALE + 2, SCALE + 1, SCALE]) {
-      if (width / s >= 240 && sceneHeight(Math.floor(width / s), all) <= Math.floor(height / s)) {
+      if (width / s >= Math.max(240, wide) && sceneHeight(Math.floor(width / s), all) <= Math.floor(height / s)) {
         scale = s;
         break;
       }
     }
     ps = Math.max(1, Math.round(scale * dpr));
-    const cw = Math.round(width * dpr);
+    const cw = Math.max(Math.round(width * dpr), wide * ps);
+    canvas.style.width = wide * ps > Math.round(width * dpr) ? `${cw / dpr}px` : "";
+    wrap.style.overflowX = canvas.style.width ? "auto" : "";
     const need = sceneHeight(Math.ceil(cw / ps), all) * ps;
     const ch = Math.max(Math.round(height * dpr), need);
     canvas.style.height = `${ch / dpr}px`;
@@ -505,10 +516,112 @@ function frame(time_: number): void {
   setTimeout(() => requestAnimationFrame(frame), 80);
 }
 
-canvas.addEventListener("click", (e) => {
+/** A point of the window in scene pixels. */
+function scenePoint(e: MouseEvent): [number, number] {
   const r = canvas.getBoundingClientRect();
   const k = canvas.width / r.width / ps;
-  const x = (e.clientX - r.left) * k, y = (e.clientY - r.top) * k;
+  return [(e.clientX - r.left) * k, (e.clientY - r.top) * k];
+}
+
+// Press on a desk or a piece and move: it comes along. A press that does not move stays an ordinary click.
+let press: { key: string; x: number; y: number; cx: number; cy: number; moved: boolean } | undefined;
+let justDragged = false;
+canvas.addEventListener("pointerdown", (e) => {
+  justDragged = false;
+  const [x, y] = scenePoint(e);
+  if (e.button === 0 && editor.down(x, y)) {
+    justDragged = true;
+    press = undefined;
+    canvas.setPointerCapture?.(e.pointerId);
+    return;
+  }
+  const key = e.button === 0 && view?.onboarded ? grab(x, y) : undefined;
+  press = key ? { key, x, y, cx: e.clientX, cy: e.clientY, moved: false } : undefined;
+});
+canvas.addEventListener("pointermove", (e) => {
+  const pulling = editor.move(...scenePoint(e));
+  if (pulling) {
+    canvas.style.cursor = pulling;
+    return;
+  }
+  if (!press || (!press.moved && Math.hypot(e.clientX - press.cx, e.clientY - press.cy) < 5)) return;
+  if (!press.moved) canvas.setPointerCapture?.(e.pointerId);
+  press.moved = true;
+  canvas.style.cursor = "grabbing";
+  const [x, y] = scenePoint(e);
+  drag(press.key, x - press.x, y - press.y);
+});
+function release(cancelled: boolean): void {
+  if (!press?.moved) return void (press = undefined);
+  press = undefined;
+  justDragged = true;
+  canvas.style.cursor = "";
+  if (cancelled) return cancelDrag();
+  const before = editFloor();
+  const next = drop();
+  const seat = takeSeat();
+  if (!seat) return keep(next, before);
+  // Put down in another room: the seat changes too, after the same questions as from the member's page.
+  seatIn(seat.id, seat.room, () => keep(next, before), () => {
+    setFloor(before);
+    resize();
+  });
+}
+function keep(floor: Floor | undefined, before?: Floor): void {
+  if (!floor) return;
+  if (editor.active()) return editor.moved(floor, before ?? floor);
+  if (view) view.floor = floor;
+  resize();
+  void act(() => api.saveFloor(floor));
+}
+/** Moves a member to a room or the common area, asking first when a lock is crossed. */
+function seatIn(id: string, roomId: string | undefined, done: () => void, refused: () => void): void {
+  const who = memberById(id);
+  const room = roomsNow().find((r) => r.id === roomId);
+  const seat = () => {
+    done();
+    void act(() => api.seatMember(id, room?.id)).then((r) => r !== undefined && who && toast(room ? t("seated", { name: who.name, room: room.name }) : t("seatedCommon", { name: who.name })));
+  };
+  // Leaving a lock opens the member's work to everyone; going behind one closes it.
+  const lock = who && lockedRoomOf(who);
+  const words = !who || lock?.id === room?.id ? "" : lock ? t("lockedMoveConfirm", { name: who.name, room: lock.name }) : room?.locked ? t("lockedEnterConfirm", { name: who.name, room: room.name }) : "";
+  if (words) void ask(words, t("seatMove")).then((ok) => (ok ? seat() : refused()));
+  else seat();
+}
+canvas.addEventListener("contextmenu", (e) => {
+  e.preventDefault();
+  const before = editFloor();
+  if (view?.onboarded) keep(turnDesk(...scenePoint(e)), before);
+});
+canvas.addEventListener("pointerup", (e) => {
+  editor.up(...scenePoint(e));
+  release(false);
+});
+canvas.addEventListener("pointercancel", () => release(true));
+
+const editor = createEditor({
+  wrap: $("officeWrap"),
+  rooms: () => roomsNow(),
+  addRoom: (name) => act(() => api.addRoom(name)).then((r) => r?.roomId),
+  save: (floor) => {
+    if (view) view.floor = floor ?? undefined;
+    setFloor(floor ?? undefined);
+    resize();
+    void act(() => api.saveFloor(floor));
+  },
+  refresh: () => {
+    resize();
+    // The warnings in the toolbar come from the drawing, so read them once it is done.
+    window.setTimeout(() => editor.refresh(), 200);
+  },
+  ask: (message, ok) => ask(message, ok),
+  seats: () => Object.fromEntries(members().map((m) => [m.id, roomIdOf(m)])),
+  seat: (id, room) => void act(() => api.seatMember(id, room)),
+});
+
+canvas.addEventListener("click", (e) => {
+  if (justDragged) return void (justDragged = false);
+  const [x, y] = scenePoint(e);
   const hit = [...hits].reverse().find((h) => x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h);
   if (hit?.kind === "member") openPerson(hit.id);
   else if (hit?.kind === "visitor") {
@@ -957,6 +1070,10 @@ function homeHtml(): string {
     parts.push(`<div class="stats">${tile(working.length, t("statWorking"), "working")}${tile(waiting.length, t("statWaiting"), "waiting")}${tile(done.length, t("statDone"), "done")}</div>`);
   }
   parts.push(updateHtml(), healthHtml(), leadCardHtml());
+  if (v.settings.roomsNotice) {
+    parts.push(`<div class="card intro"><b>${esc(t("roomsNoticeTitle"))}</b><p class="small">${esc(t("roomsNotice"))}</p>
+      <button class="btn small" data-act="roomsOpen">${esc(t("roomsOpenAll"))}</button> <button class="btn small secondary" data-act="roomsKeep">${esc(t("roomsKeep"))}</button></div>`);
+  }
   if (!introSeen()) {
     parts.push(`<div class="card intro"><b>${esc(t("introTitle"))}</b>
       <ul class="legend">
@@ -1011,6 +1128,8 @@ function homeHtml(): string {
   }
 
   parts.push(roomsHtml(), visitsHtml());
+  parts.push(`<p class="small muted">${esc(t("floorHint"))}</p>`);
+  if (v.floor) parts.push(`<p><button class="link" data-act="floorReset">${esc(t("floorReset"))}</button></p>`);
   const crew = [...members().filter((m) => m.profile), ...members().filter((m) => !m.profile)];
   if (crew.length) parts.push(fold("crew", t("homeCrew"), String(crew.length), `<p class="small muted">${esc(t("crewHint"))}</p><ul class="people">${crew.map((m) => personRow(m, false)).join("")}</ul>`));
   return parts.join("");
@@ -1046,7 +1165,7 @@ function visitWhat(x: Visit): string {
 /** A question is closed by its second line; one left open this long got no answer at all. */
 const ASK_OPEN_MS = 5 * 60_000;
 
-/** The latest trips, newest first: looks into closed rooms, and questions put to a colleague (one row each). */
+/** The latest trips, newest first: looks into other rooms, and questions put to a colleague (one row each). */
 function visitsHtml(): string {
   const all = view?.visits ?? [];
   // A question's two lines make one row: the arrival carries the time, the second line how it ended.
@@ -1740,9 +1859,8 @@ function panelChange(e: Event): void {
     return;
   }
   if (el.dataset.seatOf) {
-    const who = memberById(el.dataset.seatOf);
     const room = roomsNow().find((r) => r.id === el.value);
-    void act(() => api.seatMember(el.dataset.seatOf!, room?.id)).then((r) => r !== undefined && who && toast(room ? t("seated", { name: who.name, room: room.name }) : t("seatedCommon", { name: who.name })));
+    seatIn(el.dataset.seatOf, room?.id, () => undefined, () => render(true));
     return;
   }
   if (el.dataset.toolOf && selected) {
@@ -2000,9 +2118,21 @@ function panelClick(e: MouseEvent): void {
     }
     case "roomRemove": {
       const room = roomsNow().find((r) => r.id === el.dataset.room);
-      if (room) void ask(t("roomCloseConfirm", { name: room.name }), t("roomClose")).then((ok) => ok && act(() => api.removeRoom(room.id)));
+      if (room) void ask(t(room.locked ? "roomCloseLockedConfirm" : "roomCloseConfirm", { name: room.name }), t("roomClose")).then((ok) => ok && act(() => api.removeRoom(room.id)));
       return;
     }
+    case "roomsOpen":
+      void act(async () => {
+        for (const r of roomsNow().filter((r) => r.locked)) await api.lockRoom(r.id, false);
+        await api.setSettings({ roomsNotice: false });
+      });
+      return;
+    case "floorReset":
+      void ask(t("floorResetConfirm"), t("floorResetOk")).then((ok) => ok && act(() => api.saveFloor(null)));
+      return;
+    case "roomsKeep":
+      void act(() => api.setSettings({ roomsNotice: false }));
+      return;
     case "roomLock": {
       const room = roomsNow().find((r) => r.id === el.dataset.room);
       if (room) void act(() => api.lockRoom(room.id, !room.locked)).then((r) => r !== undefined && toast(t(room.locked ? "roomUnlocked" : "roomLockedNow", { name: room.name })));
@@ -2049,16 +2179,25 @@ function panelClick(e: MouseEvent): void {
       editing = false;
       void act(() => api.updateMember(m.id, { name: $<HTMLInputElement>("eName").value, role: $<HTMLInputElement>("eRole").value, summary: $<HTMLTextAreaElement>("eSummary").value }));
       return;
-    case "merge":
+    case "merge": {
       if (!m) return;
-      void act(() => api.mergeMember(m.id, $<HTMLSelectElement>("mergeTarget").value)).then(() => {
-        mode = "home";
-        render(true);
-      });
+      const into = $<HTMLSelectElement>("mergeTarget").value;
+      const doMerge = () =>
+        void act(() => api.mergeMember(m.id, into)).then(() => {
+          mode = "home";
+          render(true);
+        });
+      const target = memberById(into);
+      const lock = lockedRoomOf(m);
+      if (lock && (!target || lockedRoomOf(target)?.id !== lock.id)) void ask(t("lockedMergeConfirm", { name: m.name, room: lock.name }), t("merge")).then((ok) => ok && doMerge());
+      else doMerge();
       return;
+    }
     case "remove":
       if (m) {
-        void ask(t(isLead(m) ? "leadRemoveConfirm" : "removeConfirm", { name: m.name }), t("removePerson")).then((ok) => {
+        const lock = lockedRoomOf(m);
+        const words = lock ? t("lockedRemoveConfirm", { name: m.name, room: lock.name }) : t(isLead(m) ? "leadRemoveConfirm" : "removeConfirm", { name: m.name });
+        void ask(words, t("removePerson")).then((ok) => {
           if (!ok) return;
           void act(() => api.removeMember(m.id)).then(() => {
             mode = "home";
@@ -2135,13 +2274,14 @@ document.addEventListener("keydown", (e) => {
 });
 
 /** Who sits where: when it changes, the floor is laid out again. */
-const seating = (v?: View) => JSON.stringify([(v?.rooms ?? []).map((r) => r.id), (v?.office?.members ?? []).map((m) => `${(m as unknown as { room?: string }).room ?? ""}${(m as unknown as { lead?: boolean }).lead ? "*" : ""}`)]);
+const seating = (v?: View) => JSON.stringify([v?.floor, (v?.rooms ?? []).map((r) => r.id), (v?.office?.members ?? []).map((m) => `${(m as unknown as { room?: string }).room ?? ""}${(m as unknown as { lead?: boolean }).lead ? "*" : ""}`)]);
 
 function apply(v: View): void {
   const before = seating(view);
   view = v;
   setAgentInfo(Object.fromEntries((v.traits ?? []).map((x) => [x.id, x.sign])), v.toolNames ?? {});
   setRooms(v.rooms ?? []);
+  setFloor(v.floor);
   setVisits(
     (v.visits ?? []).map((x) =>
       x.to
@@ -2150,7 +2290,11 @@ function apply(v: View): void {
     ),
   );
   setJobs(v.jobs ?? []);
-  if (seating(v) !== before) resize();
+  if (seating(v) !== before) {
+    resize();
+    // The "no room for a desk" warning follows who sits where.
+    window.setTimeout(() => editor.refresh(), 200);
+  }
   render();
   renderJobs();
   desk.update();

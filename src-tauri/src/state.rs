@@ -52,6 +52,10 @@ pub struct Settings {
     /// Shown on a sign on the office wall. Empty means no sign.
     pub company_name: String,
     pub seen: BTreeMap<String, String>,
+    /// The rooms that existed before unlocked rooms became open to everyone have been locked.
+    pub room_access_opened: bool,
+    /// The person has not yet been told about that.
+    pub rooms_notice: bool,
 }
 
 impl Default for Settings {
@@ -73,8 +77,26 @@ impl Default for Settings {
             vault_path: String::new(),
             company_name: String::new(),
             seen: BTreeMap::new(),
+            room_access_opened: false,
+            rooms_notice: false,
         }
     }
+}
+
+/// Unlocked rooms used to be closed to outsiders. Rooms from that time are locked, once. False when
+/// that could not be saved: the helper that opens unlocked rooms must then not be installed.
+pub fn lock_old_rooms(dir: &Path, crew: &mut Crew, settings: &mut Settings) -> bool {
+    if settings.room_access_opened {
+        return true;
+    }
+    let had = crew.rooms.iter().any(|r| !r.locked);
+    crew.rooms.iter_mut().for_each(|r| r.locked = true);
+    if had && crewroom_core::store::save_crew(dir, crew).is_err() {
+        return false;
+    }
+    settings.room_access_opened = true;
+    settings.rooms_notice = had;
+    true
 }
 
 fn same_kind(a: &Value, b: &Value) -> bool {
@@ -152,6 +174,10 @@ pub fn apply_settings_patch(s: &mut Settings, patch: &Value, runner_names: &[Str
     // A short name for the wall sign: one line of plain text, at most 24 characters.
     if let Some(v) = str_of("companyName") {
         s.company_name = clean_company_name(v);
+    }
+    // Only ever put away from the window.
+    if patch.get("roomsNotice") == Some(&Value::Bool(false)) {
+        s.rooms_notice = false;
     }
     let mut appearance_changed = false;
     if let Some(v) = str_of("appearance").filter(|v| matches!(*v, "system" | "light" | "dark")) {
@@ -469,6 +495,9 @@ pub fn build_view(inner: &Inner, version: &str, home: &str, locale: Option<&str>
     v.insert("ai".into(), json!(ai_order(&inner.settings, &inner.runner_names)));
     v.insert("aiFound".into(), json!(inner.runner_names));
     v.insert("rooms".into(), json!(inner.crew.rooms));
+    if let Some(f) = inner.crew.extra.get("floor") {
+        v.insert("floor".into(), f.clone());
+    }
     v.insert("leftOut".into(), json!(inner.crew.unplaced.len()));
     v.insert("recent".into(), Value::Array(recent(&inner.crew, now)));
     if let Some(b) = &inner.busy {
@@ -566,6 +595,28 @@ pub fn tests_member(id: &str) -> crewroom_core::staff::crew::CrewMember {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rooms_from_before_are_locked_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut crew, id) = crewroom_core::rooms::add_room(&empty_crew(None), "Studio", None).unwrap();
+        let mut s = Settings::default();
+        // A crew file that cannot be saved: nothing is marked done.
+        let blocked = tmp.path().join("file");
+        std::fs::write(&blocked, "x").unwrap();
+        assert!(!lock_old_rooms(&blocked, &mut crew.clone(), &mut s));
+        assert!(!s.room_access_opened && !s.rooms_notice);
+        assert!(lock_old_rooms(tmp.path(), &mut crew, &mut s));
+        assert!(crew.rooms[0].locked && s.room_access_opened && s.rooms_notice);
+        assert!(crewroom_core::store::load_crew(tmp.path()).unwrap().rooms[0].locked);
+        // A room the person opened stays open at the next start.
+        let mut crew = crewroom_core::rooms::lock_room(&crew, &id, false, None).unwrap();
+        assert!(lock_old_rooms(tmp.path(), &mut crew, &mut s) && !crew.rooms[0].locked);
+        // Without rooms there is nothing to tell.
+        let mut new = Settings::default();
+        assert!(lock_old_rooms(tmp.path(), &mut empty_crew(None), &mut new));
+        assert!(new.room_access_opened && !new.rooms_notice);
+    }
     use crewroom_core::office::{Activity, MemberLimit};
     use crewroom_core::staff::crew::{empty_crew, Confidence, CrewMember, SessionRef};
     use crewroom_core::staff::crew::MemberProfile;

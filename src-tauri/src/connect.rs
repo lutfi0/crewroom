@@ -160,7 +160,7 @@ pub fn connect(data_dir: &Path) -> Result<Vec<(String, bool)>, String> {
     Ok(out)
 }
 
-/// The four read-only tools the helper offers; none of them writes anything.
+/// The tools that only look or report; all they write is the record of a visit or a job's report.
 pub const HELPER_TOOLS: [&str; 5] = ["crew_members", "crew_context", "crew_search", "crew_read", "crew_report"];
 
 /// Claude Code: adds (or removes) the rule `mcp__crewroom` to `permissions.allow`, which lets that server's

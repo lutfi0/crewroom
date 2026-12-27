@@ -97,9 +97,10 @@ rules every time.
 - **Keeps going when a tool runs out of quota.** A job can be handed over to another AI tool with a
   short note on where it stopped.
 - **Rooms.** Seat people who work together in a room: their AIs can search each other's
-  conversations. Another room is closed; an AI that needs something from it goes there, or asks a
+  conversations. Other rooms are open too: an AI that needs something from one reads it, or asks a
   colleague at their desk, and you watch the trip. **Lock** a room to keep it to its own people: no
-  AI outside it can look in or ask anyone in it.
+  AI outside it can look in or ask anyone in it. (Rooms you had before this changed come locked.)
+- **Arrange the office.** Drag desks and furniture where you want them, right-click a desk to turn it, drag it into a room to seat its owner there. **Edit office** draws the building itself: any shape, rooms and doors, floors, walls and windows, and more furniture.
 - **A manager.** Add one manager above the crew and tell it what needs doing; it hands each task to
   the right person. It sits in its own corner of the office, next to a board of the jobs it handed
   out. The job opens as a conversation on your desk, in that colleague's own AI tool, or

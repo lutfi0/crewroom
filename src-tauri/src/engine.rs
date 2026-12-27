@@ -30,7 +30,7 @@ pub fn view_now(app: &AppHandle) -> Value {
     let s = st(app);
     let g = s.lock();
     let mut v = build_view(&g, &s.version, &s.home.to_string_lossy(), s.locale.as_deref(), now_ms());
-    // Trips into closed rooms, as the AI tools' own Crewroom connection wrote them down.
+    // Trips into other rooms, as the AI tools' own Crewroom connection wrote them down.
     v["visits"] = serde_json::json!(crewroom_core::rooms::recent_visits(&s.dir, 40));
     // The manager's jobs, newest last.
     let jobs = crewroom_core::jobs::all_jobs(&s.dir);

@@ -541,6 +541,11 @@ fn ensure_room_notes(dir: &Path, room: &crate::rooms::Room) -> Result<()> {
     save(&file, &format!("---\nroom: {}\nkind: room-notes\n---\n\n# {} \u{b7} room notes\n\n{ROOM_NOTES_HINT}\n\n## Shared decisions\n\n## Conventions\n", yaml(&room.name), room.name))
 }
 
+/// Whether notes are left over under this room id.
+pub fn room_notes_exist(data_dir: &Path, room_id: &str) -> bool {
+    safe_id(room_id) && archive_dir(data_dir).join("notes").join("rooms").join(format!("{room_id}.md")).exists()
+}
+
 /// The room's notes file, created from the template when it is not there yet.
 pub fn room_notes_file(data_dir: &Path, room: &crate::rooms::Room) -> Result<PathBuf> {
     let dir = archive_dir(data_dir);

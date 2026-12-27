@@ -774,6 +774,10 @@ pub(crate) fn start_job(app: &AppHandle, id: &str, cols: u16, rows: u16, unatten
         push(app);
         e
     };
+    // The room may have been locked since the job was handed out.
+    if crewroom_core::rooms::locked_out(&crew, crew.members.iter().find(|m| m.id == j.from), to).is_some() {
+        return Err(failed("the worker's room was locked after the job was handed out".into()));
+    }
     if let Some(session) = j.session.clone() {
         let was_open = crate::term::is_open(&session);
         let mut opened = if was_open { json!({}) } else { open_talk(app, &session, cols, rows).map_err(&failed)? };
@@ -1730,7 +1734,8 @@ pub async fn crew_reset(app: AppHandle) -> CmdResult {
 pub async fn room_add(app: AppHandle, name: String) -> CmdResult {
     run(app, move |app| {
         let crew = st(app).lock().crew.clone();
-        let (next, id) = crewroom_core::rooms::add_room(&crew, &name, None).map_err(es)?;
+        let dir = st(app).dir.clone();
+        let (next, id) = crewroom_core::rooms::add_room_avoiding(&crew, &name, None, &|id| crewroom_core::archive::room_notes_exist(&dir, id)).map_err(es)?;
         set_crew(app, next)?;
         Ok(json!({ "roomId": id }))
     })
@@ -1764,6 +1769,22 @@ pub async fn room_remove(app: AppHandle, id: String) -> CmdResult {
     run(app, move |app| {
         let crew = st(app).lock().crew.clone();
         set_crew(app, crewroom_core::rooms::remove_room(&crew, &id, None).map_err(es)?)?;
+        Ok(Value::Null)
+    })
+    .await
+}
+
+/// Keeps where the person put the desks; the window reads and checks it. `floor` missing forgets it.
+#[tauri::command]
+pub async fn floor_save(app: AppHandle, floor: Option<Value>) -> CmdResult {
+    run(app, move |app| {
+        let mut crew = st(app).lock().crew.clone();
+        match floor {
+            Some(f) if f.to_string().len() > 100_000 => return Err("the floor plan is too large".into()),
+            Some(f) => crew.extra.insert("floor".into(), f),
+            None => crew.extra.remove("floor"),
+        };
+        set_crew(app, crew)?;
         Ok(Value::Null)
     })
     .await

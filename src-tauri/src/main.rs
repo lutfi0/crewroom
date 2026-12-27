@@ -49,7 +49,7 @@ fn build_state(app: &tauri::AppHandle) -> AppState {
     // A crew file this version cannot fully read is copied aside before anything can save over it.
     let mut crew_skipped = 0;
     let mut crew_error = None;
-    let crew = match crewroom_core::store::load_crew_checked(&dir) {
+    let mut crew = match crewroom_core::store::load_crew_checked(&dir) {
         Ok((c, skipped)) => {
             if skipped > 0 {
                 crewroom_core::store::keep_newer_copy(&dir);
@@ -64,10 +64,15 @@ fn build_state(app: &tauri::AppHandle) -> AppState {
             crewroom_core::staff::crew::empty_crew(None)
         }
     };
+    let had_opened = settings.room_access_opened;
+    let rooms_safe = crew_error.is_some() || state::lock_old_rooms(&dir, &mut crew, &mut settings);
+    if settings.room_access_opened != had_opened {
+        let _ = state::save_settings(&dir, &settings_file, &settings);
+    }
     // A connected install keeps the copy of the MCP server in the data folder as new as the app,
     // so a tool never keeps running an old one after an update.
     if settings.connected {
-        if let Some(src) = connect::find_mcp_binary() {
+        if let Some(src) = connect::find_mcp_binary().filter(|_| rooms_safe) {
             let _ = connect::install_mcp_binary(&dir, &src);
         }
         // Installs that connected before the helper was allowed to run without asking get that too.
@@ -212,6 +217,7 @@ fn main() {
             commands::room_remove,
             commands::room_lock,
             commands::member_seat,
+            commands::floor_save,
             commands::room_notes,
             commands::member_set_persona,
             commands::member_rules_save,

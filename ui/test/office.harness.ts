@@ -3,6 +3,9 @@
 // room's name, pressing the buttons, clicking a desk, picking a room from the list. What the AI tools'
 // helper would write to the visit log is handed to the window the way the app hands it over. Each
 // scenario is one page load (`?s=name`); `run.mjs` loads them all in a headless browser.
+import { editFloor } from "../src/office.js";
+import { edges } from "../src/floor/map.js";
+import { placeDesks } from "../src/floor/plan.js";
 import type { Api, View, Visit } from "../src/app.js";
 import { demoApi } from "../src/demo.js";
 import { t } from "../src/i18n.js";
@@ -22,6 +25,8 @@ interface World {
   note(line: string): void;
   click(sel: string): boolean;
   clickDesk(id: string): void;
+  /** Picks a desk up and lets it go this many scene pixels away. */
+  dragDesk(id: string, dx: number, dy: number): void;
   type(id: string, text: string): void;
   pick(sel: string, value: string): void;
   panel(): string;
@@ -43,6 +48,168 @@ const WRITING = { id: "writing", name: "Writing", who: ["drew"] };
 const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
 
 const scenarios: Record<string, Scenario> = {
+  editEdges: {
+    what: "Pulling a border of an area makes it smaller or bigger, and Undo puts it back",
+    async run(w) {
+      if (!(await w.until("the office is drawn", () => w.probe().desks["sam"]))) return;
+      const canvas = document.getElementById("office") as HTMLCanvasElement;
+      const at = (x: number, y: number) => {
+        const r = canvas.getBoundingClientRect();
+        const k = (Math.ceil(canvas.width / w.probe().w) * r.width) / canvas.width;
+        return { bubbles: true, cancelable: true, button: 0, pointerId: 1, clientX: r.left + x * k, clientY: r.top + y * k };
+      };
+      const pull = async (x0: number, y0: number, x1: number, y1: number) => {
+        canvas.dispatchEvent(new PointerEvent("pointerdown", at(x0, y0)));
+        canvas.dispatchEvent(new PointerEvent("pointermove", at(x1, y1)));
+        canvas.dispatchEvent(new PointerEvent("pointerup", at(x1, y1)));
+        await sleep(600);
+      };
+      w.click('[data-edit="start"]');
+      await sleep(800);
+      const cells = () => editFloor()!.map!.cells.join("/");
+      const count = (ch: string) => [...cells()].filter((c) => c === ch).length;
+      const was = cells(), common = count("-"), brk = count("*");
+      // The break room's left border: pull it right, so the break room gets smaller.
+      const edge = edges(editFloor()!.map!).find((e) => e.axis === "x" && e.before === "-" && e.after === "*")!;
+      const x = edge.line * 16, y = 34 + edge.from * 16 + 40;
+      await pull(x, y, x + 48, y);
+      w.check(count("*") < brk && count("-") > common, "the break room did not get smaller");
+      // The bottom of the building: pull it up.
+      const low = edges(editFloor()!.map!).find((e) => e.axis === "y" && e.before === "-" && e.after === ".")!;
+      const before = count("-");
+      await pull(low.from * 16 + 40, 34 + low.line * 16, low.from * 16 + 40, 34 + low.line * 16 - 64);
+      w.check(count("-") < before, "the open floor did not get smaller");
+      w.click('[data-edit="undo"]');
+      w.click('[data-edit="undo"]');
+      await sleep(400);
+      w.check(cells() === was, "Undo did not put the borders back");
+    },
+  },
+  editKeeps: {
+    what: "With a room and saved desk places, starting to edit moves nothing, and Cancel undoes a seat change",
+    async run(w) {
+      if (!(await w.until("the office is drawn", () => w.probe().desks["sam"]))) return;
+      w.dragDesk("sam", 0, 232);
+      await sleep(400);
+      w.click('details[data-fold="rooms"] summary');
+      w.type("roomName", "Studio");
+      w.click('[data-act="roomAdd"]');
+      await w.until("the room is drawn", () => w.zone("room:studio"));
+      await sleep(600);
+      const before = JSON.stringify(w.probe().desks);
+      w.click('[data-edit="start"]');
+      await sleep(800);
+      w.check(JSON.stringify(w.probe().desks) === before, `desks moved when editing began: ${before} became ${JSON.stringify(w.probe().desks)}`);
+      const [x, y] = w.probe().desks["sam"]!;
+      w.dragDesk("sam", 8 - x, 34 + 32 - y);
+      await w.until("Sam is seated in the room", () => w.calls.includes("seat:sam:studio"));
+      await sleep(400);
+      w.click('[data-edit="cancel"]');
+      await w.until("Cancel takes Sam out again", () => w.calls.includes("seat:sam:"));
+    },
+  },
+  editOffice: {
+    what: "Editing starts from what is on screen, draws rooms and shapes, saves them, and a desk dragged into a room seats its owner",
+    async run(w) {
+      if (!(await w.until("the office is drawn", () => w.probe().desks["sam"]))) return;
+      const canvas = document.getElementById("office") as HTMLCanvasElement;
+      const at = (x: number, y: number) => {
+        const r = canvas.getBoundingClientRect();
+        const k = (Math.ceil(canvas.width / w.probe().w) * r.width) / canvas.width;
+        return { bubbles: true, cancelable: true, button: 0, pointerId: 1, clientX: r.left + x * k, clientY: r.top + y * k };
+      };
+      const stroke = async (x0: number, y0: number, x1: number, y1: number) => {
+        canvas.dispatchEvent(new PointerEvent("pointerdown", at(x0, y0)));
+        canvas.dispatchEvent(new PointerEvent("pointermove", at(x1, y1)));
+        canvas.dispatchEvent(new PointerEvent("pointerup", at(x1, y1)));
+        await sleep(600);
+      };
+      const before = JSON.stringify(w.probe().desks);
+      w.check(w.click('[data-edit="start"]'), "there is no button to edit the office");
+      await sleep(800);
+      w.check(JSON.stringify(w.probe().desks) === before, `desks moved when editing began: ${before} became ${JSON.stringify(w.probe().desks)}`);
+      // A room drawn under the last row.
+      w.click('[data-edit="tool:paint"]');
+      w.type("editRoomName", "Studio");
+      w.click('[data-edit="room"]');
+      await w.until("the room can be picked", () => (document.getElementById("editArea") as HTMLSelectElement | null)?.value === "room:studio");
+      const low = Math.max(...Object.values(w.probe().desks).map((d) => d[1])) + 80;
+      const top = Math.ceil((low - 34) / 16) * 16 + 34;
+      await stroke(2, top + 2, 190, top + 110);
+      w.check(!!w.zone("room:studio"), "the drawn room is not there");
+      w.click('[data-edit="tool:door"]');
+      await stroke(40, top + 1, 40, top + 1);
+      w.click('[data-edit="tool:add"]');
+      await stroke(250, top + 40, 250, top + 40);
+      w.click('[data-edit="tool:style"]');
+      w.pick("#editFloorStyle", "ceramic");
+      await stroke(100, top + 60, 100, top + 60);
+      w.click('[data-edit="tool:move"]');
+      const [x, y] = w.probe().desks["sam"]!;
+      await stroke(x + 32, y + 30, 70 + 32, top + 16 + 30);
+      await w.until("Sam is seated in the drawn room", () => w.calls.includes("seat:sam:studio"));
+      await w.until("Sam's desk is in the room", () => w.zone("room:studio")?.members.includes("sam") && w.probe().desks["sam"]![1] >= top);
+      w.check(!w.calls.some((c) => c.startsWith("floor:")), "the plan was saved before Save");
+      w.check(w.click('[data-edit="save"]'), "there is no Save");
+      await w.until("the plan is saved", () => w.calls.some((c) => c.startsWith("floor:")));
+      await sleep(600);
+      w.check(w.zone("room:studio")?.members.join() === "sam" && w.probe().desks["sam"]![1] >= top, "the saved office is not the one that was drawn");
+    },
+  },
+  moveThings: {
+    what: "A plant and the clock can be dragged, and a desk turned with a right click",
+    async run(w) {
+      if (!(await w.until("the office is drawn", () => w.probe().pieces["plant:0"] && w.probe().desks["sam"]))) return;
+      const canvas = document.getElementById("office") as HTMLCanvasElement;
+      const k = () => (Math.ceil(canvas.width / w.probe().w) * canvas.getBoundingClientRect().width) / canvas.width;
+      const fire = (type: string, x: number, y: number, button = 0) => {
+        const r = canvas.getBoundingClientRect();
+        canvas.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button, pointerId: 1, clientX: r.left + x * k(), clientY: r.top + y * k() }));
+      };
+      const move = async (key: string, dx: number, dy: number, expect: [number, number]) => {
+        const [x, y] = w.probe().pieces[key]!;
+        fire("pointerdown", x! + 3, y! + 3);
+        fire("pointermove", x! + 3 + dx, y! + 3 + dy);
+        fire("pointerup", x! + 3 + dx, y! + 3 + dy);
+        await w.until(`${key} moves`, () => w.probe().pieces[key]![0] === x! + expect[0] && w.probe().pieces[key]![1] === y! + expect[1]);
+      };
+      await move("plant:0", -40, -40, [-40, -40]);
+      // Wall pieces stay on the wall, however far down they are pulled.
+      await move("clock", -20, 200, [-20, 34 - 7 - 8]);
+      const [x, y] = w.probe().desks["sam"]!;
+      const asked = w.calls.length;
+      fire("contextmenu", x + 32, y + 30, 2);
+      await w.until("the turned desk is saved", () => w.calls.slice(asked).some((c) => c.startsWith("floor:")));
+      w.check(w.probe().desks["sam"]!.join() === `${x},${y}`, "turning the desk moved it");
+    },
+  },
+  deskPlaces: {
+    what: "Saved desk places never put one desk on another",
+    async run(w) {
+      const two = placeDesks(["a", "b", "c"], 3, 300, { a: { x: 64, y: 0 }, b: { x: 70, y: 8 } });
+      w.check(two.map((s) => `${s.x},${s.y}`).join(" ") === "64,0 0,0 128,0", `overlapping places give ${JSON.stringify(two)}`);
+      const corner = placeDesks(["a", "b"], 4, 300, { a: { x: 0, y: 0 } }, [{ x: 0, y: 0 }, { x: 64, y: 0 }]);
+      w.check(corner.map((s) => `${s.x},${s.y}`).join(" ") === "128,0 192,0", `beside the manager's corner: ${JSON.stringify(corner)}`);
+    },
+  },
+  moveDesk: {
+    what: "A desk dragged on the open floor stays where it is let go, and the others stay put",
+    async run(w) {
+      if (!(await w.until("the office is drawn", () => w.probe().desks["sam"]))) return;
+      const before = { ...w.probe().desks };
+      const low = Math.max(...Object.values(before).map((d) => d[1]));
+      const [x, y] = before["sam"]!;
+      const down = Math.ceil((low + 80 - y) / 8) * 8;
+      w.dragDesk("sam", 0, down);
+      await w.until("Sam's desk moves down", () => w.probe().desks["sam"]![1] === y + down);
+      w.check(w.probe().desks["sam"]![0] === x, "the desk moved sideways");
+      w.check(Object.keys(before).every((id) => id === "sam" || w.probe().desks[id]!.join() === before[id]!.join()), "another desk moved on its own");
+      w.check(w.calls.some((c) => c.startsWith("floor:")), "the new place was not saved");
+      const [ax, ay] = w.probe().desks["alex"]!, [jx, jy] = w.probe().desks["jamie"]!;
+      w.dragDesk("alex", jx - ax, jy - ay);
+      await w.until("Alex and Jamie change places", () => w.probe().desks["alex"]!.join() === `${jx},${jy}` && w.probe().desks["jamie"]!.join() === `${ax},${ay}`);
+    },
+  },
   noRooms: {
     what: "Without rooms everyone is on one open floor and nothing has walls",
     async run(w) {
@@ -142,12 +309,12 @@ const scenarios: Record<string, Scenario> = {
       w.click('.askbox [data-r="1"]');
       await w.until("the room is gone", () => !w.zone("room:game"));
       w.check(w.calls.join() === "remove:game", `the app was asked: ${w.calls.join()}`);
-      w.check(["alex", "jamie", "avery"].every((id) => w.zone("common")?.members.includes(id)), "someone from the closed room is not in the common area");
+      w.check(["alex", "jamie", "avery"].every((id) => w.zone("common")?.members.includes(id)), "someone from the removed room is not in the common area");
       w.check(w.zone("room:writing")?.members.join() === "drew", "the other room changed");
     },
   },
   lookWalk: {
-    what: "An AI looks into a closed room: its member walks there, stands on the rug, and walks back",
+    what: "An AI looks into another room: its member walks there, stands on the rug, and walks back",
     rooms: [GAME, WRITING],
     history: [{ at: ago(86_400_000), from: "riley", room: "game", read: "codex:b1" }],
     async run(w) {
@@ -292,6 +459,10 @@ async function run(name: string, sc: Scenario) {
       if (room) m.room = room;
       else delete m.room;
     })(),
+    saveFloor: (floor) => did(`floor:${floor ? Object.keys(floor.desks).length : "none"}`, () => {
+      if (floor) view.floor = floor;
+      else delete view.floor;
+    })(),
     roomNotes: (id) => did(`notes:${id}`, () => undefined)(),
   };
   (window as unknown as { crewroom: Api }).crewroom = api;
@@ -348,6 +519,17 @@ async function run(name: string, sc: Scenario) {
       const ps = Math.ceil(canvas.width / p.w);
       const k = (ps * r.width) / canvas.width;
       canvas.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: r.left + (at[0] + 32) * k, clientY: r.top + (at[1] + 30) * k }));
+    },
+    dragDesk(id, dx, dy) {
+      const p = sceneProbe();
+      const at = p.desks[id];
+      if (!at) return void problems.push(`${id} has no desk to drag`);
+      const r = canvas.getBoundingClientRect();
+      const k = (Math.ceil(canvas.width / p.w) * r.width) / canvas.width;
+      const fire = (type: string, x: number, y: number) => canvas.dispatchEvent(new PointerEvent(type, { bubbles: true, button: 0, pointerId: 1, clientX: r.left + x * k, clientY: r.top + y * k }));
+      fire("pointerdown", at[0] + 32, at[1] + 30);
+      fire("pointermove", at[0] + 32 + dx, at[1] + 30 + dy);
+      fire("pointerup", at[0] + 32 + dx, at[1] + 30 + dy);
     },
     type(id, text) {
       const el = document.getElementById(id) as HTMLInputElement | null;

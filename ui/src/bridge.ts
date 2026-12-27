@@ -57,6 +57,7 @@ const api = {
   removeRoom: call("room_remove", ["id"]),
   lockRoom: call("room_lock", ["id", "locked"]),
   seatMember: call("member_seat", ["id", "room"]),
+  saveFloor: call("floor_save", ["floor"]),
   roomNotes: call("room_notes", ["id"]),
   suggestTool: call("member_suggest_tool", ["id"]),
   setTool: call("member_set_tool", ["id", "launcherId"]),
