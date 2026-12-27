@@ -115,12 +115,27 @@ pub fn find_mcp_binary() -> Option<PathBuf> {
 }
 
 /// Copies the server into the data folder (so it survives moving the app) and returns the path to register.
-/// A copy that cannot be refreshed (a tool is running it) is used as it is.
+/// A copy that a tool is running is set aside and the new one takes its place.
 pub fn install_mcp_binary(data_dir: &Path, source: &Path) -> PathBuf {
     let dir = data_dir.join("mcp");
     let target = dir.join(exe_name());
-    let ok = std::fs::create_dir_all(&dir).is_ok() && std::fs::copy(source, &target).is_ok();
-    if ok || target.is_file() {
+    if std::fs::create_dir_all(&dir).is_ok() {
+        // Copies set aside earlier go once no tool runs them.
+        for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if f.path().extension().is_some_and(|e| e == "old") {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
+        if std::fs::copy(source, &target).is_err() && target.is_file() && std::fs::read(source).ok() != std::fs::read(&target).ok() {
+            // A running program cannot be written over, but it can be renamed.
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+            let aside = dir.join(format!("{}.{stamp}.old", exe_name()));
+            if std::fs::rename(&target, &aside).is_ok() && std::fs::copy(source, &target).is_err() {
+                let _ = std::fs::rename(&aside, &target);
+            }
+        }
+    }
+    if target.is_file() {
         target
     } else {
         source.to_path_buf()
@@ -840,6 +855,26 @@ mod tests {
         // A crew file nobody can read is reported, not hidden.
         std::fs::write(data.join("crew.json"), "not json").unwrap();
         assert!(test_server(&data).unwrap_err().contains("could not read the crew"));
+    }
+
+    /// A running program cannot be written over on Windows, but it can be renamed; this holds the file the same way.
+    #[cfg(windows)]
+    #[test]
+    fn replaces_a_server_that_a_tool_is_running() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, data) = (tmp.path().join("src.exe"), tmp.path().join("data"));
+        std::fs::write(&src, "old").unwrap();
+        let p = install_mcp_binary(&data, &src);
+        std::fs::write(&src, "new").unwrap();
+        // Share read and delete, not write.
+        let running = std::fs::OpenOptions::new().read(true).share_mode(1 | 4).open(&p).unwrap();
+        assert_eq!(install_mcp_binary(&data, &src), p);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "new");
+        // Once the tool has let go, the next start removes what was set aside.
+        drop(running);
+        install_mcp_binary(&data, &src);
+        assert_eq!(std::fs::read_dir(p.parent().unwrap()).unwrap().count(), 1);
     }
 
     #[test]
