@@ -172,13 +172,18 @@ fn run_scan() -> ScanResult {
     scan(&ScanOptions::default(), &mut ScanCache::default())
 }
 
+/// The conversations of the first office, which is the one this command line works on.
+fn main_sessions(dir: &std::path::Path, sessions: &[Session]) -> Vec<Session> {
+    crewroom_core::offices::sessions_for(&crewroom_core::offices::load_all(dir), crewroom_core::offices::MAIN, sessions)
+}
+
 fn run_staff(argv: &[String]) -> Result<()> {
     let flags: HashSet<&str> = argv.iter().map(String::as_str).collect();
     let dir = data_dir();
     let language = option(argv, "--lang").unwrap_or("English").to_string();
     let reset = flags.contains("--reset");
     let crew = if reset { empty_crew(None) } else { load_crew(&dir)? };
-    let sessions = run_scan().sessions;
+    let sessions = main_sessions(&dir, &run_scan().sessions);
     let entries = pending_entries(&crew, &sessions, None, None);
 
     if flags.contains("--dry-run") {
@@ -258,7 +263,8 @@ fn run_handoff(argv: &[String]) -> Result<()> {
 
 fn run_office() -> Result<()> {
     let crew = load_crew(&data_dir())?;
-    let scanned = run_scan();
+    let mut scanned = run_scan();
+    scanned.sessions = main_sessions(&data_dir(), &scanned.sessions);
     let st = office_state(&crew, &scanned.sessions, &scanned.live, None, None, None);
     for m in &st.members {
         let tool = m.activity.tool.map(|t| t.as_str()).unwrap_or("");
@@ -287,7 +293,7 @@ fn run(command: &str, argv: &[String]) -> Result<()> {
         "crew" => print_crew(&load_crew(&data_dir())?, &[]),
         "archive" => {
             let dir = data_dir();
-            let r = archive(&run_scan().sessions, &load_crew(&dir)?, &dir, &ArchiveOptions::default())?;
+            let r = archive(&main_sessions(&dir, &run_scan().sessions), &load_crew(&dir)?, &dir, &ArchiveOptions::default())?;
             println!("Archived {} conversations ({} unchanged, {} in the archive): {}", r.written, r.unchanged, r.total, r.dir.display());
         }
         "office" => run_office()?,

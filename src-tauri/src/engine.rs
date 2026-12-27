@@ -12,10 +12,12 @@ use crewroom_core::staff::runner::{available_runners, default_work_dir, Fallback
 use crewroom_core::staff::crew::PlacedBy;
 use crewroom_core::staff::staffing::{staff, StaffMode, StaffOptions};
 use crewroom_core::staff::start::{claim_launches, fill_missing_tools};
+use crewroom_core::offices::{apply_placed, listed_elsewhere, load_all, office_dir, owner_of, unclaimed, OfficeData};
+use crewroom_core::staff::crew::session_key;
 use crewroom_core::{scan, ScanOptions, Session};
+use std::path::PathBuf;
 use crewroom_core::launch::AgentRun;
 use crewroom_core::staff::crew::CrewMember;
-use crewroom_core::store::save_crew;
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,14 +29,18 @@ pub fn st(app: &AppHandle) -> &AppState {
 }
 
 pub fn view_now(app: &AppHandle) -> Value {
+    let tabs = crate::offices::tabs(app);
     let s = st(app);
     let g = s.lock();
     let mut v = build_view(&g, &s.version, &s.home.to_string_lossy(), s.locale.as_deref(), now_ms());
     // Trips into other rooms, as the AI tools' own Crewroom connection wrote them down.
-    v["visits"] = serde_json::json!(crewroom_core::rooms::recent_visits(&s.dir, 40));
+    v["visits"] = serde_json::json!(crewroom_core::rooms::recent_visits(&office_dir(&s.dir, &g.office), 40));
     // The manager's jobs, newest last.
     let jobs = crewroom_core::jobs::all_jobs(&s.dir);
     v["jobs"] = serde_json::json!(jobs[jobs.len().saturating_sub(30)..]);
+    if !tabs.is_empty() {
+        v["offices"] = Value::Array(tabs);
+    }
     v
 }
 
@@ -78,26 +84,97 @@ pub fn save_settings_now(app: &AppHandle) {
     }
 }
 
-/// `setCrew`: replace the crew, save it, tell the window.
-pub fn set_crew(app: &AppHandle, next: Crew) -> Result<(), String> {
+/// Every office, the open one with its crew as it is in memory.
+pub fn offices_now(app: &AppHandle) -> Vec<OfficeData> {
+    let s = st(app);
+    let mut all = load_all(&s.dir);
+    let g = s.lock();
+    for o in all.iter_mut().filter(|o| o.office.id == g.office) {
+        // The stand-in for a crew file that cannot be read is nobody's crew.
+        o.crew = Some(g.crew.clone()).filter(|_| g.crew_error.is_none());
+    }
+    all
+}
+
+pub fn current_office(app: &AppHandle) -> String {
+    st(app).lock().office.clone()
+}
+
+/// The open office's data folder.
+pub fn crew_dir(app: &AppHandle) -> PathBuf {
+    office_dir(&st(app).dir, &current_office(app))
+}
+
+/// The office a member works in; the open one when nobody has that id.
+pub fn office_of_member(app: &AppHandle, id: &str) -> String {
+    offices_now(app)
+        .into_iter()
+        .find(|o| o.crew.as_ref().map_or(false, |c| c.members.iter().any(|m| m.id == id)))
+        .map_or_else(|| current_office(app), |o| o.office.id)
+}
+
+/// One office's crew with the scan as it sees it, for work that belongs to one of its people.
+pub fn snapshot_of(app: &AppHandle, office: &str) -> (Crew, Option<Arc<Last>>, Vec<crewroom_core::launch::Launcher>) {
+    let all = offices_now(app);
+    let g = st(app).lock();
+    let crew = all.iter().find(|o| o.office.id == office).and_then(|o| o.crew.clone()).unwrap_or_else(|| g.crew.clone());
+    (crew, g.scanned.as_ref().map(|s| office_last(&all, office, s)), g.tools.clone())
+}
+
+/// The data folder of the office a member works in.
+pub fn dir_of_member(app: &AppHandle, id: &str) -> PathBuf {
+    office_dir(&st(app).dir, &office_of_member(app, id))
+}
+
+/// Everyone in every office that can be read.
+pub fn everyone(app: &AppHandle) -> Vec<CrewMember> {
+    offices_now(app).into_iter().filter_map(|o| o.crew).flat_map(|c| c.members).collect()
+}
+
+/// `setCrew`: replace one office's crew, save it, tell the window.
+pub fn set_office_crew(app: &AppHandle, office: &str, next: Crew) -> Result<(), String> {
     {
         let s = st(app);
         let mut g = s.lock();
-        g.crew = next;
-        // Whatever built it, a conversation is listed once, and a deleted one nowhere else.
-        crewroom_core::staff::manage::dedupe(&mut g.crew);
-        save_crew(&s.dir, &g.crew).map_err(|e| e.to_string())?;
+        save_office_crew(&s.dir, &mut g, office, next)?;
     }
     push(app);
     Ok(())
 }
 
-/// Edit a copy of the crew, then `set_crew` it.
-pub fn update_crew<R>(app: &AppHandle, f: impl FnOnce(&mut Crew) -> Result<R, String>) -> Result<R, String> {
-    let mut next = st(app).lock().crew.clone();
-    let r = f(&mut next)?;
-    set_crew(app, next)?;
+/// Held over anything that rewrites crews or archives on disk, so an archive pass and a move never cross.
+/// Taken before the state lock.
+pub static DISK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Adds what a sorting found to the office it started in, as that office is by now.
+pub fn save_sorted(app: &AppHandle, office: &str, before: &Crew, built: &Crew) -> Result<(), String> {
+    let dir = st(app).dir.clone();
+    update_office(app, office, |fresh| {
+        apply_placed(fresh, before, built, &listed_elsewhere(&load_all(&dir), office));
+        Ok(())
+    })
+}
+
+/// Read, change and save an office's crew under one lock, so two changes made at once both stay.
+/// `f` must not lock the state itself.
+pub fn update_office<R>(app: &AppHandle, office: &str, f: impl FnOnce(&mut Crew) -> Result<R, String>) -> Result<R, String> {
+    let r = {
+        let s = st(app);
+        let mut g = s.lock();
+        let mut next = if g.office == office { g.crew.clone() } else { crewroom_core::store::load_crew(&office_dir(&s.dir, office)).map_err(|e| e.to_string())? };
+        let before = next.clone();
+        let r = f(&mut next)?;
+        if next != before {
+            save_office_crew(&s.dir, &mut g, office, next)?;
+        }
+        r
+    };
+    push(app);
     Ok(r)
+}
+
+pub fn update_crew<R>(app: &AppHandle, f: impl FnOnce(&mut Crew) -> Result<R, String>) -> Result<R, String> {
+    update_office(app, &current_office(app), f)
 }
 
 pub fn last_of(app: &AppHandle) -> Option<Arc<Last>> {
@@ -162,7 +239,7 @@ pub fn sync_agents(app: &AppHandle) {
         return;
     }
     let s = st(app);
-    let members = s.lock().crew.members.clone();
+    let Some(members) = all_members(&offices_now(app)) else { return };
     let result = std::panic::catch_unwind(|| sync_global_agents(&s.home, &members));
     match result {
         Ok(map) => s.lock().global_agents = map,
@@ -173,7 +250,8 @@ pub fn sync_agents(app: &AppHandle) {
 /// The member's agent files, installed in its own tool, as the terminal command needs them.
 pub fn agent_run(app: &AppHandle, m: &CrewMember) -> Result<Option<AgentRun>, String> {
     let s = st(app);
-    let Some(mut a) = save_agent_files(&s.dir, m).map_err(|e| e.to_string())? else { return Ok(None) };
+    let dir = office_dir(&s.dir, &office_of_member(app, &m.id));
+    let Some(mut a) = save_agent_files(&dir, m).map_err(|e| e.to_string())? else { return Ok(None) };
     let g = install_global_agent(&s.home, m);
     let installed = g.as_ref().map_or(false, |g| g.state == GlobalAgentState::Installed);
     if let Some(g) = g {
@@ -196,7 +274,7 @@ pub fn profile_changed(app: &AppHandle, id: &str, edit: impl FnOnce(&mut CrewMem
     })?;
     let Some(m) = m else { return Ok(()) };
     let s = st(app);
-    if let Err(e) = save_agent_files(&s.dir, &m) {
+    if let Err(e) = save_agent_files(&office_dir(&s.dir, &office_of_member(app, &m.id)), &m) {
         eprintln!("Could not save the agent files: {e}");
     }
     sync_agents(app);
@@ -237,37 +315,30 @@ fn init(app: &AppHandle) {
     let tools = installed_launchers();
     let ids: Vec<String> = tools.iter().map(|t| t.id.to_string()).collect();
     let names: Vec<String> = available_runners(&|c| is_installed(c), &default_work_dir(&s.dir)).iter().map(|r| r.name().to_string()).collect();
-    let crew = {
+    {
         let mut g = s.lock();
         g.tools = tools;
         g.runner_names = names;
-        g.crew.clone()
-    };
-    // Agents hired before "Works in" existed get their most-used tool, once.
-    let filled = fill_missing_tools(&crew, &ids);
-    if !filled.changed.is_empty() {
-        let mut g = s.lock();
-        g.crew = filled.crew;
-        let _ = save_crew(&s.dir, &g.crew);
     }
-    // Conversations deleted with an earlier version: forget what was still kept of them.
-    {
-        let mut g = s.lock();
-        let twice = crewroom_core::staff::manage::dedupe(&mut g.crew);
-        let renamed = crewroom_core::staff::manage::fix_renamed(&mut g.crew);
-        if crewroom_core::staff::manage::strip_hidden(&mut g.crew) || twice || renamed {
-            let _ = save_crew(&s.dir, &g.crew);
+    for o in offices_now(app) {
+        let Some(crew) = o.crew else { continue };
+        // Agents hired before "Works in" existed get their most-used tool, once.
+        let mut next = fill_missing_tools(&crew, &ids).crew;
+        // Conversations deleted with an earlier version: forget what was still kept of them.
+        crewroom_core::staff::manage::dedupe(&mut next);
+        crewroom_core::staff::manage::fix_renamed(&mut next);
+        crewroom_core::staff::manage::strip_hidden(&mut next);
+        if next != crew {
+            let mut g = s.lock();
+            let _ = save_office_crew(&s.dir, &mut g, &o.office.id, next.clone());
         }
-        let crew = g.crew.clone();
-        drop(g);
-        let _ = crewroom_core::archive::forget_hidden(&crew, &s.dir);
-    }
-    // Keep every agent's definition and project-folder block in step with this version.
-    let members = s.lock().crew.members.clone();
-    for m in members.iter().filter(|x| x.profile.is_some()) {
-        let _ = save_agent_files(&s.dir, m);
-        for dir in m.profile.as_ref().and_then(|p| p.folders.clone()).unwrap_or_default() {
-            let _ = write_project_rules(std::path::Path::new(&dir), m);
+        let _ = crewroom_core::archive::forget_hidden(&next, &o.dir);
+        // Keep every agent's definition and project-folder block in step with this version.
+        for m in next.members.iter().filter(|x| x.profile.is_some()) {
+            let _ = save_agent_files(&o.dir, m);
+            for dir in m.profile.as_ref().and_then(|p| p.folders.clone()).unwrap_or_default() {
+                let _ = write_project_rules(std::path::Path::new(&dir), m);
+            }
         }
     }
     sync_agents(app);
@@ -295,7 +366,9 @@ fn refresh_inner(app: &AppHandle) {
         let mut g = s.lock();
         let g = &mut *g;
         g.tool_issues = tool_issues(&r.sessions, &r.warnings, &mut g.tool_peak, &mut g.tool_files, &|p: &str| std::path::Path::new(p).exists());
-        g.last = Some(Arc::new(Last { sessions: r.sessions, live: r.live }));
+        let scanned = Arc::new(Last { sessions: r.sessions, live: r.live });
+        g.last = Some(office_last(&load_all(&s.dir), &g.office, &scanned));
+        g.scanned = Some(scanned);
     }
     notify_changes(app);
     crate::commands::sync_jobs(app);
@@ -308,49 +381,67 @@ fn refresh_inner(app: &AppHandle) {
     archive_soon(app);
 }
 
+fn scanned(app: &AppHandle) -> Option<Arc<Last>> {
+    st(app).lock().scanned.clone()
+}
+
+// The claims read and change a crew under one lock, so a copy made before a move never brings anyone back.
 fn claim_by_mark(app: &AppHandle) {
-    let next = {
-        let g = st(app).lock();
-        let Some(last) = &g.last else { return };
-        let by_mark = claim_agent_sessions(&g.crew, &last.sessions);
-        if by_mark == g.crew {
-            return;
-        }
-        by_mark
-    };
-    let _ = set_crew(app, next);
+    let Some(last) = scanned(app) else { return };
+    let all = offices_now(app);
+    for o in all.iter().filter(|o| o.crew.is_some()) {
+        let sessions = unclaimed(&all, &o.office.id, &last.sessions);
+        let _ = update_office(app, &o.office.id, |crew| {
+            *crew = claim_agent_sessions(crew, &sessions);
+            Ok(())
+        });
+    }
 }
 
 fn claim_launches_now(app: &AppHandle) {
-    let next = {
-        let mut g = st(app).lock();
-        let Some(last) = g.last.clone() else { return };
-        if g.launches.is_empty() {
-            return;
+    let Some(last) = scanned(app) else { return };
+    let all = offices_now(app);
+    for o in all.iter().filter(|o| o.crew.is_some()) {
+        // Each office claims only for its own people; the other starts stay waiting.
+        let (mine, rest): (Vec<_>, Vec<_>) = {
+            let g = st(app).lock();
+            g.launches.clone().into_iter().partition(|l| o.crew.as_ref().map_or(false, |c| c.members.iter().any(|m| m.id == l.member_id)))
+        };
+        if mine.is_empty() {
+            continue;
         }
-        let Ok(r) = claim_launches(&g.crew, &last.sessions, &g.launches, now_ms()) else { return };
-        g.launches = r.launches;
-        if r.crew == g.crew {
-            return;
+        let sessions = unclaimed(&all, &o.office.id, &last.sessions);
+        let left = update_office(app, &o.office.id, |crew| {
+            let r = claim_launches(crew, &sessions, &mine, now_ms()).map_err(|e| e.to_string())?;
+            *crew = r.crew;
+            Ok(r.launches)
+        });
+        if let Ok(left) = left {
+            st(app).lock().launches = rest.into_iter().chain(left).collect();
         }
-        r.crew
-    };
-    let _ = set_crew(app, next);
+    }
 }
 
 /// Windows notifications when someone finishes and waits for you, or hits a usage limit.
 fn notify_changes(app: &AppHandle) {
     let s = st(app);
+    let Some(last) = scanned(app) else { return };
+    let all = offices_now(app);
     let (notices, on) = {
         let mut g = s.lock();
-        let Some(last) = g.last.clone() else { return };
         if !g.settings.onboarded {
             return;
         }
-        let state = office(&g, &last, now_ms());
+        let seen: std::collections::HashMap<String, String> = g.settings.seen.clone().into_iter().collect();
+        let now = now_ms();
+        let members: Vec<_> = all
+            .iter()
+            .filter_map(|o| o.crew.as_ref().map(|c| (c, office_last(&all, &o.office.id, &last))))
+            .flat_map(|(c, l)| crewroom_core::office::office_state(c, &l.sessions, &l.live, Some(now), None, Some(&seen)).members)
+            .collect();
         let lang = s.lang(&g);
         let g = &mut *g;
-        (notice_events(&mut g.last_presence, &mut g.limited, &state.members, lang), g.settings.notify)
+        (notice_events(&mut g.last_presence, &mut g.limited, &members, lang), g.settings.notify)
     };
     if !on || notices.is_empty() {
         return;
@@ -364,47 +455,51 @@ fn notify_changes(app: &AppHandle) {
     }
 }
 
-/// Keeps the crew current without a click .
+/// Keeps every office current without a click .
 fn auto_place(app: &AppHandle) {
-    let s = st(app);
-    let (last, crew) = {
-        let g = s.lock();
-        let Some(last) = g.last.clone() else { return };
-        if g.busy.is_some() || !g.settings.onboarded || !g.settings.auto_place || g.crew.members.is_empty() {
+    let Some(last) = scanned(app) else { return };
+    {
+        let g = st(app).lock();
+        if g.busy.is_some() || !g.settings.onboarded || !g.settings.auto_place {
             return;
         }
-        (last, g.crew.clone())
-    };
-    let q = quick_place(&crew, &last.sessions, None);
-    let crew = if q.assigned > 0 {
-        let next = mark_placed(&crew, &q.crew, PlacedBy::Folder, None);
-        if set_crew(app, next.clone()).is_err() {
-            return;
-        }
-        next
-    } else {
-        crew
-    };
+    }
     let now = now_ms();
     let quiet = move |x: &Session| quiet_since(x, now);
-    let due = {
-        let g = s.lock();
-        pending_sessions(&crew, &last.sessions).iter().any(|x| quiet(x)) && now - g.last_ai_run >= AI_EVERY_MS
-    };
-    if !due {
+    let all = offices_now(app);
+    for o in &all {
+        if o.crew.as_ref().map_or(true, |c| c.members.is_empty()) {
+            continue;
+        }
+        let dir = st(app).dir.clone();
+        // Whose each conversation is gets worked out under the lock, so a move just made is seen.
+        let placed = update_office(app, &o.office.id, |crew| {
+            let last = office_last(&load_all(&dir), &o.office.id, &last);
+            let q = quick_place(crew, &last.sessions, None);
+            if q.assigned > 0 {
+                *crew = mark_placed(crew, &q.crew, PlacedBy::Folder, None);
+            }
+            Ok((crew.clone(), last))
+        });
+        let Ok((crew, last)) = placed else { continue };
+        let due = pending_sessions(&crew, &last.sessions).iter().any(|x| quiet(x)) && now - st(app).lock().last_ai_run >= AI_EVERY_MS;
+        if !due {
+            continue;
+        }
+        st(app).lock().last_ai_run = now;
+        let (app, office) = (app.clone(), o.office.id.clone());
+        std::thread::spawn(move || {
+            let _ = task(&app, "sorting", || {
+                let runner = make_runner(&app);
+                let lang = ai_language(lang_of(&app));
+                // The office it started in, whichever is open when the answer comes.
+                let before = offices_now(&app).into_iter().find(|o| o.office.id == office).and_then(|o| o.crew).ok_or("unknown-office")?;
+                let r = staff(&before, &last.sessions, &StaffOptions { runner: as_dyn(&runner), language: Some(lang), only: Some(&quiet), ..Default::default() });
+                save_sorted(&app, &office, &before, &mark_placed(&before, &r.crew, if r.mode == StaffMode::Ai { PlacedBy::Ai } else { PlacedBy::Folder }, None))
+            });
+        });
         return;
     }
-    s.lock().last_ai_run = now;
-    let app = app.clone();
-    std::thread::spawn(move || {
-        let _ = task(&app, "sorting", || {
-            let runner = make_runner(&app);
-            let lang = ai_language(lang_of(&app));
-            let before = st(&app).lock().crew.clone();
-            let r = staff(&before, &last.sessions, &StaffOptions { runner: as_dyn(&runner), language: Some(lang), only: Some(&quiet), ..Default::default() });
-            set_crew(&app, mark_placed(&before, &r.crew, if r.mode == StaffMode::Ai { PlacedBy::Ai } else { PlacedBy::Folder }, None))
-        });
-    });
 }
 
 /// QUIET_MS without a change to the history file.
@@ -422,28 +517,62 @@ fn archive_every(connected: bool) -> i64 {
     }
 }
 
-fn archive_gate(app: &AppHandle, force: bool) -> Option<(Arc<Last>, Crew)> {
+/// What one archive pass works on: each office's folder, conversations and crew.
+struct ArchiveJob {
+    dir: PathBuf,
+    last: Arc<Last>,
+    crew: Crew,
+    /// Conversations that are another office's, so no copy of theirs stays in this archive.
+    gone: Vec<String>,
+}
+
+/// Whether a pass is due now; if so it is marked as running.
+fn archive_gate(app: &AppHandle, force: bool) -> bool {
     let mut g = st(app).lock();
-    let last = g.last.clone()?;
-    if g.archiving || !g.settings.archive || !g.settings.onboarded {
-        return None;
+    if g.scanned.is_none() || g.archiving || !g.settings.archive || !g.settings.onboarded {
+        return false;
     }
     if !force && now_ms() - g.last_archive < archive_every(g.settings.connected) {
-        return None;
+        return false;
     }
     g.archiving = true;
     g.last_archive = now_ms();
-    Some((last, g.crew.clone()))
+    true
 }
 
-fn archive_run(app: &AppHandle, last: &Last, crew: &Crew) {
+fn archive_jobs(app: &AppHandle) -> Option<Vec<ArchiveJob>> {
+    let scanned = st(app).lock().scanned.clone()?;
+    let all = offices_now(app);
+    let jobs = all
+        .iter()
+        .filter_map(|o| {
+            let crew = o.crew.clone()?;
+            let gone = if all.len() < 2 {
+                vec![]
+            } else {
+                scanned.sessions.iter().filter(|s| !matches!(owner_of(&all, s), "") && owner_of(&all, s) != o.office.id).map(session_key).collect()
+            };
+            Some(ArchiveJob { dir: o.dir.clone(), last: office_last(&all, &o.office.id, &scanned), crew, gone })
+        })
+        .collect();
+    Some(jobs)
+}
+
+fn archive_run(app: &AppHandle) {
     let s = st(app);
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| archive(&last.sessions, crew, &s.dir, &ArchiveOptions::default())));
-    let err = match r {
-        Ok(Ok(_)) => None,
-        Ok(Err(e)) => Some(format!("Archive: {e}")),
-        Err(_) => Some("Archive: failed unexpectedly".to_string()),
-    };
+    let mut err = None;
+    let held = DISK.lock().unwrap_or_else(|e| e.into_inner());
+    // Gathered under the lock, so no move runs between what is read and what is written.
+    for j in archive_jobs(app).unwrap_or_default() {
+        let opts = ArchiveOptions { gone: j.gone, ..Default::default() };
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| archive(&j.last.sessions, &j.crew, &j.dir, &opts)));
+        match r {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => err = Some(format!("Archive: {e}")),
+            Err(_) => err = Some("Archive: failed unexpectedly".to_string()),
+        }
+    }
+    drop(held);
     {
         let mut g = s.lock();
         g.archiving = false;
@@ -458,24 +587,24 @@ fn archive_run(app: &AppHandle, last: &Last, crew: &Crew) {
 
 /// Fire and forget (the scan loop must not wait for it).
 pub fn archive_soon(app: &AppHandle) {
-    if let Some((last, crew)) = archive_gate(app, false) {
+    if archive_gate(app, false) {
         let app = app.clone();
-        std::thread::spawn(move || archive_run(&app, &last, &crew));
+        std::thread::spawn(move || archive_run(&app));
     }
 }
 
 /// Forced archive in the background (after connecting).
 pub fn archive_forced_soon(app: &AppHandle) {
-    if let Some((last, crew)) = archive_gate(app, true) {
+    if archive_gate(app, true) {
         let app = app.clone();
-        std::thread::spawn(move || archive_run(&app, &last, &crew));
+        std::thread::spawn(move || archive_run(&app));
     }
 }
 
 /// Forced archive, waiting for it to finish.
 pub fn archive_forced_wait(app: &AppHandle) {
-    if let Some((last, crew)) = archive_gate(app, true) {
-        archive_run(app, &last, &crew);
+    if archive_gate(app, true) {
+        archive_run(app);
     }
 }
 

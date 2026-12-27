@@ -91,7 +91,7 @@ fn message(news: &[(String, &Job)], notes: &[String]) -> String {
 
 /// A job whose tool has answered and gone quiet is finished, when it did not say so itself.
 fn notice_finished(app: &AppHandle, dir: &Path) {
-    let Some(last) = app.state::<AppState>().lock().last.clone() else { return };
+    let Some(last) = app.state::<AppState>().lock().scanned.clone() else { return };
     for j in jobs::all_jobs(dir).iter().filter(|j| j.state == JobState::Running) {
         let Some(key) = j.key.as_deref() else { continue };
         let Some(screen) = crate::term::screen(key) else { continue };
@@ -132,10 +132,12 @@ fn start_next(app: &AppHandle, dir: &Path) {
 
 fn tell_manager(app: &AppHandle, dir: &Path) {
     static TELLING: AtomicBool = AtomicBool::new(false);
-    let crew = app.state::<AppState>().lock().crew.clone();
-    let Some(lead) = crew.members.iter().find(|m| m.is_lead()).cloned() else { return };
+    let members = crate::engine::everyone(app);
     let all = jobs::all_jobs(dir);
-    let news = untold(&all, started_at());
+    let mut news = untold(&all, started_at());
+    // Each office may have a manager of its own: one is written to at a time, about its own jobs.
+    let Some(lead) = members.iter().filter(|m| m.is_lead()).find(|m| news.iter().any(|j| j.from == m.id)).or_else(|| members.iter().find(|m| m.is_lead())).cloned() else { return };
+    news.retain(|j| j.from == lead.id);
     let notes = with(dir, |b| b.notes.clone());
     if news.is_empty() && notes.is_empty() {
         return;
@@ -157,7 +159,7 @@ fn tell_manager(app: &AppHandle, dir: &Path) {
     if TELLING.swap(true, Ordering::SeqCst) {
         return;
     }
-    let name = |id: &str| crew.members.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_default();
+    let name = |id: &str| members.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_default();
     let news: Vec<(String, Job)> = news.into_iter().map(|j| (name(&j.to), j.clone())).collect();
     let (app, dir) = (app.clone(), dir.to_path_buf());
     std::thread::spawn(move || {

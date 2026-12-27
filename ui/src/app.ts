@@ -1,9 +1,10 @@
 import type { MemberView, OfficeState, SessionRef } from "@crewroom/core";
 import { demoApi } from "./demo.js";
+import { officeTabs, type OfficeTab } from "./offices.js";
 import { type DeskRow, type DeskTalk, initDesk, type TermApi } from "./desk.js";
 import { ago, aiName, appName, busyText, day, type Key, lang, setLang, t, time, toolName, where } from "./i18n.js";
 import type { Floor } from "./floor/plan.js";
-import { createEditor } from "./floor/editor.js";
+import { createEditor, type Seated } from "./floor/editor.js";
 import { cancelDrag, currentTheme, drag, draw, drawLoading, drop, editFloor, grab, sceneWidth, takeSeat, turnDesk, setFloor, type Hit, portrait, roomTint, SCALE, sceneHeight, setAgentInfo, setCompanyName, setJobs, setRooms, setSceneLanguage, setTheme, setVisits, signIcon, toolColor } from "./office.js";
 import { shade } from "./pixel.js";
 import { CATEGORIES, THEMES, type ThemeCustom } from "./themes.js";
@@ -51,6 +52,8 @@ export interface Recent {
 }
 
 export interface View {
+  /** Every office, when there is more than one. */
+  offices?: OfficeTab[];
   version: string;
   ready: boolean;
   onboarded: boolean;
@@ -96,7 +99,7 @@ export interface Room { id: string; name: string; locked?: boolean }
  * question comes as two lines with one `id`: the arrival, then the one with `answer` or `failed`.
  */
 export interface Visit {
-  at: string; from?: string; fromRoom?: string; room?: string; session?: string; query?: string; read?: string; found?: string[]; notes?: boolean; why?: string;
+  at: string; from?: string; fromName?: string; fromOffice?: string; fromRoom?: string; room?: string; session?: string; query?: string; read?: string; found?: string[]; notes?: boolean; why?: string;
   id?: string; to?: string; ask?: string; answer?: string; failed?: string;
 }
 
@@ -178,6 +181,15 @@ export interface Api {
   updateCheck: Fn<[], { version: string | null }>;
   openArchive: Fn<[]>;
   openObsidian: Fn<[]>;
+  addMember: Fn<[string, string, string?], { id: string }>;
+  moveMember: Fn<[string, string]>;
+  addOffice: Fn<[string], { officeId: string }>;
+  previewBuild: Fn<[string[]], { folders: [string, number][]; losing: [string, number][]; sessions: string[] }>;
+  buildOffice: Fn<[string[]]>;
+  switchOffice: Fn<[string]>;
+  renameOffice: Fn<[string, string]>;
+  openOffice: Fn<[string, boolean]>;
+  removeOffice: Fn<[string]>;
   deskList: Fn<[], DeskRow[]>;
   deskRead: Fn<[string, boolean?, number?], DeskTalk>;
   deskPicture: Fn<[string], string | null>;
@@ -280,14 +292,20 @@ function removeTalk(key: string): void {
   });
 }
 
-/** A confirmation in the app's own style, instead of the system dialog. Resolves true on the confirm button. `check` adds a box to tick. */
-function ask(message: string, okLabel: string, check?: string): Promise<boolean> {
+/** What was typed in the last dialog that had a field, and who was ticked in its list. */
+let askText = "";
+let askPicked: string[] = [];
+
+/** A confirmation in the app's own style, instead of the system dialog. Resolves true on the confirm button. `check` adds a box to tick, `text` a field to type in. */
+function ask(message: string, okLabel: string, check?: string, text?: string, picks?: { title: string; list: [string, string][] }): Promise<boolean> {
   return new Promise((resolve) => {
     const back = document.createElement("div");
     back.className = "askback";
-    back.innerHTML = `<div class="askbox" role="alertdialog" aria-modal="true"><p>${esc(message)}</p>${check ? `<label class="askcheck"><input type="checkbox" id="askCheck"/> <span>${esc(check)}</span></label>` : ""}<div class="askbtns"><button class="btn small secondary" data-r="0">${esc(t("rulesCancel"))}</button><button class="btn small danger" data-r="1">${esc(okLabel)}</button></div></div>`;
+    back.innerHTML = `<div class="askbox" role="alertdialog" aria-modal="true"><p>${esc(message)}</p>${text === undefined ? "" : `<input type="text" id="askText" maxlength="40" value="${esc(text)}" spellcheck="false"/>`}${picks?.list.length ? `<p class="small muted">${esc(picks.title)}</p><div class="askpicks">${picks.list.map(([id, label]) => `<label class="askcheck"><input type="checkbox" data-pick="${esc(id)}"/> <span>${esc(label)}</span></label>`).join("")}</div>` : ""}${check ? `<label class="askcheck"><input type="checkbox" id="askCheck"/> <span>${esc(check)}</span></label>` : ""}<div class="askbtns"><button class="btn small secondary" data-r="0">${esc(t("rulesCancel"))}</button><button class="btn small danger" data-r="1">${esc(okLabel)}</button></div></div>`;
     const done = (r: boolean) => {
       askChecked = !!back.querySelector<HTMLInputElement>("#askCheck")?.checked;
+      askText = back.querySelector<HTMLInputElement>("#askText")?.value.trim() ?? "";
+      askPicked = [...back.querySelectorAll<HTMLInputElement>("[data-pick]:checked")].map((x) => x.dataset.pick!);
       document.removeEventListener("keydown", onKey, true);
       back.remove();
       resolve(r);
@@ -306,7 +324,9 @@ function ask(message: string, okLabel: string, check?: string): Promise<boolean>
     });
     document.addEventListener("keydown", onKey, true);
     document.body.appendChild(back);
-    back.querySelector<HTMLElement>('[data-r="0"]')?.focus();
+    const field = back.querySelector<HTMLInputElement>("#askText");
+    if (field) field.onkeydown = (e) => void (e.key === "Enter" && done(true));
+    (field ?? back.querySelector<HTMLElement>('[data-r="0"]'))?.focus();
   });
 }
 
@@ -314,6 +334,12 @@ function ask(message: string, okLabel: string, check?: string): Promise<boolean>
 function explain(e: unknown): string {
   const msg = (e instanceof Error ? e.message : String(e)).replace(/^Error invoking remote method '[^']+': (Error: )?/, "");
   if (msg === "no-ai") return t("errNoAi");
+  if (msg === "office-occupied") return t("errOfficeOccupied");
+  if (msg === "office-unreadable") return t("errOfficeUnreadable");
+  if (msg === "move-busy") return t("errMoveBusy");
+  if (msg === "nothing-built") return t("errNothingBuilt");
+  if (msg === "lead-busy") return t("errLeadBusy");
+  if (msg === "office-helper") return t("errOfficeHelper");
   if (msg === "zcode-only") return t("errZcode");
   if (msg === "busy") return t("errBusy");
   if (msg === "no-tool") return t("errNoTool");
@@ -526,6 +552,8 @@ function scenePoint(e: MouseEvent): [number, number] {
 // Press on a desk or a piece and move: it comes along. A press that does not move stays an ordinary click.
 let press: { key: string; x: number; y: number; cx: number; cy: number; moved: boolean } | undefined;
 let justDragged = false;
+// A press on bare floor moves the view instead, when the office is bigger than the window.
+let pan: { cx: number; cy: number; left: number; top: number; moved: boolean } | undefined;
 canvas.addEventListener("pointerdown", (e) => {
   justDragged = false;
   const [x, y] = scenePoint(e);
@@ -537,11 +565,23 @@ canvas.addEventListener("pointerdown", (e) => {
   }
   const key = e.button === 0 && view?.onboarded ? grab(x, y) : undefined;
   press = key ? { key, x, y, cx: e.clientX, cy: e.clientY, moved: false } : undefined;
+  const wrap = $("officeWrap");
+  pan = !key && e.button === 0 ? { cx: e.clientX, cy: e.clientY, left: wrap.scrollLeft, top: wrap.scrollTop, moved: false } : undefined;
 });
 canvas.addEventListener("pointermove", (e) => {
   const pulling = editor.move(...scenePoint(e));
   if (pulling) {
     canvas.style.cursor = pulling;
+    return;
+  }
+  if (pan) {
+    // A button let go outside the window ends the move.
+    if (e.buttons === 0 && e.isTrusted) return void (pan = undefined);
+    if (!pan.moved && Math.hypot(e.clientX - pan.cx, e.clientY - pan.cy) < 5) return;
+    if (!pan.moved) canvas.setPointerCapture?.(e.pointerId);
+    pan.moved = true;
+    canvas.style.cursor = "grabbing";
+    $("officeWrap").scrollTo(pan.left + pan.cx - e.clientX, pan.top + pan.cy - e.clientY);
     return;
   }
   if (!press || (!press.moved && Math.hypot(e.clientX - press.cx, e.clientY - press.cy) < 5)) return;
@@ -551,7 +591,19 @@ canvas.addEventListener("pointermove", (e) => {
   const [x, y] = scenePoint(e);
   drag(press.key, x - press.x, y - press.y);
 });
+// With nothing to scroll down to, the wheel goes sideways.
+$("officeWrap").addEventListener("wheel", (e) => {
+  const wrap = $("officeWrap");
+  if (wrap.scrollHeight > wrap.clientHeight + 1 || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+  e.preventDefault();
+  wrap.scrollLeft += e.deltaY;
+}, { passive: false });
 function release(cancelled: boolean): void {
+  if (pan?.moved) {
+    justDragged = true;
+    canvas.style.cursor = "";
+  }
+  pan = undefined;
   if (!press?.moved) return void (press = undefined);
   press = undefined;
   justDragged = true;
@@ -562,14 +614,15 @@ function release(cancelled: boolean): void {
   const seat = takeSeat();
   if (!seat) return keep(next, before);
   // Put down in another room: the seat changes too, after the same questions as from the member's page.
-  seatIn(seat.id, seat.room, () => keep(next, before), () => {
+  const moved = { id: seat.id, from: roomIdOf(memberById(seat.id)!), to: seat.room };
+  seatIn(seat.id, seat.room, () => keep(next, before, moved), () => {
     setFloor(before);
     resize();
   });
 }
-function keep(floor: Floor | undefined, before?: Floor): void {
+function keep(floor: Floor | undefined, before?: Floor, seat?: Seated): void {
   if (!floor) return;
-  if (editor.active()) return editor.moved(floor, before ?? floor);
+  if (editor.active()) return editor.moved(floor, before ?? floor, seat);
   if (view) view.floor = floor;
   resize();
   void act(() => api.saveFloor(floor));
@@ -616,7 +669,8 @@ const editor = createEditor({
   },
   ask: (message, ok) => ask(message, ok),
   seats: () => Object.fromEntries(members().map((m) => [m.id, roomIdOf(m)])),
-  seat: (id, room) => void act(() => api.seatMember(id, room)),
+  // Undo and Cancel ask before crossing a lock, like any other move.
+  seat: (id, room) => seatIn(id, room, () => undefined, () => undefined),
 });
 
 canvas.addEventListener("click", (e) => {
@@ -745,6 +799,8 @@ function renderTop(): void {
   $("viewDesk").title = t("viewDeskHint");
   $("viewOffice").classList.toggle("on", !desk.isOpen());
   $("viewDesk").classList.toggle("on", desk.isOpen());
+  $("offices").hidden = !view?.ready || !view.onboarded;
+  officeTabs($("offices"), view?.offices ?? [], view?.settings.companyName ?? "", officeActions);
   $("themeBtn").hidden = !view?.onboarded;
   $("settingsBtn").hidden = !view?.onboarded;
   $("version").textContent = view?.version ? `v${view.version}` : "";
@@ -752,6 +808,82 @@ function renderTop(): void {
   $("loading").hidden = !!view?.ready;
   if (!view?.ready) startLoading();
 }
+
+/** Another office is another crew: nothing opened in the one left stays on screen. */
+function intoOffice(change: () => Promise<unknown>): void {
+  mode = "home";
+  selected = undefined;
+  visitorKey = undefined;
+  overPerson = undefined;
+  handoff = undefined;
+  rulesDraft = undefined;
+  roomEditing = undefined;
+  workInfo.clear();
+  folderInfo.clear();
+  peeks.clear();
+  void act(change).then(() => {
+    desk.update();
+    render(true);
+  });
+}
+
+/** Moves someone to another office, asking first when more people will be able to see their work. */
+function moveTo(id: string, office: string): void {
+  const m = memberById(id);
+  const to = view?.offices?.find((o) => o.id === office);
+  if (!m || !to) return;
+  const here = view?.offices?.find((o) => o.current);
+  const warn = lockedRoomOf(m) ? t("moveFromLocked") : to.open && !here?.open ? t("moveToOpen", { name: m.name }) : "";
+  void (warn ? ask(warn, t("moveDo")) : Promise.resolve(true)).then((ok) => {
+    if (!ok) return;
+    void act(() => api.moveMember(id, office)).then((r) => {
+      if (r === undefined) return;
+      toast(t("moved", { name: m.name }));
+      mode = "home";
+      selected = undefined;
+      render(true);
+    });
+  });
+}
+
+/** Builds this office from the conversations of chosen folders, after saying who would lose how many. */
+async function buildFromHistory(): Promise<void> {
+  const all = await act(() => api.previewBuild([]));
+  if (!all) return;
+  if (!all.folders.length) return toast(t("buildNone"));
+  const list = all.folders.map(([f, n]): [string, string] => [f, `${f} (${n})`]);
+  if (!(await ask(t("buildPick"), t("buildNext"), undefined, undefined, { title: "", list }))) return;
+  const folders = [...askPicked];
+  if (!folders.length) return;
+  const p = await act(() => api.previewBuild(folders));
+  if (!p) return;
+  const losing = p.losing.map(([name, n]) => `${name} ${n}`).join(", ");
+  if (!(await ask(t("buildConfirm", { n: p.sessions.length, who: losing || t("buildNobody") }), t("buildGo")))) return;
+  void act(() => api.buildOffice(folders)).then((r) => r !== undefined && toast(t("buildDone")));
+}
+
+const officeActions = {
+  name: (title: string, ok: string, value: string) => ask(title, ok, undefined, value).then((yes) => (yes && askText ? askText : undefined)),
+  confirm: (message: string, ok: string) => ask(message, ok),
+  add: () => {
+    const people: [string, string][] = members().map((m) => [m.id, m.name]);
+    const locked = members().filter((m) => lockedRoomOf(m)).map((m) => m.id);
+    void ask(t("officeNewTitle"), t("officeCreate"), undefined, "", { title: t("officeNewPeople"), list: people }).then(async (yes) => {
+      const name = askText;
+      const moving = [...askPicked];
+      if (!yes || !name) return;
+      if (moving.some((id) => locked.includes(id)) && !(await ask(t("moveFromLocked"), t("moveDo")))) return;
+      intoOffice(async () => {
+        const made = await api.addOffice(name);
+        for (const id of moving) await api.moveMember(id, made.officeId);
+      });
+    });
+  },
+  open: (id: string) => intoOffice(() => api.switchOffice(id)),
+  rename: (id: string, name: string) => void act(() => api.renameOffice(id, name)),
+  letIn: (id: string, open: boolean) => void act(() => api.openOffice(id, open)),
+  remove: (id: string) => intoOffice(() => api.removeOffice(id)),
+};
 
 $("viewOffice").addEventListener("click", () => desk.close());
 $("viewDesk").addEventListener("click", () => desk.open());
@@ -1132,6 +1264,8 @@ function homeHtml(): string {
   if (v.floor) parts.push(`<p><button class="link" data-act="floorReset">${esc(t("floorReset"))}</button></p>`);
   const crew = [...members().filter((m) => m.profile), ...members().filter((m) => !m.profile)];
   if (crew.length) parts.push(fold("crew", t("homeCrew"), String(crew.length), `<p class="small muted">${esc(t("crewHint"))}</p><ul class="people">${crew.map((m) => personRow(m, false)).join("")}</ul>`));
+  const field = (id: string, label: Key, max: number) => `<label class="field">${esc(t(label))}<input id="${id}" type="text" maxlength="${max}" spellcheck="false"/></label>`;
+  parts.push(fold("hire", t("hireTitle"), "", `<p class="small muted">${esc(t("hireHint"))}</p>${field("hireName", "hireName", 40)}${field("hireRole", "hireRole", 60)}${field("hireFolder", "hireFolder", 260)}<button class="btn small secondary" data-act="hire">${esc(t("hireAdd"))}</button>${(view?.offices?.length ?? 0) > 1 ? `<p class="small muted">${esc(t("buildWhy"))}</p><button class="btn small secondary" data-act="build" ${view?.busy ? "disabled" : ""}>${esc(t("buildGo"))}</button>` : ""}`, !crew.length));
   return parts.join("");
 }
 
@@ -1174,6 +1308,8 @@ function visitsHtml(): string {
   const list = all.filter((x) => !(x.to && x.id && (x.answer || x.failed) && starts.has(x.id))).reverse().slice(0, 8);
   if (!list.length) return "";
   const room = (id?: string) => roomsNow().find((r) => r.id === id)?.name ?? id ?? "";
+  // A visitor from another office is nobody here, so the log carries their name.
+  const visitor = (x: Visit) => (x.fromOffice ? `<b>${esc(x.fromName ?? t("visitStranger"))} (${esc(x.fromOffice)})</b>` : person(x.from));
   const person = (id?: string) => {
     const who = memberById(id);
     return who ? `<button class="link strong" data-person="${esc(who.id)}">${esc(who.name)}</button>` : `<b>${esc(t("visitStranger"))}</b>`;
@@ -1186,10 +1322,10 @@ function visitsHtml(): string {
       const end = x.answer || x.failed ? x : closing.get(x.id ?? "");
       const waiting = !end && Date.now() - Date.parse(x.at) < ASK_OPEN_MS;
       const how = end?.answer ? t("askAnswered", { a: end.answer }) : end?.failed ? t("askFailed", { why: end.failed }) : waiting ? t("askWaiting") : t("askNoAnswer");
-      return `<li class="asked" data-ask="${esc(x.id ?? "")}"><span class="grow">${person(x.from)} → ${person(x.to)} <span class="tag">${esc(t("askTag"))}</span><br/>
+      return `<li class="asked" data-ask="${esc(x.id ?? "")}"><span class="grow">${visitor(x)} → ${person(x.to)} <span class="tag">${esc(t("askTag"))}</span><br/>
         <span class="small muted">${esc(time(x.at))} · ${esc(t("askAsked", { q: x.ask ?? "" }))}</span><br/><span class="small ${end?.answer ? "" : "muted"}">${esc(how)}</span>${why}</span></li>`;
     }
-    return `<li><span class="grow">${person(x.from)} → ${esc(room(x.room))}<br/>
+    return `<li><span class="grow">${visitor(x)} → ${esc(room(x.room) || t("seatCommon"))}<br/>
       <span class="small muted">${esc(time(x.at))} · ${esc(visitWhat(x))}</span>${why}</span></li>`;
   }).join("")}</ul>`, asking);
 }
@@ -1363,7 +1499,7 @@ function personHtml(m: MemberView): string {
   if (isLead(m)) {
     // Nothing to make: the manager is not an agent of one job.
   } else if (rulesDraft && rulesDraft.memberId === m.id) {
-    parts.push(`<div class="card"><p class="small">${esc(t("rulesDraftTitle"))}</p>
+    parts.push(`<div class="card"><p class="small">${esc(t(m.profile || m.sessions.length ? "rulesDraftTitle" : "rulesWriteTitle"))}</p>
       <textarea id="rRules" rows="8">${esc(rulesDraft.rules)}</textarea>
       <label class="small muted">${esc(t("rulesNotes"))}<textarea id="rNotes" rows="4">${esc(rulesDraft.notes)}</textarea></label>
       ${m.profile ? "" : `<h4>${esc(t("toolPickTitle"))}</h4><p class="small muted">${esc(t("toolPickWhy", { name: m.name }))}</p>${toolSelect('id="rTool"', rulesDraft.tool)}
@@ -1392,6 +1528,11 @@ function personHtml(m: MemberView): string {
             ? `<div class="folders">${fl.map((f) => `<label class="check"><input type="checkbox" data-folder="${esc(f.path)}" ${f.on ? "checked" : ""}/> <b>${esc(f.label)}</b> <span class="small muted">${esc(t("folderConv", { n: f.conversations }))}</span>
                 ${f.others.length ? `<span class="small warn">${esc(t("folderShared", { names: f.others.join(", ") }))}</span>` : ""}</label>`).join("")}</div>`
             : `<p class="small muted">${esc(t("folderNone"))}</p>`}`);
+  } else if (!m.sessions.length) {
+    // Nothing to read rules from yet: the person writes them.
+    parts.push(`<p class="small">${esc(t("rulesNoneNew", { name: m.name }))}</p>
+      <button class="btn small" data-act="rulesWrite" ${v.agentTools.length ? "" : "disabled"}>${esc(t("rulesWrite"))}</button>
+      ${v.agentTools.length ? "" : `<p class="small muted">${esc(t("toolNoneAgents"))}</p>`}`);
   } else {
     parts.push(`<p class="small">${esc(t("rulesNone", { name: m.name }))}</p>
       <button class="btn small" data-act="rulesDraft" ${v.busy || !v.ai.length || !v.agentTools.length ? "disabled" : ""}>${esc(t("rulesMake"))}</button>
@@ -1412,6 +1553,9 @@ function personHtml(m: MemberView): string {
     ${roomsNow().length
       ? `<select data-seat-of="${esc(m.id)}"><option value="">${esc(t("seatCommon"))}</option>${roomsNow().map((r) => `<option value="${esc(r.id)}" ${r.id === seat ? "selected" : ""}>${esc(r.name)}</option>`).join("")}</select>`
       : `<p class="small muted">${esc(t("seatNone"))}</p>`}`);
+  const elsewhere = (view?.offices ?? []).filter((o) => !o.current);
+  if (elsewhere.length) parts.push(`<h3>${esc(t("moveTitle"))}</h3><p class="small muted">${esc(t("moveWhy", { name: m.name }))}</p>
+    <select data-move-of="${esc(m.id)}"><option value="">${esc(t("movePick"))}</option>${elsewhere.map((o) => `<option value="${esc(o.id)}">${esc(o.name || view?.settings.companyName || t("officeMain"))}</option>`).join("")}</select>`);
   // The manager keeps to its own folder.
   if (!isLead(m)) parts.push(`<h3>${esc(t("workTitle"))}</h3><p class="small muted">${esc(t("workWhy", { name: m.name }))}</p>
     ${wf ? (wf.length ? `<ul class="items">${wf.map((f, i) => `<li><span class="grow">${esc(f)}</span><button class="link danger" data-act="workRemove" data-i="${i}">${esc(t("workRemove"))}</button></li>`).join("")}</ul>` : `<p class="small muted">${esc(t("workNone"))}</p>`) : `<p class="small muted">${esc(t("loading"))}</p>`}
@@ -1800,7 +1944,8 @@ function render(force = false): void {
   if (!view) return;
   setLang(view.lang);
   setSceneLanguage(view.lang);
-  setCompanyName(view.settings.companyName ?? "");
+  // The wall sign names the office on screen; the first office goes by the company's name.
+  setCompanyName(view.offices?.find((o) => o.current)?.name || view.settings.companyName || "");
   applyTheme();
   document.documentElement.lang = view.lang;
   renderTop();
@@ -1856,6 +2001,11 @@ function panelChange(e: Event): void {
     if (f) f.on = el.checked;
     const on = list.filter((x) => x.on).map((x) => x.path);
     void act(() => api.setFolders(id, on)).then(() => toast(el.checked ? t("folderAdded", { folder: f?.label ?? "" }) : t("folderRemoved", { folder: f?.label ?? "" })));
+    return;
+  }
+  if (el.dataset.moveOf) {
+    moveTo(el.dataset.moveOf, el.value);
+    el.value = "";
     return;
   }
   if (el.dataset.seatOf) {
@@ -2042,6 +2192,10 @@ function panelClick(e: MouseEvent): void {
         render(true);
       });
       return;
+    case "rulesWrite":
+      if (!m) return;
+      rulesDraft = { memberId: m.id, rules: "", notes: "", traits: [], custom: "" };
+      return render(true);
     case "rulesEdit":
       if (m?.profile) rulesDraft = { memberId: m.id, rules: m.profile.rules.join("\n"), notes: m.profile.notes, tool: m.profile.tool, traits: m.profile.persona?.traits ?? [], custom: m.profile.persona?.custom ?? "" };
       return render(true);
@@ -2096,6 +2250,22 @@ function panelClick(e: MouseEvent): void {
     case "rulesRemove":
       if (m) void ask(t("rulesRemoveConfirm", { name: m.name }), t("rulesRemove")).then((ok) => ok && act(() => api.rulesRemove(m.id)));
       return;
+    case "build":
+      void buildFromHistory();
+      return;
+    case "hire": {
+      const value = (id: string) => (document.getElementById(id) as HTMLInputElement | null)?.value.trim() ?? "";
+      const name = value("hireName");
+      if (!name) return;
+      void act(() => api.addMember(name, value("hireRole"), value("hireFolder") || undefined)).then((r) => {
+        if (r === undefined) return;
+        toast(t("hired", { name }));
+        // The fields are emptied by drawing the panel again.
+        (document.activeElement as HTMLElement | null)?.blur();
+        render(true);
+      });
+      return;
+    }
     case "roomAdd": {
       const name = (document.getElementById("roomName") as HTMLInputElement | null)?.value.trim();
       if (!name) return;
@@ -2249,7 +2419,7 @@ function panelClick(e: MouseEvent): void {
         render(true);
       });
     case "reset":
-      void ask(t("setResetConfirm"), t("setReset")).then((ok) => {
+      void ask(t((view?.offices?.length ?? 0) > 1 ? "setResetOffice" : "setResetConfirm"), t("setReset")).then((ok) => {
         if (!ok) return;
         obStep = 1;
         mode = "home";

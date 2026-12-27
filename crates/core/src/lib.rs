@@ -6,6 +6,7 @@ pub mod handoff;
 pub mod jobs;
 pub mod launch;
 pub mod office;
+pub mod offices;
 pub mod staff;
 pub mod store;
 pub mod talk;

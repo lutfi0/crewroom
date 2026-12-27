@@ -97,7 +97,7 @@ fn follow(key: &str) -> Followed {
 
 /// What the phone is told about a conversation, so the person can see which one it is.
 fn about(app: &AppHandle, key: &str) -> Value {
-    let last = app.state::<AppState>().lock().last.clone();
+    let last = app.state::<AppState>().lock().scanned.clone();
     if let Some(s) = last.as_ref().and_then(|l| l.sessions.iter().find(|s| session_key(s) == key)) {
         // Crewroom's own first message (the brief) does not name a conversation.
         let said = s.prompts.iter().find(|p| !p.starts_with("Read ") && !p.starts_with("Re-read "));
@@ -144,7 +144,7 @@ pub(crate) fn current(app: &AppHandle, m: &CrewMember) -> Option<String> {
     }
     let open: Vec<String> = crate::term::open_keys().into_iter().filter(|k| mine.contains(k)).collect();
     let state = app.state::<AppState>();
-    let last = state.lock().last.clone();
+    let last = state.lock().scanned.clone();
     let theirs = last.iter().flat_map(|l| l.sessions.iter()).filter(|s| mine.contains(&session_key(s)));
     latest(theirs.clone().filter(|s| open.contains(&session_key(s))))
         .or_else(|| open.first().cloned())
@@ -161,7 +161,7 @@ fn latest<'a>(sessions: impl Iterator<Item = &'a Session>) -> Option<String> {
 /// The conversation as its history has it.
 fn talk(app: &AppHandle, key: &str) -> Vec<TalkTurn> {
     let state = app.state::<AppState>();
-    let Some(last) = state.lock().last.clone() else { return vec![] };
+    let Some(last) = state.lock().scanned.clone() else { return vec![] };
     let Some(s) = last.sessions.iter().find(|s| session_key(s) == key) else { return vec![] };
     crate::talks::read(s, &state.home, &crate::commands::picture_cache(app)).map(|t| t.to_vec()).unwrap_or_default()
 }
@@ -256,9 +256,9 @@ impl Chat {
     /// What a colleague is doing, for reading only: a job's conversation, or a member's latest one.
     pub fn watch(&self, app: &AppHandle, id: &str) -> Option<Value> {
         let state = app.state::<AppState>();
-        let crew = state.lock().crew.clone();
+        let members = crate::engine::everyone(app);
         let job = crewroom_core::jobs::get(&state.dir, id);
-        let m = crew.members.iter().find(|m| m.id == job.as_ref().map_or(id, |j| j.to.as_str()))?;
+        let m = members.iter().find(|m| m.id == job.as_ref().map_or(id, |j| j.to.as_str()))?;
         let key = match &job {
             Some(j) => j.key.clone(),
             None => self.key_for(app, m),

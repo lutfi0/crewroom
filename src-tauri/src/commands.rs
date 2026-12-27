@@ -7,6 +7,8 @@
 use crate::connect;
 use crate::engine::*;
 use crate::state::*;
+use crewroom_core::offices::{add_member, emptied, listed_elsewhere, load_all, may_see, move_member, office_dir, take_folders, Who};
+use crewroom_core::store::save_crew;
 use crewroom_core::focus::{focus_request, focus_session};
 use crewroom_core::handoff::{write_handoff, HandoffMember, HandoffOpts};
 use crewroom_core::jobs::{self, JobState};
@@ -33,13 +35,13 @@ use tauri::{AppHandle, Manager};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_opener::OpenerExt;
 
-type CmdResult = Result<Value, String>;
+pub(crate) type CmdResult = Result<Value, String>;
 
-fn es<E: std::fmt::Display>(e: E) -> String {
+pub(crate) fn es<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
 
-async fn run<F>(app: AppHandle, f: F) -> CmdResult
+pub(crate) async fn run<F>(app: AppHandle, f: F) -> CmdResult
 where
     F: FnOnce(&AppHandle) -> CmdResult + Send + 'static,
 {
@@ -167,8 +169,7 @@ fn mark_seen(app: &AppHandle, id: &str) {
 }
 
 fn snapshot(app: &AppHandle) -> (Crew, Option<std::sync::Arc<Last>>, Vec<Launcher>) {
-    let g = st(app).lock();
-    (g.crew.clone(), g.last.clone(), g.tools.clone())
+    snapshot_of(app, &current_office(app))
 }
 
 fn agent_launchers(tools: &[Launcher]) -> Vec<Launcher> {
@@ -196,6 +197,7 @@ pub async fn office_get(app: AppHandle) -> CmdResult {
 pub async fn onboard_build(app: AppHandle, mode: String, tool: Option<String>) -> CmdResult {
     run(app, move |app| {
         task(app, "building", || {
+            let office = current_office(app);
             let last = last_of(app).ok_or("still-reading")?;
             {
                 let mut g = st(app).lock();
@@ -227,7 +229,7 @@ pub async fn onboard_build(app: AppHandle, mode: String, tool: Option<String>) -
             crew.unplaced.extend(left);
             st(app).lock().last_ai_run = now_ms();
             let members = crew.members.len();
-            set_crew(app, crew)?;
+            set_office_crew(app, &office, crew)?;
             Ok(json!({ "members": members, "mode": mode_out, "warnings": warnings }))
         })
     })
@@ -249,8 +251,9 @@ pub async fn onboard_finish(app: AppHandle) -> CmdResult {
 pub async fn office_sort(app: AppHandle) -> CmdResult {
     run(app, |app| {
         task(app, "sorting", || {
-            let last = last_of(app).ok_or("still-reading")?;
-            let before = st(app).lock().crew.clone();
+            let office = current_office(app);
+            let (before, last, _) = snapshot_of(app, &office);
+            let last = last.ok_or("still-reading")?;
             let runner = make_runner(app);
             let lang = ai_language(lang_of(app));
             let r = staff(&before, &last.sessions, &StaffOptions { runner: as_dyn(&runner), language: Some(lang), ..Default::default() });
@@ -261,7 +264,7 @@ pub async fn office_sort(app: AppHandle) -> CmdResult {
                 StaffMode::None => "none",
             };
             let (new_members, assigned) = (r.new_members.len(), r.assigned);
-            set_crew(app, mark_placed(&before, &r.crew, if r.mode == StaffMode::Ai { PlacedBy::Ai } else { PlacedBy::Folder }, None))?;
+            save_sorted(app, &office, &before, &mark_placed(&before, &r.crew, if r.mode == StaffMode::Ai { PlacedBy::Ai } else { PlacedBy::Folder }, None))?;
             Ok(json!({ "newMembers": new_members, "assigned": assigned, "mode": mode }))
         })
     })
@@ -297,8 +300,10 @@ pub async fn member_update(app: AppHandle, id: String, patch: Value) -> CmdResul
 #[tauri::command]
 pub async fn member_merge(app: AppHandle, from: String, into: String) -> CmdResult {
     run(app, move |app| {
-        let crew = st(app).lock().crew.clone();
-        set_crew(app, merge_members(&crew, &from, &into, None).map_err(es)?)?;
+        update_crew(app, |crew| {
+            *crew = merge_members(crew, &from, &into, None).map_err(es)?;
+            Ok(())
+        })?;
         Ok(Value::Null)
     })
     .await
@@ -307,11 +312,14 @@ pub async fn member_merge(app: AppHandle, from: String, into: String) -> CmdResu
 #[tauri::command]
 pub async fn member_remove(app: AppHandle, id: String) -> CmdResult {
     run(app, move |app| {
-        let crew = st(app).lock().crew.clone();
-        for dir in member_of(&crew, &id)?.profile.as_ref().and_then(|p| p.folders.clone()).unwrap_or_default() {
+        let folders = update_crew(app, |crew| {
+            let folders = member_of(crew, &id)?.profile.as_ref().and_then(|p| p.folders.clone()).unwrap_or_default();
+            *crew = remove_member(crew, &id, None).map_err(es)?;
+            Ok(folders)
+        })?;
+        for dir in folders {
             let _ = remove_project_rules(Path::new(&dir), &id);
         }
-        set_crew(app, remove_member(&crew, &id, None).map_err(es)?)?;
         sync_agents(app);
         push(app);
         Ok(Value::Null)
@@ -325,14 +333,37 @@ pub async fn session_move(app: AppHandle, key: String, target: String) -> CmdRes
     run(app, move |app| {
         let last = last_of(app).ok_or("still-reading")?;
         if target == "new" {
-            let crew = st(app).lock().crew.clone();
+            let office = current_office(app);
+            let crew = snapshot_of(app, &office).0;
             let r = task(app, "hiring", || {
                 let runner = make_runner(app);
                 let lang = ai_language(lang_of(app));
                 hire_for_session(&crew, &key, &last.sessions, &HireOpts { runner: as_dyn(&runner), language: Some(lang), now: None }).map_err(es)
             })?;
-            set_crew(app, r.crew)?;
-            return Ok(json!({ "memberId": r.member_id }));
+            let hired = r.crew.members.iter().find(|m| m.id == r.member_id).cloned().ok_or("Unknown crew member.")?;
+            let dir = st(app).dir.clone();
+            let member_id = update_office(app, &office, |fresh| {
+                // Deleted or moved to another office while the person was being set up: nothing is taken.
+                let gone = fresh.unplaced.iter().any(|u| u.hidden == Some(true) && ref_key(&u.session) == key) || listed_elsewhere(&load_all(&dir), &office).contains(&key);
+                if gone {
+                    return Err("Unknown conversation.".into());
+                }
+                let mut hired = hired;
+                let base = hired.id.clone();
+                let mut i = 2;
+                while fresh.members.iter().any(|m| m.id == hired.id) {
+                    hired.id = format!("{base}-{i}");
+                    i += 1;
+                }
+                for m in fresh.members.iter_mut() {
+                    m.sessions.retain(|x| ref_key(x) != key);
+                }
+                fresh.unplaced.retain(|u| ref_key(&u.session) != key);
+                let id = hired.id.clone();
+                fresh.members.push(hired);
+                Ok(id)
+            })?;
+            return Ok(json!({ "memberId": member_id }));
         }
         let crew = st(app).lock().crew.clone();
         let to = crew.members.iter().find(|m| m.id == target);
@@ -342,7 +373,10 @@ pub async fn session_move(app: AppHandle, key: String, target: String) -> CmdRes
                 return Err(format!("other-ai:{}", tool_label_of(to)));
             }
         }
-        set_crew(app, move_session(&crew, &key, &target, &last.sessions, None).map_err(es)?)?;
+        update_crew(app, |crew| {
+            *crew = move_session(crew, &key, &target, &last.sessions, None).map_err(es)?;
+            Ok(())
+        })?;
         Ok(json!({ "memberId": if target == "none" { Value::Null } else { json!(target) } }))
     })
     .await
@@ -369,7 +403,7 @@ pub async fn member_open(app: AppHandle, id: String) -> CmdResult {
         let file: Option<String> = if need != BriefNeed::None {
             match agent.as_ref().map(|a| a.brief.clone()) {
                 Some(b) => Some(b),
-                None => save_profile_file(&s.dir, &m).map_err(es)?.map(|p| path_str(&p)),
+                None => save_profile_file(&dir_of_member(app, &m.id), &m).map_err(es)?.map(|p| path_str(&p)),
             }
         } else {
             None
@@ -559,7 +593,7 @@ fn same_dir(a: &str, b: &str) -> bool {
 /// A new conversation started here gets its real key once its tool has written it: the first
 /// conversation of that tool begun after the start, in the folder it was started in.
 pub fn adopt_new_terms(app: &AppHandle) {
-    let Some(last) = last_of(app) else { return };
+    let Some(last) = st(app).lock().scanned.clone() else { return };
     let mut news: Vec<(String, crate::term::NewTalk)> = crate::term::new_talks().into_iter().filter(|(_, n)| n.placeholder).collect();
     if news.is_empty() {
         return;
@@ -613,7 +647,8 @@ pub async fn term_new(app: AppHandle, member: Option<String>, tool: String, cols
 /// one errors with `no-prompt:<tool>`.
 pub(crate) fn new_term(app: &AppHandle, member: Option<String>, tool: String, cols: u16, rows: u16, cwd: Option<String>, prompt: Option<String>) -> CmdResult {
     {
-        let (crew, last, tools) = snapshot(app);
+        let office = member.as_deref().filter(|id| !id.is_empty()).map_or_else(|| current_office(app), |id| office_of_member(app, id));
+        let (crew, last, tools) = snapshot_of(app, &office);
         let ids: Vec<String> = tools.iter().map(|t| t.id.to_string()).collect();
         let empty = vec![];
         let sessions = last.as_ref().map(|l| &l.sessions).unwrap_or(&empty);
@@ -658,7 +693,7 @@ pub(crate) fn new_term(app: &AppHandle, member: Option<String>, tool: String, co
                 }
             }
             Some(m) if prompt.is_some() => {
-                let profile = save_profile_file(&st(app).dir, m).map_err(es)?.map(|p| path_str(&p));
+                let profile = save_profile_file(&dir_of_member(app, &m.id), m).map_err(es)?.map(|p| path_str(&p));
                 with_rules = profile.is_some();
                 let first = match &profile {
                     Some(p) => format!("{} {}", profile_prompt(p).split(" Then ").next().unwrap_or_default(), prompt.as_deref().unwrap_or_default()),
@@ -670,7 +705,7 @@ pub(crate) fn new_term(app: &AppHandle, member: Option<String>, tool: String, co
                 }
             }
             Some(m) => {
-                let profile = save_profile_file(&st(app).dir, m).map_err(es)?.map(|p| path_str(&p));
+                let profile = save_profile_file(&dir_of_member(app, &m.id), m).map_err(es)?.map(|p| path_str(&p));
                 with_rules = profile.is_some();
                 match start_plan(&l, profile.as_deref(), None) {
                     StartPlan::Terminal { command, paste: p } => {
@@ -724,7 +759,11 @@ pub(crate) fn new_term(app: &AppHandle, member: Option<String>, tool: String, co
 #[tauri::command]
 pub async fn lead_add(app: AppHandle) -> CmdResult {
     run(app, move |app| {
-        let folder = st(app).dir.join("manager");
+        // One manager across all offices.
+        if everyone(app).iter().any(|m| m.is_lead()) {
+            return Err("lead-exists".into());
+        }
+        let folder = crew_dir(app).join("manager");
         std::fs::create_dir_all(&folder).map_err(es)?;
         let words = if lang_of(app) == "tr" {
             LeadWords { name: "Yönetici", role: "Ekip yöneticisi", summary: "Ekibe iş dağıtır, işleri takip eder ve sana özetler." }
@@ -765,20 +804,32 @@ pub(crate) fn start_job(app: &AppHandle, id: &str, cols: u16, rows: u16, unatten
     if j.state != JobState::Asked {
         return Err("job-not-waiting".into());
     }
-    let (crew, _, tools) = snapshot(app);
+    let office = office_of_member(app, &j.to);
+    let (crew, _, tools) = snapshot_of(app, &office);
     let to = member_of(&crew, &j.to)?;
     let worker = to.name.clone();
-    let manager = crew.members.iter().find(|m| m.id == j.from).map(|m| m.name.clone()).unwrap_or_default();
+    let boss = everyone(app).into_iter().find(|m| m.id == j.from);
+    let manager = boss.as_ref().map(|m| m.name.clone()).unwrap_or_default();
     let failed = |e: String| {
         let _ = jobs::advance(&dir, id, &[JobState::Asked, JobState::Running], JobState::Failed, None, Some(&job_failure(&e)));
         push(app);
         e
     };
-    // The room may have been locked since the job was handed out.
-    if crewroom_core::rooms::locked_out(&crew, crew.members.iter().find(|m| m.id == j.from), to).is_some() {
-        return Err(failed("the worker's room was locked after the job was handed out".into()));
+    // The room may have been locked, or the office closed, since the job was handed out.
+    let all = offices_now(app);
+    let theirs = all.iter().position(|o| o.office.id == office).ok_or("unknown-office")?;
+    let manager_at = all.iter().enumerate().find_map(|(i, o)| {
+        let member = o.crew.as_ref()?.members.iter().find(|m| m.id == j.from)?;
+        Some(Who { office: i, member, how: String::new() })
+    });
+    if !may_see(&all, manager_at.as_ref(), theirs, to) {
+        return Err(failed("the worker's room was locked, or their office closed, after the job was handed out".into()));
     }
     if let Some(session) = j.session.clone() {
+        // It may have been moved to someone else since the job was handed out.
+        if !to.sessions.iter().any(|r| ref_key(r) == session) {
+            return Err(failed("that conversation no longer belongs to the worker".into()));
+        }
         let was_open = crate::term::is_open(&session);
         let mut opened = if was_open { json!({}) } else { open_talk(app, &session, cols, rows).map_err(&failed)? };
         jobs::advance(&dir, id, &[JobState::Asked], JobState::Running, Some(&session), None).map_err(es)?;
@@ -887,16 +938,17 @@ pub fn sync_jobs(app: &AppHandle) -> bool {
 fn notify_jobs(app: &AppHandle, fresh: &[jobs::Job]) {
     use tauri::Manager;
     use tauri_plugin_notification::NotificationExt;
-    let (crew, notify, lang) = {
+    let members = everyone(app);
+    let (notify, lang) = {
         let s = st(app);
         let g = s.lock();
-        (g.crew.clone(), g.settings.notify, s.lang(&g))
+        (g.settings.notify, s.lang(&g))
     };
     let focused = app.get_webview_window("main").and_then(|w| w.is_focused().ok()).unwrap_or(false);
     if !notify || focused {
         return;
     }
-    let name = |id: &str| crew.members.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_default();
+    let name = |id: &str| members.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_default();
     for j in fresh {
         let title = if lang == "tr" { format!("{} bir iş vermek istiyor", name(&j.from)) } else { format!("{} wants to hand out a job", name(&j.from)) };
         let task: String = j.task.chars().take(120).collect();
@@ -1041,7 +1093,7 @@ fn carry_on(app: &AppHandle, crew: &Crew, tools: &[Launcher], s: &Session) -> Re
     let file: Option<String> = match owner.filter(|_| need != BriefNeed::None) {
         Some(m) => match agent.as_ref().map(|a| a.brief.clone()) {
             Some(b) => Some(b),
-            None => save_profile_file(&st(app).dir, m).map_err(es)?.map(|p| path_str(&p)),
+            None => save_profile_file(&dir_of_member(app, &m.id), m).map_err(es)?.map(|p| path_str(&p)),
         },
         None => None,
     };
@@ -1090,7 +1142,12 @@ pub(crate) fn open_talk(app: &AppHandle, key: &str, cols: u16, rows: u16) -> Cmd
     if crate::term::is_open(key) {
         return crate::term::open(app, key, "", Path::new(""), cols, rows);
     }
-    let (crew, last, tools) = snapshot(app);
+    // The conversation may be one of another office's people (a job), so it is opened as theirs.
+    let office = offices_now(app)
+        .into_iter()
+        .find(|o| o.crew.as_ref().map_or(false, |c| c.members.iter().any(|m| m.sessions.iter().any(|r| ref_key(r) == key))))
+        .map_or_else(|| current_office(app), |o| o.office.id);
+    let (crew, last, tools) = snapshot_of(app, &office);
     let s = last.as_ref().and_then(|l| l.sessions.iter().find(|x| session_key(x) == key)).ok_or("gone")?;
     // Open in another window: starting it here too would have two writers on one conversation.
     if open_elsewhere(s, last.as_ref().map(|l| l.live.as_slice()).unwrap_or(&[])) {
@@ -1103,7 +1160,7 @@ pub(crate) fn open_talk(app: &AppHandle, key: &str, cols: u16, rows: u16) -> Cmd
     if let Some(id) = plan.member.filter(|_| opened["fresh"] == true) {
         // Carrying a conversation on counts as dealing with it, and the brief that went with it is noted.
         if plan.brief_sent {
-            update_crew(app, |crew| {
+            update_office(app, &office, |crew| {
                 for m in crew.members.iter_mut().filter(|m| m.id == id) {
                     for r in m.sessions.iter_mut().filter(|r| ref_key(r) == key) {
                         r.brief_at = Some(now_iso());
@@ -1251,7 +1308,6 @@ pub async fn member_ack(app: AppHandle, id: String) -> CmdResult {
 pub async fn session_hide(app: AppHandle, key: String, original: Option<bool>) -> CmdResult {
     run(app, move |app| {
         let last = last_of(app).ok_or("still-reading")?;
-        let crew = st(app).lock().crew.clone();
         // With `original`, the tool's own files of the conversation go to the Recycle Bin as well.
         let files = if original == Some(true) {
             let s = last.sessions.iter().find(|x| session_key(x) == key).ok_or("gone")?;
@@ -1263,10 +1319,17 @@ pub async fn session_hide(app: AppHandle, key: String, original: Option<bool>) -
         } else {
             vec![]
         };
-        let next = hide_session(&crew, &key, &last.sessions, None).map_err(es)?;
-        set_crew(app, next.clone())?;
+        let office = current_office(app);
+        let next = update_office(app, &office, |crew| {
+            *crew = hide_session(crew, &key, &last.sessions, None).map_err(es)?;
+            Ok(crew.clone())
+        })?;
         crate::term::close(&key);
-        crewroom_core::archive::forget_hidden(&next, &st(app).dir).map_err(es)?;
+        {
+            // An archive pass that started before would write the copy back.
+            let _disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
+            crewroom_core::archive::forget_hidden(&next, &office_dir(&st(app).dir, &office)).map_err(es)?;
+        }
         if !files.is_empty() {
             // A tool that was just stopped may hold its file a moment longer.
             let mut tries = 0;
@@ -1293,6 +1356,10 @@ pub async fn connect_set(app: AppHandle, on: bool) -> CmdResult {
         task(app, "connecting", || {
             let dir = st(app).dir.clone();
             if on {
+                // The helper opens unlocked rooms, so it waits until the rooms from before were locked.
+                if !st(app).lock().settings.room_access_opened {
+                    return Err("Crewroom could not read or save your crew, so it cannot connect yet. Restart Crewroom.".into());
+                }
                 let r = connect::connect(&dir)?;
                 st(app).lock().settings.connected = r.iter().any(|(_, ok)| *ok);
                 save_settings_now(app);
@@ -1374,8 +1441,7 @@ pub async fn member_start(app: AppHandle, id: String, requested: Option<String>)
             record(app);
             return Ok(json!({ "withRules": true, "pasted": false }));
         }
-        let dir = st(app).dir.clone();
-        let profile = save_profile_file(&dir, &m).map_err(es)?.map(|p| path_str(&p));
+        let profile = save_profile_file(&dir_of_member(app, &m.id), &m).map_err(es)?.map(|p| path_str(&p));
         // Freelancers have no rules file; a short brief still tells the new chat what the job is.
         let brief = format!("{}: {}{}", m.role, m.summary, cwd.as_ref().map(|c| format!(" (project folder: {c})")).unwrap_or_default());
         let r = start_work(l.id, cwd.as_deref().map(Path::new), profile.as_deref(), Some(&brief)).map_err(es)?;
@@ -1398,7 +1464,7 @@ pub async fn member_handoff(app: AppHandle, id: String) -> CmdResult {
             let runner = make_runner(app).ok_or("no-ai")?;
             let lang = ai_language(lang_of(app)).to_string();
             let note = write_handoff(&HandoffMember::from(&m), &s, &runner, &HandoffOpts { language: Some(lang), ..Default::default() }).map_err(es)?;
-            let path = save_handoff(&st(app).dir, &m.id, &note).map_err(es)?;
+            let path = save_handoff(&dir_of_member(app, &m.id), &m.id, &note).map_err(es)?;
             let mut o = Map::new();
             o.insert("path".into(), json!(path_str(&path)));
             o.insert("title".into(), json!(note.title));
@@ -1417,7 +1483,7 @@ pub async fn member_handoff(app: AppHandle, id: String) -> CmdResult {
 #[tauri::command]
 pub async fn handoff_start(app: AppHandle, launcher_id: String, path: String, cwd: Option<String>, member_id: Option<String>) -> CmdResult {
     run(app, move |app| {
-        let dir = st(app).dir.clone();
+        let dir = crew_dir(app);
         let p = Path::new(&path);
         if !p.starts_with(dir.join("handoffs")) || p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
             return Err("Not a Crewroom handoff note.".into());
@@ -1545,26 +1611,76 @@ pub async fn member_work_folders(app: AppHandle, id: String) -> CmdResult {
     .await
 }
 
+/// The folders a person may be given: real ones, each once, and nothing as wide as the home folder.
+fn work_folders_of(paths: &[String]) -> Result<Vec<String>, String> {
+    let home = norm_key(&path_str(&crewroom_core::paths::home_dir()));
+    let mut next: Vec<String> = vec![];
+    for p in paths.iter().map(|p| p.trim().trim_matches('"').trim()).filter(|p| !p.is_empty()) {
+        let path = Path::new(p);
+        if !path.is_dir() {
+            return Err(format!("not-a-folder:{p}"));
+        }
+        if path.parent().is_none() || norm_key(p) == home {
+            return Err(format!("too-broad:{p}"));
+        }
+        if !next.iter().any(|x| norm_key(x) == norm_key(p)) {
+            next.push(p.to_string());
+        }
+    }
+    Ok(next)
+}
+
+/// Moves a person, with their conversations and notes, into another office.
+#[tauri::command]
+pub async fn member_move(app: AppHandle, id: String, office: String) -> CmdResult {
+    run(app, move |app| {
+        // Nothing else that saves a crew runs meanwhile, or it could bring the person back.
+        task(app, "moving", || {
+            let m = everyone(app).into_iter().find(|m| m.id == id).ok_or("Unknown crew member.")?;
+            let talking = crate::term::open_keys().iter().any(|k| m.sessions.iter().any(|r| &ref_key(r) == k)) || crate::term::new_talks().iter().any(|(_, n)| n.member.as_deref() == Some(id.as_str()));
+            let working = jobs::all_jobs(&st(app).dir).iter().any(|j| j.to == id && matches!(j.state, JobState::Running | JobState::Stuck | JobState::Stopping | JobState::Asked));
+            if talking || working {
+                return Err("move-busy".into());
+            }
+            let root = st(app).dir.clone();
+            crate::offices::change_on_disk(app, || move_member(&root, &id, &office).map_err(es))?;
+            Ok(Value::Null)
+        })
+    })
+    .await
+}
+
+/// Adds a person by hand, with an empty history. -> { id }
+#[tauri::command]
+pub async fn member_add(app: AppHandle, name: String, role: String, folder: Option<String>) -> CmdResult {
+    run(app, move |app| {
+        let folder = work_folders_of(&folder.into_iter().collect::<Vec<_>>())?.pop();
+        let office = current_office(app);
+        let root = st(app).dir.clone();
+        let mut id = String::new();
+        crate::offices::change_on_disk(app, || {
+            let all = load_all(&root);
+            let at = all.iter().position(|o| o.office.id == office).ok_or("unknown-office")?;
+            let (next, new) = add_member(&all, at, &name, &role, folder.as_deref()).map_err(es)?;
+            // The new owner is saved first, so a failure never leaves the folder with nobody.
+            save_crew(&all[at].dir, &next).map_err(es)?;
+            take_folders(&root, &office, &folder.iter().cloned().collect::<Vec<_>>()).map_err(es)?;
+            id = new;
+            Ok(())
+        })?;
+        Ok(json!({ "id": id }))
+    })
+    .await
+}
+
 /// Sets the folders assigned to a member. Each must be an existing folder, not the home folder or a drive root,
 /// and is then removed from any other member so a folder has one owner.
 #[tauri::command]
 pub async fn member_set_work_folders(app: AppHandle, id: String, paths: Vec<String>) -> CmdResult {
     run(app, move |app| {
-        let home = norm_key(&path_str(&crewroom_core::paths::home_dir()));
-        let mut next: Vec<String> = vec![];
-        for p in paths.iter().map(|p| p.trim().trim_matches('"').trim()).filter(|p| !p.is_empty()) {
-            let path = Path::new(p);
-            if !path.is_dir() {
-                return Err(format!("not-a-folder:{p}"));
-            }
-            if path.parent().is_none() || norm_key(p) == home {
-                return Err(format!("too-broad:{p}"));
-            }
-            if !next.iter().any(|x| norm_key(x) == norm_key(p)) {
-                next.push(p.to_string());
-            }
-        }
-        update_crew(app, |crew| {
+        let next = work_folders_of(&paths)?;
+        let office = current_office(app);
+        update_office(app, &office, |crew| {
             if !crew.members.iter().any(|x| x.id == id) {
                 return Err("Unknown crew member.".into());
             }
@@ -1583,6 +1699,8 @@ pub async fn member_set_work_folders(app: AppHandle, id: String, paths: Vec<Stri
             }
             Ok(())
         })?;
+        let root = st(app).dir.clone();
+        crate::offices::change_on_disk(app, || take_folders(&root, &office, &next).map_err(es))?;
         Ok(Value::Null)
     })
     .await
@@ -1719,11 +1837,20 @@ pub async fn settings_set(app: AppHandle, patch: Value) -> CmdResult {
 #[tauri::command]
 pub async fn crew_reset(app: AppHandle) -> CmdResult {
     run(app, |app| {
-        let dir = st(app).dir.clone();
+        let office = current_office(app);
+        let dir = office_dir(&st(app).dir, &office);
         let _ = std::fs::copy(crewroom_core::store::crew_file(&dir), dir.join(format!("crew.backup-{}.json", now_ms())));
-        st(app).lock().settings.onboarded = false;
-        save_settings_now(app);
-        set_crew(app, empty_crew(None))?;
+        if load_all(&st(app).dir).len() > 1 {
+            // Only this office is emptied; the app stays set up and its conversations stay its own.
+            update_office(app, &office, |crew| {
+                *crew = emptied(crew);
+                Ok(())
+            })?;
+        } else {
+            st(app).lock().settings.onboarded = false;
+            save_settings_now(app);
+            set_office_crew(app, &office, empty_crew(None))?;
+        }
         Ok(Value::Null)
     })
     .await
@@ -1733,10 +1860,13 @@ pub async fn crew_reset(app: AppHandle) -> CmdResult {
 #[tauri::command]
 pub async fn room_add(app: AppHandle, name: String) -> CmdResult {
     run(app, move |app| {
-        let crew = st(app).lock().crew.clone();
-        let dir = st(app).dir.clone();
-        let (next, id) = crewroom_core::rooms::add_room_avoiding(&crew, &name, None, &|id| crewroom_core::archive::room_notes_exist(&dir, id)).map_err(es)?;
-        set_crew(app, next)?;
+        let office = current_office(app);
+        let dir = office_dir(&st(app).dir, &office);
+        let id = update_office(app, &office, |crew| {
+            let (next, id) = crewroom_core::rooms::add_room_avoiding(crew, &name, None, &|id| crewroom_core::archive::room_notes_exist(&dir, id)).map_err(es)?;
+            *crew = next;
+            Ok(id)
+        })?;
         Ok(json!({ "roomId": id }))
     })
     .await
@@ -1745,8 +1875,10 @@ pub async fn room_add(app: AppHandle, name: String) -> CmdResult {
 #[tauri::command]
 pub async fn room_rename(app: AppHandle, id: String, name: String) -> CmdResult {
     run(app, move |app| {
-        let crew = st(app).lock().crew.clone();
-        set_crew(app, crewroom_core::rooms::rename_room(&crew, &id, &name, None).map_err(es)?)?;
+        update_crew(app, |c| {
+            *c = crewroom_core::rooms::rename_room(c, &id, &name, None).map_err(es)?;
+            Ok(())
+        })?;
         Ok(Value::Null)
     })
     .await
@@ -1756,8 +1888,10 @@ pub async fn room_rename(app: AppHandle, id: String, name: String) -> CmdResult 
 #[tauri::command]
 pub async fn room_lock(app: AppHandle, id: String, locked: bool) -> CmdResult {
     run(app, move |app| {
-        let crew = st(app).lock().crew.clone();
-        set_crew(app, crewroom_core::rooms::lock_room(&crew, &id, locked, None).map_err(es)?)?;
+        update_crew(app, |c| {
+            *c = crewroom_core::rooms::lock_room(c, &id, locked, None).map_err(es)?;
+            Ok(())
+        })?;
         Ok(Value::Null)
     })
     .await
@@ -1767,8 +1901,10 @@ pub async fn room_lock(app: AppHandle, id: String, locked: bool) -> CmdResult {
 #[tauri::command]
 pub async fn room_remove(app: AppHandle, id: String) -> CmdResult {
     run(app, move |app| {
-        let crew = st(app).lock().crew.clone();
-        set_crew(app, crewroom_core::rooms::remove_room(&crew, &id, None).map_err(es)?)?;
+        update_crew(app, |c| {
+            *c = crewroom_core::rooms::remove_room(c, &id, None).map_err(es)?;
+            Ok(())
+        })?;
         Ok(Value::Null)
     })
     .await
@@ -1778,13 +1914,14 @@ pub async fn room_remove(app: AppHandle, id: String) -> CmdResult {
 #[tauri::command]
 pub async fn floor_save(app: AppHandle, floor: Option<Value>) -> CmdResult {
     run(app, move |app| {
-        let mut crew = st(app).lock().crew.clone();
-        match floor {
-            Some(f) if f.to_string().len() > 100_000 => return Err("the floor plan is too large".into()),
-            Some(f) => crew.extra.insert("floor".into(), f),
-            None => crew.extra.remove("floor"),
-        };
-        set_crew(app, crew)?;
+        update_crew(app, |crew| {
+            match floor {
+                Some(f) if f.to_string().len() > 100_000 => return Err("the floor plan is too large".into()),
+                Some(f) => crew.extra.insert("floor".into(), f),
+                None => crew.extra.remove("floor"),
+            };
+            Ok(())
+        })?;
         Ok(Value::Null)
     })
     .await
@@ -1794,9 +1931,11 @@ pub async fn floor_save(app: AppHandle, floor: Option<Value>) -> CmdResult {
 #[tauri::command]
 pub async fn member_seat(app: AppHandle, id: String, room: Option<String>) -> CmdResult {
     run(app, move |app| {
-        let crew = st(app).lock().crew.clone();
         let room = room.as_deref().filter(|r| !r.is_empty());
-        set_crew(app, crewroom_core::rooms::seat_member(&crew, &id, room, None).map_err(es)?)?;
+        update_crew(app, |c| {
+            *c = crewroom_core::rooms::seat_member(c, &id, room, None).map_err(es)?;
+            Ok(())
+        })?;
         Ok(Value::Null)
     })
     .await
@@ -1808,7 +1947,7 @@ pub async fn room_notes(app: AppHandle, id: String) -> CmdResult {
     run(app, move |app| {
         let crew = st(app).lock().crew.clone();
         let room = crew.rooms.iter().find(|r| r.id == id).ok_or("Unknown room.")?;
-        let file = crewroom_core::archive::room_notes_file(&st(app).dir, room).map_err(es)?;
+        let file = crewroom_core::archive::room_notes_file(&crew_dir(app), room).map_err(es)?;
         app.opener().open_path(path_str(&file), None::<&str>).map_err(es)?;
         Ok(Value::Null)
     })
@@ -1914,7 +2053,7 @@ pub async fn remote_open(app: AppHandle) -> CmdResult {
 pub async fn open_archive(app: AppHandle) -> CmdResult {
     run(app, |app| {
         archive_forced_wait(app);
-        let dir = crewroom_core::archive::archive_dir(&st(app).dir);
+        let dir = crewroom_core::archive::archive_dir(&crew_dir(app));
         open_path(app, &dir)
     })
     .await
@@ -1939,7 +2078,7 @@ fn uri_encode(s: &str) -> String {
 pub async fn open_obsidian(app: AppHandle) -> CmdResult {
     run(app, |app| {
         archive_forced_wait(app);
-        let dir = crewroom_core::archive::archive_dir(&st(app).dir);
+        let dir = crewroom_core::archive::archive_dir(&crew_dir(app));
         std::fs::create_dir_all(&dir).map_err(es)?;
         let url = format!("obsidian://open?path={}", uri_encode(&path_str(&dir)));
         if app.opener().open_url(url, None::<&str>).is_err() {

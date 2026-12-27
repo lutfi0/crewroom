@@ -81,12 +81,12 @@ fn record(file: &Path, line: &Value) {
 /// What the phone's status screen shows: the crew and the jobs still open.
 fn status(app: &AppHandle) -> Value {
     let state = app.state::<AppState>();
-    let (crew, members) = {
+    let members = {
         let g = state.lock();
-        let members = g.last.as_ref().map(|last| office(&g, last, now_ms()).members).unwrap_or_default();
-        (g.crew.clone(), members)
+        g.last.as_ref().map(|last| office(&g, last, now_ms()).members).unwrap_or_default()
     };
-    let name = |id: &str| crew.members.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_default();
+    let everyone = crate::engine::everyone(app);
+    let name = |id: &str| everyone.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_default();
     let jobs: Vec<Value> = jobs::all_jobs(&state.dir)
         .iter()
         // What finished today stays, so what it did can still be read.

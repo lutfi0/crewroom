@@ -67,7 +67,9 @@ pub fn read_turns(session: &Session, opts: &ReadTurnsOpts) -> Result<Vec<Turn>> 
         return Ok(turns);
     }
 
-    for line in fs.lines(file)? {
+    let parts = if session.tool == ToolId::Codex { rollout_parts(fs, file, &session.id) } else { vec![file.to_path_buf()] };
+    for part in &parts {
+      for line in fs.lines(part)? {
         let Some(j) = parse_line(&line) else { continue };
         if session.tool == ToolId::ClaudeCode {
             if j["isSidechain"] == true || j["isMeta"] == true {
@@ -90,8 +92,25 @@ pub fn read_turns(session: &Session, opts: &ReadTurnsOpts) -> Result<Vec<Turn>> 
                 _ => {}
             }
         }
+      }
     }
     Ok(turns)
+}
+
+/// A long Codex conversation goes on in further files named after the same id (`<id>_<segment>`);
+/// `file` is only the latest one. All of them, oldest first.
+fn rollout_parts(fs: &SafeFs, file: &Path, id: &str) -> Vec<PathBuf> {
+    let (whole, part) = (format!("{id}.jsonl"), format!("{id}_"));
+    let ours = |n: &str| n.starts_with("rollout-") && (n.ends_with(&whole) || (n.contains(&part) && n.ends_with(".jsonl")));
+    let store = |a: &&Path| a.file_name().map_or(false, |n| n == "sessions" || n == "archived_sessions");
+    let mut found = match file.ancestors().find(store).and_then(Path::parent) {
+        Some(home) => ["archived_sessions", "sessions"].iter().flat_map(|d| fs.list_files(&home.join(d), true, Some(&ours))).collect(),
+        None => Vec::new(),
+    };
+    if !found.iter().any(|p: &PathBuf| p.file_name() == file.file_name()) {
+        found.push(file.to_path_buf());
+    }
+    found
 }
 
 /// Keeps the first request and as many of the latest turns as fit. `max_chars` defaults to 60000.
@@ -248,6 +267,25 @@ mod tests {
 
     fn turn(role: &str, text: String) -> Turn {
         Turn { role: role.into(), text }
+    }
+
+    #[test]
+    fn a_codex_conversation_continued_in_more_files_is_read_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let line = |text: &str| format!(r#"{{"type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"{text}"}}]}}}}"#);
+        let put = |path: &str, text: &str| {
+            let p = tmp.path().join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, line(text)).unwrap();
+            p
+        };
+        put("sessions/2026/12/12/rollout-2026-12-12T10-00-00-aaa.jsonl", "First");
+        let last = put("sessions/2026/12/24/rollout-2026-12-24T10-00-00-aaa_seg2.jsonl", "Second");
+        put("sessions/2026/12/20/rollout-2026-12-20T10-00-00-aaab.jsonl", "Someone else's");
+        let s = crate::readers::common::empty_session("aaa", ToolId::Codex, &last);
+        let fs = SafeFs::new([tmp.path().to_path_buf()]);
+        let turns = read_turns(&s, &ReadTurnsOpts { fs: Some(&fs), ..Default::default() }).unwrap();
+        assert_eq!(turns.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["First", "Second"]);
     }
 
     #[test]

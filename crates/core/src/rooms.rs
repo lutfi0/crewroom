@@ -180,6 +180,12 @@ pub struct Visit {
     /// The visitor's own room; None when they came from the common area.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_room: Option<String>,
+    /// The visitor's office, by name, when the look came from another office.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_office: Option<String>,
+    /// Set with `from_office`: that office's people are unknown in this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_name: Option<String>,
     /// The room that was visited; empty when a colleague in the common area was asked.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub room: String,

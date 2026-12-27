@@ -31,14 +31,14 @@ pub fn lasting(option: &str) -> bool {
 /// Who is asking: the manager's terminal and those of jobs at work.
 fn asks(app: &AppHandle) -> Vec<Ask> {
     let state = app.state::<AppState>();
-    let crew = state.lock().crew.clone();
-    let name = |id: &str| crew.members.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_default();
+    let members = crate::engine::everyone(app);
+    let name = |id: &str| members.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_default();
     let mut keys: Vec<(String, String)> = jobs::all_jobs(&state.dir)
         .into_iter()
         .filter(|j| matches!(j.state, JobState::Running | JobState::Stuck | JobState::Done))
         .filter_map(|j| j.key.map(|k| (k, name(&j.to))))
         .collect();
-    if let Some(m) = crew.members.iter().find(|m| m.is_lead()) {
+    if let Some(m) = members.iter().find(|m| m.is_lead()) {
         if let Some(k) = super::chat::current(app, m) {
             keys.push((k, m.name.clone()));
         }
@@ -56,8 +56,8 @@ fn asks(app: &AppHandle) -> Vec<Ask> {
 /// The questions on screens here and, when jobs do not start by themselves, those waiting for Start.
 pub fn view(app: &AppHandle) -> Value {
     let state = app.state::<AppState>();
-    let crew = state.lock().crew.clone();
-    let name = |id: &str| crew.members.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_default();
+    let members = crate::engine::everyone(app);
+    let name = |id: &str| members.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_default();
     let by_hand = !crate::away::auto_start(app);
     let waiting: Vec<Value> = jobs::all_jobs(&state.dir)
         .iter()

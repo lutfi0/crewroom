@@ -194,6 +194,12 @@ h3.hot { color: var(--hot); }
 .swatch { display: flex; align-items: center; gap: 8px; font-size: 12px; cursor: pointer; }
 .swatch input { width: 34px; height: 26px; padding: 0; border: 2px solid var(--line); background: var(--card); cursor: pointer; }
 
+/* Office tabs share the bar: they scroll when there are many, and the counts (also in the side panel) give way. */
+.offices { min-width: 0; overflow-x: auto; }
+.views .tab { white-space: nowrap; }
+#panel { overflow-wrap: anywhere; }
+@media (max-width: 1500px) { #top:has(#offices:not([hidden])) :is(.counts, .version) { display: none; } }
+
 /* ---------- smaller windows ---------- */
 @media (max-width: 1320px) {
   #top { gap: 12px; }
@@ -290,6 +296,11 @@ p.idle { color: var(--muted); font-style: italic; }
 /* ---------- desk: every conversation in a list, the open one read as a chat ---------- */
 .views { display: flex; }
 .views[hidden] { display: none; }
+.offices .tab { display: flex; align-items: center; gap: 4px; max-width: 160px; white-space: nowrap; overflow: hidden; }
+.officemenu { position: fixed; z-index: 30; display: flex; flex-direction: column; gap: 6px; background: var(--paper); border: 3px solid var(--line); box-shadow: 4px 4px 0 var(--line); padding: 8px; }
+.askbox input[type="text"] { width: 100%; margin: 0 0 18px; }
+.askpicks { max-height: 180px; overflow: auto; margin: 0 0 18px; }
+.askpicks .askcheck { margin: 0 0 6px; }
 .views .tab { background: var(--card); border: 2px solid var(--line); padding: 3px 12px; font-size: 12px; font-weight: 700; cursor: pointer; }
 .views .tab + .tab { border-left: 0; }
 .views .tab.on { background: var(--accent); color: var(--on-accent); }

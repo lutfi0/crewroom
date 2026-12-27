@@ -18,6 +18,9 @@ export interface EditorHost {
   seat(id: string, room: string | undefined): void;
 }
 
+/** A member moved to another room by dragging the desk. */
+export interface Seated { id: string; from?: string; to?: string }
+
 const esc = (s: string) => s.replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
 type Tool = "move" | "paint" | "door" | "style" | "add" | "delete";
 const KINDS = ["plant", "couch", "rug", "shelf", "table", "meeting", "board"] as const;
@@ -31,17 +34,15 @@ export function createEditor(host: EditorHost) {
   let tool: Tool = "move";
   let area = COMMON;
   let floorStyle = "", wallStyle = "", kind: string = KINDS[0];
-  let history: { floor: Floor; seats: Record<string, string | undefined> }[] = [];
-  let seatsBefore: Record<string, string | undefined> = {};
+  let history: { floor: Floor; seat?: Seated }[] = [];
   let from: [number, number] | undefined;
   /** The border being pulled, and the floor as it was before. */
   let pull: { edge: Edge; floor: Floor } | undefined;
 
   const map = () => editFloor()!.map!;
   /** Takes a changed floor into the draft, remembering the one before for Undo. */
-  function change(next: Floor, before = editFloor()!): void {
-    history.push({ floor: before, seats: seatsBefore });
-    seatsBefore = host.seats();
+  function change(next: Floor, before = editFloor()!, seat?: Seated): void {
+    history.push({ floor: before, seat });
     editFloor(next);
     host.refresh();
     render();
@@ -58,11 +59,12 @@ export function createEditor(host: EditorHost) {
     const canvas = host.wrap.querySelector<HTMLElement>("#office");
     if (canvas) canvas.style.top = on ? `${bar.offsetHeight + 8}px` : "";
   };
-  /** Puts everyone back where they sat at that moment. */
-  function reseat(seats: Record<string, string | undefined>): void {
+  /** Takes back the moves the editor made, and no others: someone moved since then stays where they are. */
+  function reseat(moves: (Seated | undefined)[]): void {
+    const back = new Map<string, Seated>();
+    for (const s of moves) if (s) back.set(s.id, { id: s.id, from: back.get(s.id)?.from ?? s.from, to: s.to });
     const now = host.seats();
-    for (const id of Object.keys(seats)) if (now[id] !== seats[id]) host.seat(id, seats[id]);
-    seatsBefore = seats;
+    for (const s of back.values()) if (now[s.id] === s.to && s.from !== s.to) host.seat(s.id, s.from);
   }
   const warning = () => {
     const full = noSpace();
@@ -107,7 +109,6 @@ export function createEditor(host: EditorHost) {
   function begin(): boolean {
     if (!editStart()) return false;
     on = true;
-    seatsBefore = host.seats();
     history = [];
     host.refresh();
     render();
@@ -135,12 +136,12 @@ export function createEditor(host: EditorHost) {
       const last = history.pop();
       if (last) {
         editFloor(last.floor);
-        reseat(last.seats);
+        reseat([last.seat]);
       }
       host.refresh();
       render();
     } else if (act === "cancel") {
-      if (history[0]) reseat(history[0].seats);
+      reseat(history.map((h) => h.seat));
       stop();
     }
     else if (act === "save") {
@@ -225,7 +226,7 @@ export function createEditor(host: EditorHost) {
       changeMap(paint(m, ax, ay, bx, by, paintChar(m)));
     },
     /** A desk or a piece was let go with the move tool. */
-    moved: (next: Floor, before: Floor) => change(next, before),
+    moved: (next: Floor, before: Floor, seat?: Seated) => change(next, before, seat),
     refresh: render,
   };
 }

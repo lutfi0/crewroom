@@ -69,6 +69,8 @@ pub struct ArchiveOptions {
     pub home: Option<PathBuf>,
     /// Characters kept per message (default 100000).
     pub max_length: Option<usize>,
+    /// Conversations that are another office's: a copy of one kept here is removed.
+    pub gone: Vec<String>,
 }
 
 /// The crew member a conversation belongs to, for its front matter.
@@ -114,6 +116,10 @@ pub fn archive_dir(data_dir: &Path) -> PathBuf {
 }
 
 fn custom_vault_dir(data_dir: &Path) -> Option<PathBuf> {
+    // Settings belong to the whole app: another office (`<root>/offices/<id>`) gets its own folder in the vault.
+    if let Some((root, id)) = data_dir.parent().filter(|p| p.ends_with("offices")).and_then(|p| Some((p.parent()?, data_dir.file_name()?))) {
+        return custom_vault_dir(root).map(|v| v.join("offices").join(id));
+    }
     let text = fs::read_to_string(data_dir.join("settings.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
     let p = PathBuf::from(v.get("vaultPath")?.as_str()?.trim());
@@ -283,7 +289,7 @@ pub fn archive(sessions: &[Session], crew: &Crew, data_dir: &Path, opts: &Archiv
     let mut unchanged = 0;
     // Deleted conversations leave the archive too.
     let hidden = hidden_sessions(crew);
-    for key in &hidden {
+    for key in hidden.iter().chain(&opts.gone) {
         if let Some(e) = index.sessions.remove(key) {
             let _ = fs::remove_file(dir.join(&e.file));
         }
@@ -577,6 +583,46 @@ pub fn read_member_notes(data_dir: &Path, member_id: &str) -> Option<String> {
         return None;
     }
     read_notes(&archive_dir(data_dir).join("notes").join(format!("{member_id}.md")))
+}
+
+/// Copies one person's archived conversations and notes into another office's archive. Safe to repeat.
+pub fn copy_person(from: &Path, to: &Path, member_id: &str, keys: &[String]) -> Result<()> {
+    let (old, new) = (archive_dir(from), archive_dir(to));
+    let index = load_index(&old);
+    let mut next = load_index(&new);
+    for key in keys {
+        let Some(e) = index.sessions.get(key) else { continue };
+        let target = new.join(&e.file);
+        fs::create_dir_all(target.parent().unwrap_or(&new))?;
+        if old.join(&e.file).exists() {
+            fs::copy(old.join(&e.file), &target)?;
+        }
+        next.sessions.insert(key.clone(), e.clone());
+    }
+    let notes = old.join("notes").join(format!("{member_id}.md"));
+    if safe_id(member_id) && notes.exists() {
+        fs::create_dir_all(new.join("notes"))?;
+        fs::copy(&notes, new.join("notes").join(format!("{member_id}.md")))?;
+    }
+    save(&new.join("index.json"), &serde_json::to_string_pretty(&next)?)
+}
+
+/// Removes one person's archived conversations and notes from an office they left. Safe to repeat.
+pub fn drop_person(from: &Path, member_id: &str, keys: &[String]) -> Result<()> {
+    let dir = archive_dir(from);
+    let mut index = load_index(&dir);
+    for key in keys {
+        if let Some(e) = index.sessions.remove(key) {
+            let _ = fs::remove_file(dir.join(&e.file));
+        }
+    }
+    if safe_id(member_id) {
+        let _ = fs::remove_file(dir.join("notes").join(format!("{member_id}.md")));
+    }
+    if dir.join("index.json").exists() {
+        save(&dir.join("index.json"), &serde_json::to_string_pretty(&index)?)?;
+    }
+    Ok(())
 }
 
 /// The notes a person wrote for a room, or None while the file is missing or still the template.
@@ -886,7 +932,7 @@ mod tests {
         let mut crew = empty_crew(None);
         crew.members.push(member("ada", "Ada", "Game Programmer", main));
 
-        let opts = ArchiveOptions { home: Some(h.path().to_path_buf()), max_length: None };
+        let opts = ArchiveOptions { home: Some(h.path().to_path_buf()), max_length: None, ..Default::default() };
         let r = archive(&sessions, &crew, data.path(), &opts).unwrap();
         assert!(r.written > 0);
         let dir = archive_dir(data.path());
@@ -921,7 +967,7 @@ mod tests {
         let h = make_home();
         let data = tempfile::tempdir().unwrap();
         let sessions = scan_home(h.path());
-        let opts = ArchiveOptions { home: Some(h.path().to_path_buf()), max_length: None };
+        let opts = ArchiveOptions { home: Some(h.path().to_path_buf()), max_length: None, ..Default::default() };
         let crew = empty_crew(None);
         let first = archive(&sessions, &crew, data.path(), &opts).unwrap();
         assert!(first.written > 0);
@@ -940,7 +986,7 @@ mod tests {
         let h = make_home();
         let data = tempfile::tempdir().unwrap();
         let sessions = scan_home(h.path());
-        let opts = ArchiveOptions { home: Some(h.path().to_path_buf()), max_length: None };
+        let opts = ArchiveOptions { home: Some(h.path().to_path_buf()), max_length: None, ..Default::default() };
         let mut crew = empty_crew(None);
         archive(&sessions, &crew, data.path(), &opts).unwrap();
         let main = sessions.iter().find(|s| s.id == "s-main").unwrap();
@@ -954,7 +1000,7 @@ mod tests {
         let h = make_home();
         let data = tempfile::tempdir().unwrap();
         let sessions = scan_home(h.path());
-        let opts = ArchiveOptions { home: Some(h.path().to_path_buf()), max_length: None };
+        let opts = ArchiveOptions { home: Some(h.path().to_path_buf()), max_length: None, ..Default::default() };
         let main = sessions.iter().find(|s| s.id == "s-main").unwrap();
         let mut crew = empty_crew(None);
         let mut m = CrewMember {
@@ -1002,5 +1048,29 @@ mod tests {
         assert_eq!(fold_text("Ğüş \u{131}stanbul"), "gus istanbul");
         assert_eq!(slug("Menü Çalışması!"), "menu-calismasi");
         assert_eq!(slug("???"), "conversation");
+    }
+
+    #[test]
+    fn another_office_keeps_its_archive_under_the_chosen_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let office = t.path().join("offices").join("studio");
+        assert_eq!(archive_dir(&office), office.join("archive"));
+        let vault = t.path().join("vault");
+        fs::write(t.path().join("settings.json"), serde_json::json!({ "vaultPath": vault }).to_string()).unwrap();
+        assert_eq!(archive_dir(t.path()), vault);
+        assert_eq!(archive_dir(&office), vault.join("offices").join("studio"));
+    }
+
+    #[test]
+    fn a_conversation_that_is_now_another_offices_leaves_this_archive() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = archive_dir(t.path());
+        fs::create_dir_all(dir.join("codex")).unwrap();
+        fs::write(dir.join("codex").join("x.md"), "text").unwrap();
+        fs::write(dir.join("index.json"), serde_json::json!({"version": 1, "sessions": {"codex:x": {"file": "codex/x.md", "stamp": "s", "tool": "codex"}}}).to_string()).unwrap();
+        let opts = ArchiveOptions { gone: vec!["codex:x".into()], ..Default::default() };
+        archive(&[], &crate::staff::crew::empty_crew(None), t.path(), &opts).unwrap();
+        assert!(!dir.join("codex").join("x.md").exists());
+        assert!(!fs::read_to_string(dir.join("index.json")).unwrap().contains("codex:x"));
     }
 }

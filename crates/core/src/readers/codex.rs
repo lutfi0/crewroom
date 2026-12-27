@@ -180,8 +180,12 @@ fn absorb(a: &mut Session, b: Session) {
 }
 
 /// When a person attaches files, Codex wraps the message as "# Files mentioned by the user: ...
-/// ## My request: <what they typed>". Keep only what they typed.
+/// ## My request: <what they typed>". Keep only what they typed. What they said aloud comes as
+/// "<realtime_delegation><input>..."; the closing summary there has a <source> first and is Codex's own.
 pub fn typed_part(text: &str) -> String {
+    if let Some(said) = text.strip_prefix("<realtime_delegation>").and_then(|t| t.trim_start().strip_prefix("<input>")) {
+        return said.split("</input>").next().unwrap_or("").trim().to_string();
+    }
     if !text.starts_with("# Files mentioned by the user") {
         return text.to_string();
     }
@@ -219,6 +223,7 @@ fn read_one(fs: &SafeFs, file: &Path, home: &str) -> Result<Session> {
     let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let mut s = empty_session(stem.strip_prefix("rollout-").unwrap_or(&stem), ToolId::Codex, file);
     let mut first_typed: Option<String> = None;
+    let mut headed = false;
     let mut is_sub = false;
     let mut bad_lines = 0;
 
@@ -238,6 +243,11 @@ fn read_one(fs: &SafeFs, file: &Path, home: &str) -> Result<Session> {
 
         if ty == "session_meta" {
             if let Some(id) = str_of(&p["id"]).or(str_of(&p["session_id"])) {
+                // A helper's file also carries its parent's header, copied in; the first one is its own.
+                if headed && id != s.id {
+                    continue;
+                }
+                headed = true;
                 s.id = id.to_string();
             }
             if let Some(c) = str_of(&p["cwd"]) {
@@ -773,6 +783,38 @@ mod tests {
     fn write(p: &Path, lines: &[String]) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, lines.join("\n")).unwrap();
+    }
+
+    #[test]
+    fn a_helpers_copy_of_its_parents_header_does_not_make_the_parent_a_helper() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions = tmp.path().join(".codex").join("sessions");
+        write(&sessions.join("rollout-2026-12-12T10-00-00-main.jsonl"), &[meta("2026-12-12T10:00:00Z", "main"), said("2026-12-12T10:00:01Z", "user", "List the shop")]);
+        let helper = r#"{"timestamp":"2026-12-20T10:00:00Z","type":"session_meta","payload":{"id":"help","session_id":"main","parent_thread_id":"main","cwd":"D:\\p","source":{"subagent":{}}}}"#.to_string();
+        write(&sessions.join("rollout-2026-12-20T10-00-00-help.jsonl"), &[helper, meta("2026-12-20T10:00:00Z", "main"), said("2026-12-20T10:00:01Z", "user", "List the shop")]);
+
+        let fs = SafeFs::new([sessions.clone()]);
+        let out = read_codex(&fs, &[&sessions], "", &mut SessionCache::new()).unwrap();
+        let of = |id: &str| out.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(of("main").kind, SessionKind::Main);
+        assert_eq!(of("main").user_messages, 1);
+        assert_eq!(of("help").kind, SessionKind::Subagent);
+    }
+
+    #[test]
+    fn what_was_said_aloud_counts_as_typed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("rollout-2026-12-21T10-00-00-voice.jsonl");
+        write(
+            &file,
+            &[
+                meta("2026-12-21T10:00:00Z", "voice"),
+                said("2026-12-21T10:00:01Z", "user", "<realtime_delegation>\\n  <input>Answer the customers</input>\\n  <transcript_delta>user: Answer the customers</transcript_delta>\\n</realtime_delegation>"),
+                said("2026-12-21T10:00:02Z", "user", "<realtime_delegation>\\n  <source>transcript_tail_flush</source>\\n  <input>The user just closed the session</input>\\n</realtime_delegation>"),
+            ],
+        );
+        let s = read_one(&SafeFs::new([tmp.path().to_path_buf()]), &file, "").unwrap();
+        assert_eq!((s.user_messages, s.title.as_deref()), (1, Some("Answer the customers")));
     }
 
     #[test]

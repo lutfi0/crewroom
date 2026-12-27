@@ -43,7 +43,7 @@ pub fn global_agent_file(tool: ToolId, home: &Path, id: &str) -> Option<PathBuf>
     })
 }
 
-static MARK: Lazy<Regex> = Lazy::new(|| Regex::new(r"crewroom agent ([a-z0-9][a-z0-9-]*)").unwrap());
+static MARK: Lazy<Regex> = Lazy::new(|| Regex::new(r"crewroom agent (-?[a-z0-9][a-z0-9-]*)").unwrap());
 
 /// The Crewroom agent a file holds, if Crewroom wrote it.
 fn mark_of(text: &str) -> Option<String> {
@@ -218,6 +218,21 @@ mod tests {
         assert_eq!(install_global_agent(home, &agent("riley", Some("agy"), &[])).unwrap().file, home.join(".gemini").join("config").join("agents").join("riley").join("agent.md"));
         assert_eq!(install_global_agent(home, &agent("kim", Some("kimi"), &[])).unwrap().file, home.join(".kimi-code").join("agents").join("kim.md"));
         assert!(install_global_agent(home, &member("free", &[])).is_none());
+    }
+
+    #[test]
+    fn an_agent_whose_id_starts_with_a_dash_is_still_crewrooms_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let mut m = agent("-r-nler-crew", Some("codex"), &[]);
+        sync_global_agents(home, &[m.clone()]);
+        m.profile.as_mut().unwrap().rules = vec!["Ask before changing a price.".into()];
+        let out = sync_global_agents(home, &[m]);
+        assert_eq!(out["-r-nler-crew"].state, GlobalAgentState::Installed);
+        let file = global_agent_file(ToolId::Codex, home, "-r-nler-crew").unwrap();
+        assert!(fs::read_to_string(&file).unwrap().contains("Ask before changing a price."));
+        sync_global_agents(home, &[]);
+        assert!(!file.exists());
     }
 
     #[test]

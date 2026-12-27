@@ -86,7 +86,8 @@ any conversation can be carried on in Windows Terminal when you would rather wor
 ![The desk: every conversation in one list, with one open as a chat](docs/images/desk.jpg)
 
 **Give a crew member standing rules.** Click a person to see their card. Crewroom can read their
-past conversations and draft the rules you kept repeating ("keep polygon counts low"). Approve
+past conversations and draft the rules you kept repeating ("keep polygon counts low"); for someone
+you just added, with no conversations yet, you write them yourself. Approve
 them and the member becomes an **agent**: a real agent of the AI you pick, that follows those
 rules every time.
 
@@ -100,6 +101,7 @@ rules every time.
   conversations. Other rooms are open too: an AI that needs something from one reads it, or asks a
   colleague at their desk, and you watch the trip. **Lock** a room to keep it to its own people: no
   AI outside it can look in or ask anyone in it. (Rooms you had before this changed come locked.)
+- **More than one office.** Run a second company from the same window. A new office starts empty, takes people along from another one, gets them added by hand, or is built from the history of the folders you pick. Each office is closed to the others until you open it.
 - **Arrange the office.** Drag desks and furniture where you want them, right-click a desk to turn it, drag it into a room to seat its owner there. **Edit office** draws the building itself: any shape, rooms and doors, floors, walls and windows, and more furniture.
 - **A manager.** Add one manager above the crew and tell it what needs doing; it hands each task to
   the right person. It sits in its own corner of the office, next to a board of the jobs it handed

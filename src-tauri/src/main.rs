@@ -5,6 +5,7 @@ mod commands;
 mod connect;
 mod away;
 mod engine;
+mod offices;
 mod previews;
 mod talks;
 mod remote;
@@ -46,26 +47,33 @@ fn build_state(app: &tauri::AppHandle) -> AppState {
             let _ = state::save_settings(&dir, &settings_file, &settings);
         }
     }
+    // A move between offices that stopped halfway is finished before anyone is read.
+    if let Err(e) = crewroom_core::offices::finish_moves(&dir) {
+        eprintln!("Could not finish a move between offices: {e}");
+    }
+    // The office that was open last; its crew is the one worked on.
+    let office = crewroom_core::offices::load_offices(&dir).current;
+    let office_dir = crewroom_core::offices::office_dir(&dir, &office);
     // A crew file this version cannot fully read is copied aside before anything can save over it.
     let mut crew_skipped = 0;
     let mut crew_error = None;
-    let mut crew = match crewroom_core::store::load_crew_checked(&dir) {
+    let mut crew = match crewroom_core::store::load_crew_checked(&office_dir) {
         Ok((c, skipped)) => {
             if skipped > 0 {
-                crewroom_core::store::keep_newer_copy(&dir);
+                crewroom_core::store::keep_newer_copy(&office_dir);
                 crew_skipped = skipped;
             }
             c
         }
         Err(e) => {
             eprintln!("{e}");
-            crewroom_core::store::keep_newer_copy(&dir);
+            crewroom_core::store::keep_newer_copy(&office_dir);
             crew_error = Some(e.to_string());
             crewroom_core::staff::crew::empty_crew(None)
         }
     };
     let had_opened = settings.room_access_opened;
-    let rooms_safe = crew_error.is_some() || state::lock_old_rooms(&dir, &mut crew, &mut settings);
+    let rooms_safe = crew_error.is_none() && state::lock_old_rooms(&office_dir, &mut crew, &mut settings);
     if settings.room_access_opened != had_opened {
         let _ = state::save_settings(&dir, &settings_file, &settings);
     }
@@ -93,6 +101,8 @@ fn build_state(app: &tauri::AppHandle) -> AppState {
             settings,
             crew,
             last: None,
+            office,
+            scanned: None,
             tools: vec![],
             runner_names: vec![],
             busy: None,
@@ -174,6 +184,15 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::office_get,
+            commands::member_add,
+            commands::member_move,
+            offices::office_add,
+            offices::office_build_preview,
+            offices::office_build,
+            offices::office_switch,
+            offices::office_rename,
+            offices::office_open,
+            offices::office_remove,
             commands::onboard_build,
             commands::onboard_finish,
             commands::office_sort,

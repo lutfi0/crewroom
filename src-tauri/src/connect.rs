@@ -208,7 +208,8 @@ pub fn codex_allow(text: &str, on: bool) -> String {
         out.pop();
     }
     let mut s = out.join("\n");
-    if on {
+    // Without the server itself these tables make a server with no command, and Codex then loads nothing.
+    if on && out.iter().any(|l| l.trim() == "[mcp_servers.crewroom]") {
         for name in HELPER_TOOLS {
             s.push_str(&format!("\n\n[mcp_servers.crewroom.tools.{name}]\napproval_mode = \"approve\""));
         }
@@ -695,6 +696,14 @@ mod tests {
         assert!(on.contains("[other]\na = 1") && on.contains("command = 'C:/m.exe'"));
         assert_eq!(codex_allow(&on, true), on, "running it twice changes nothing");
         assert_eq!(codex_allow(&on, false).trim_end(), before.trim_end());
+    }
+
+    #[test]
+    fn codex_gets_no_approvals_without_the_server_they_belong_to() {
+        // Codex refuses its whole config over a server table that names no command.
+        let none = "model = \"x\"\n";
+        assert_eq!(codex_allow(none, true), none);
+        assert_eq!(codex_allow("model = \"x\"\n\n[mcp_servers.crewroom.tools.crew_read]\napproval_mode = \"approve\"\n", true), none);
     }
 
     #[test]

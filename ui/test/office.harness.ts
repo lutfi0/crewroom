@@ -38,6 +38,8 @@ interface Scenario {
   what: string;
   /** Rooms that are open when the window starts, and who sits in them. */
   rooms?: { id: string; name: string; who: string[] }[];
+  /** A second, closed office "Studio" is already there. */
+  two?: boolean;
   /** Lines already in the visit log when the window starts. */
   history?: Visit[];
   run(w: World): Promise<void>;
@@ -47,7 +49,193 @@ const GAME = { id: "game", name: "Game Studio", who: ["alex", "jamie", "avery"] 
 const WRITING = { id: "writing", name: "Writing", who: ["drew"] };
 const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
 
+const tabs = () => [...document.querySelectorAll<HTMLElement>("#offices [data-office]")].map((b) => `${b.dataset.office}${b.classList.contains("on") ? "*" : ""}`).join();
+const confirm = () => document.querySelector<HTMLElement>('.askbox [data-r="1"]')?.click();
+
 const scenarios: Record<string, Scenario> = {
+  officeHire: {
+    what: "A person is added by hand with a name, a role and a folder; a nameless one is not",
+    async run(w) {
+      if (!(await w.until("the office is drawn", () => w.probe().desks["sam"]))) return;
+      w.click('details[data-fold="hire"] summary');
+      w.click('[data-act="hire"]');
+      await sleep(200);
+      w.check(!w.calls.length, `a person without a name was sent: ${w.calls.join()}`);
+      w.type("hireName", "Nil");
+      w.type("hireRole", "Writer");
+      w.type("hireFolder", "D:\\docs");
+      w.click('[data-act="hire"]');
+      await w.until("Nil has a desk", () => w.probe().desks["nil"]);
+      w.check(w.calls.join() === "addMember:Nil:Writer:D:\\docs", `the app was asked: ${w.calls.join()}`);
+      w.check((document.getElementById("hireName") as HTMLInputElement).value === "", "the name stayed in the field");
+    },
+  },
+  officeHireRules: {
+    what: "Someone added by hand has nothing to read rules from: the person writes them; someone with conversations keeps the other way",
+    async run(w) {
+      if (!(await w.until("the office is drawn", () => w.probe().desks["sam"]))) return;
+      w.click('details[data-fold="hire"] summary');
+      w.type("hireName", "Nil");
+      w.type("hireRole", "Writer");
+      w.click('[data-act="hire"]');
+      await w.until("Nil has a desk", () => w.probe().desks["nil"]);
+      w.clickDesk("nil");
+      await w.until("Nil's rules can be written by hand", () => document.querySelector('[data-act="rulesWrite"]'));
+      w.check(!document.querySelector('[data-act="rulesDraft"]'), "Nil is offered rules read from conversations there are none of");
+      w.click('[data-act="rulesWrite"]');
+      await w.until("an empty page for the rules", () => (document.getElementById("rRules") as HTMLTextAreaElement | null)?.value === "");
+      w.type("rRules", "- Etsy listings only.\nAsk before changing a price.");
+      w.pick("#rTool", "claude");
+      w.click('[data-act="rulesSave"]');
+      await w.until("the rules are sent", () => w.calls.at(-1)?.startsWith("rulesSave:"));
+      w.check(w.calls.at(-1) === "rulesSave:nil:claude:Etsy listings only.|Ask before changing a price.", `the app was asked: ${w.calls.join()}`);
+      w.clickDesk("sam");
+      await w.until("Sam can be made an agent from the conversations", () => document.querySelector('[data-act="rulesDraft"]'));
+      w.check(!document.querySelector('[data-act="rulesWrite"]'), "someone with conversations is offered an empty page");
+    },
+  },
+  officeAdd: {
+    what: "With one office there is only a button to open another; a named office appears as a tab and can be switched back and forth",
+    async run(w) {
+      if (!(await w.until("the office is drawn", () => w.probe().desks["sam"]))) return;
+      w.check(tabs() === "", `one office shows tabs: ${tabs()}`);
+      w.check(w.click("[data-office-new]"), "there is no button for a new office");
+      await w.until("a name is asked", () => document.getElementById("askText"));
+      confirm();
+      await sleep(200);
+      w.check(!w.calls.length, `an office without a name was asked for: ${w.calls.join()}`);
+      w.click("[data-office-new]");
+      w.type("askText", "Web Studio");
+      confirm();
+      await w.until("the new office is the open tab", () => tabs() === "main,web-studio*");
+      w.check(w.calls.join() === "addOffice:Web Studio", `the app was asked: ${w.calls.join()}`);
+      await w.until("the new office's name hangs on its wall", () => w.probe().pieces["company"]);
+      w.click('#offices [data-office="main"]');
+      await w.until("the first office is open again", () => tabs() === "main*,web-studio");
+      w.check(w.calls.at(-1) === "switchOffice:main", `the app was asked: ${w.calls.join()}`);
+      await w.until("the first office, with no company name set, has a bare wall again", () => !w.probe().pieces["company"]);
+    },
+  },
+  officeMove: {
+    what: "A person moves to another office from their page, or along with a new one",
+    two: true,
+    async run(w) {
+      if (!(await w.until("the office is drawn", () => w.probe().desks["sam"]))) return;
+      w.clickDesk("sam");
+      await w.until("Sam's page offers the other office", () => document.querySelector('select[data-move-of="sam"]'));
+      w.pick('select[data-move-of="sam"]', "studio");
+      await w.until("Sam leaves", () => !w.probe().desks["sam"]);
+      w.check(w.calls.join() === "moveMember:sam:studio", `the app was asked: ${w.calls.join()}`);
+      w.click("[data-office-new]");
+      w.type("askText", "Web");
+      w.check(w.click('.askbox [data-pick="alex"]'), "the new office does not offer to take people along");
+      confirm();
+      await w.until("Alex moves along", () => w.calls.join().endsWith("addOffice:Web,moveMember:alex:web"));
+    },
+  },
+  officeMoveAsks: {
+    what: "Moving someone out of a locked room, or into an office others can see, is asked first",
+    two: true,
+    rooms: [{ id: "game", name: "Game Studio", who: ["sam"] }],
+    async run(w) {
+      if (!(await w.until("the office is drawn", () => w.probe().desks["sam"]))) return;
+      w.click('details[data-fold="rooms"] summary');
+      w.click('[data-act="roomLock"][data-room="game"]');
+      await w.until("the room is locked", () => w.calls.includes("lock:game:true"));
+      await sleep(300);
+      w.clickDesk("sam");
+      await w.until("Sam's page offers the other office", () => document.querySelector('select[data-move-of="sam"]'));
+      w.pick('select[data-move-of="sam"]', "studio");
+      await w.until("it is asked first", () => document.querySelector(".askbox"));
+      document.querySelector<HTMLElement>('.askbox [data-r="0"]')!.click();
+      await sleep(200);
+      w.check(!w.calls.some((c) => c.startsWith("moveMember")), `they were moved after a no: ${w.calls.join()}`);
+      w.pick('select[data-move-of="sam"]', "studio");
+      await w.until("it is asked again", () => document.querySelector(".askbox"));
+      confirm();
+      await w.until("they move after a yes", () => w.calls.at(-1) === "moveMember:sam:studio");
+    },
+  },
+  officeBuild: {
+    what: "An office is built from chosen folders, after saying who loses how many conversations",
+    two: true,
+    async run(w) {
+      if (!(await w.until("the office is drawn", () => w.probe().desks["sam"]))) return;
+      w.click('details[data-fold="hire"] summary');
+      w.check(w.click('[data-act="build"]'), "there is no way to build from history");
+      await w.until("the folders are offered", () => document.querySelector(".askbox [data-pick]"));
+      document.querySelector<HTMLElement>(".askbox [data-pick]")!.click();
+      confirm();
+      await w.until("what would be taken is said", () => document.querySelector(".askbox p")?.textContent?.includes("Sam 2"));
+      w.check(!w.calls.some((c) => c.startsWith("build:")), "it was built without asking");
+      confirm();
+      await w.until("it is built", () => w.calls.at(-1) === "build:D:\\game");
+    },
+  },
+  officeVisits: {
+    what: "A look from another office says who came and from where",
+    history: [{ at: "2026-12-27T10:00:00Z", from: "nil", fromName: "Nil", fromOffice: "Studio", room: "", query: "launch", found: ["a"] }],
+    async run(w) {
+      if (!(await w.until("the office is drawn", () => w.probe().desks["sam"]))) return;
+      const row = () => document.querySelector('details[data-fold="visits"] li')?.textContent ?? "";
+      await w.until("the look is listed with its visitor", () => row().includes("Nil (Studio)") && row().includes("Common area"));
+    },
+  },
+  officePan: {
+    what: "An office wider than the window is moved by dragging its floor or turning the wheel",
+    async run(w) {
+      if (!(await w.until("the office is drawn", () => w.probe().desks["sam"]))) return;
+      const wrap = document.getElementById("officeWrap")!;
+      const canvas = document.getElementById("office")!;
+      // A hand-drawn office keeps its size when the window gets narrower.
+      w.click('[data-edit="start"]');
+      await sleep(800);
+      w.click('[data-edit="save"]');
+      await w.until("the drawn office is saved", () => w.calls.some((c) => c.startsWith("floor:")));
+      await sleep(600);
+      // Narrower than the narrowest scene, and tall enough that nothing scrolls down.
+      wrap.style.cssText = "max-width: 500px; align-self: flex-start; height: 1100px";
+      window.dispatchEvent(new Event("resize"));
+      if (!(await w.until("the scene is wider than its window", () => wrap.scrollWidth > wrap.clientWidth + 40))) return;
+      wrap.scrollLeft = 0;
+      const r = wrap.getBoundingClientRect();
+      const at = (x: number) => ({ bubbles: true, button: 0, pointerId: 1, clientX: r.left + x, clientY: r.bottom - 6 });
+      canvas.dispatchEvent(new PointerEvent("pointerdown", at(200)));
+      canvas.dispatchEvent(new PointerEvent("pointermove", at(150)));
+      canvas.dispatchEvent(new PointerEvent("pointerup", at(150)));
+      w.check(Math.round(wrap.scrollLeft) === 50, `dragging the floor moved it to ${wrap.scrollLeft}`);
+      if (wrap.scrollHeight <= wrap.clientHeight + 1) {
+        canvas.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: 30 }));
+        w.check(Math.round(wrap.scrollLeft) === 80, `the wheel moved it to ${wrap.scrollLeft}`);
+      } else w.check(false, `scrolls down too: ${wrap.scrollHeight} in ${wrap.clientHeight}, canvas ${canvas.style.height} ${canvas.style.width}, dpr ${devicePixelRatio}`);
+    },
+  },
+  officeMenu: {
+    what: "The open office can be renamed, opened to the others and deleted; the first one cannot be deleted",
+    async run(w) {
+      if (!(await w.until("the office is drawn", () => w.probe().desks["sam"]))) return;
+      w.click("[data-office-menu]");
+      w.check(!document.querySelector("[data-office-menu]") || !document.querySelector('[data-om="remove"]'), "a single office offers a menu to delete it");
+      w.click("[data-office-new]");
+      w.type("askText", "Studio");
+      confirm();
+      await w.until("the new office is open", () => tabs() === "main,studio*");
+      w.click("[data-office-menu]");
+      w.check(w.click('[data-om="open"]'), "there is no way to open the office to the others");
+      await w.until("it is opened", () => w.calls.at(-1) === "openOffice:studio:true");
+      w.click("[data-office-menu]");
+      w.click('[data-om="rename"]');
+      w.type("askText", "Atelier");
+      confirm();
+      await w.until("the tab has the new name", () => document.querySelector('#offices [data-office="studio"]')?.textContent?.includes("Atelier"));
+      w.click("[data-office-menu]");
+      w.click('[data-om="remove"]');
+      await sleep(150);
+      w.check(!w.calls.some((c) => c.startsWith("removeOffice")), "the office was deleted without asking");
+      confirm();
+      await w.until("only the first office is left", () => tabs() === "" && w.calls.at(-1) === "removeOffice:studio");
+    },
+  },
   editEdges: {
     what: "Pulling a border of an area makes it smaller or bigger, and Undo puts it back",
     async run(w) {
@@ -427,6 +615,7 @@ async function run(name: string, sc: Scenario) {
   view.lang = "en";
   view.rooms = (sc.rooms ?? []).map((r) => ({ id: r.id, name: r.name }));
   view.visits = [...(sc.history ?? [])];
+  if (sc.two) view.offices = [{ id: "main", name: "", open: false, current: true, waiting: 0, working: 0 }, { id: "studio", name: "Studio", open: false, current: false, waiting: 0, working: 0 }];
   const members = view.office!.members as unknown as { id: string; room?: string }[];
   for (const r of sc.rooms ?? []) for (const id of r.who) members.find((m) => m.id === id)!.room = r.id;
   const calls: string[] = [];
@@ -454,6 +643,7 @@ async function run(name: string, sc: Scenario) {
       view.rooms = view.rooms!.filter((r) => r.id !== id);
       for (const m of members) if (m.room === id) delete m.room;
     })(),
+    lockRoom: (id, on) => did(`lock:${id}:${on}`, () => void Object.assign(view.rooms!.find((r) => r.id === id)!, { locked: on }))(),
     seatMember: (id, room) => did(`seat:${id}:${room ?? ""}`, () => {
       const m = members.find((x) => x.id === id)!;
       if (room) m.room = room;
@@ -464,6 +654,29 @@ async function run(name: string, sc: Scenario) {
       else delete view.floor;
     })(),
     roomNotes: (id) => did(`notes:${id}`, () => undefined)(),
+    addMember: (name, role, folder) => did(`addMember:${name}:${role}:${folder ?? ""}`, () => {
+      const id = name.toLowerCase();
+      members.push({ ...structuredClone(members.find((m) => m.id === "sam")!), id, name, role, sessions: [] } as never);
+      return { id };
+    })(),
+    moveMember: (id, office) => did(`moveMember:${id}:${office}`, () => void members.splice(members.findIndex((m) => m.id === id), 1))(),
+    rulesSave: (id, draft) => did(`rulesSave:${id}:${draft.tool}:${draft.rules.join("|")}`, () => undefined)(),
+    previewBuild: (folders) => did(`preview:${folders.join()}`, () => ({ folders: [["D:\\game", 3]], losing: folders.length ? [["Sam", 2]] : [], sessions: folders.length ? ["a", "b", "c"] : [] }))(),
+    buildOffice: (folders) => did(`build:${folders.join()}`, () => undefined)(),
+    addOffice: (name) => did(`addOffice:${name}`, () => {
+      const id = name.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+      view.offices ??= [{ id: "main", name: "", open: false, current: true, waiting: 0, working: 0 }];
+      view.offices.forEach((o) => (o.current = false));
+      view.offices.push({ id, name, open: false, current: true, waiting: 0, working: 0 });
+      return { officeId: id };
+    })(),
+    switchOffice: (id) => did(`switchOffice:${id}`, () => void view.offices!.forEach((o) => (o.current = o.id === id)))(),
+    renameOffice: (id, name) => did(`renameOffice:${id}:${name}`, () => void (view.offices!.find((o) => o.id === id)!.name = name))(),
+    openOffice: (id, open) => did(`openOffice:${id}:${open}`, () => void (view.offices!.find((o) => o.id === id)!.open = open))(),
+    removeOffice: (id) => did(`removeOffice:${id}`, () => {
+      view.offices = view.offices!.filter((o) => o.id !== id);
+      view.offices[0]!.current = true;
+    })(),
   };
   (window as unknown as { crewroom: Api }).crewroom = api;
   // A headless browser whose clock runs fast paints only now and then. The scene is drawn on the same fast

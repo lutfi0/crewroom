@@ -1,7 +1,8 @@
 //! App state, settings and the pure parts of the View (no Tauri types, so they are unit tested).
 use crewroom_core::launch::{Launcher, LauncherKind, LAUNCHERS};
 use crewroom_core::office::{office_state, MemberView, OfficeState, Presence};
-use crewroom_core::staff::crew::{ref_key, Crew, PlacedBy};
+use crewroom_core::offices::{self, OfficeData};
+use crewroom_core::staff::crew::{ref_key, Crew, CrewMember, PlacedBy};
 use crewroom_core::staff::digest::staffable;
 use crewroom_core::staff::global_agents::{GlobalAgent, GlobalAgentState};
 use crewroom_core::staff::native::{bound_tool, AGENT_TOOLS};
@@ -230,8 +231,14 @@ pub struct Last {
 
 pub struct Inner {
     pub settings: Settings,
+    /// The crew of the open office.
     pub crew: Crew,
+    /// The latest scan as the open office sees it.
     pub last: Option<Arc<Last>>,
+    /// The id of the open office.
+    pub office: String,
+    /// The latest scan with every office's conversations.
+    pub scanned: Option<Arc<Last>>,
     pub tools: Vec<Launcher>,
     pub runner_names: Vec<String>,
     pub busy: Option<String>,
@@ -283,6 +290,58 @@ impl AppState {
 pub fn office(inner: &Inner, last: &Last, now: i64) -> OfficeState {
     let seen: HashMap<String, String> = inner.settings.seen.clone().into_iter().collect();
     office_state(&inner.crew, &last.sessions, &last.live, Some(now), None, Some(&seen))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Offices
+// ---------------------------------------------------------------------------------------------
+
+/// The scan as one office sees it.
+pub fn office_last(all: &[OfficeData], office: &str, scanned: &Arc<Last>) -> Arc<Last> {
+    if all.len() < 2 {
+        return scanned.clone();
+    }
+    let sessions = offices::sessions_for(all, office, &scanned.sessions);
+    // What is running follows its conversation; one not read yet shows in the first office.
+    let keys = |list: &[Session]| list.iter().map(|s| (s.tool, s.id.clone())).collect::<std::collections::HashSet<_>>();
+    let (mine, known) = (keys(&sessions), keys(&scanned.sessions));
+    let live = scanned
+        .live
+        .iter()
+        .filter(|l| {
+            let key = (l.tool, l.session_id.clone());
+            mine.contains(&key) || (office == offices::MAIN && !known.contains(&key))
+        })
+        .cloned()
+        .collect();
+    Arc::new(Last { sessions, live })
+}
+
+/// Saves an office's crew in that office's own folder, whichever office is open by now.
+pub fn save_office_crew(root: &Path, inner: &mut Inner, office: &str, mut next: Crew) -> Result<(), String> {
+    let all = offices::load_all(root);
+    let data = all.iter().find(|o| o.office.id == office).ok_or("unknown-office")?;
+    // With other offices around, an unreadable one is left as it is: what it holds is not known.
+    if data.crew.is_none() && all.len() > 1 {
+        return Err("office-unreadable".into());
+    }
+    let open = inner.office == office;
+    // Whatever built it, a conversation is listed once, and a deleted one nowhere else.
+    crewroom_core::staff::manage::dedupe(&mut next);
+    if let Some(before) = if open { Some(&inner.crew) } else { data.crew.as_ref() } {
+        offices::unique_ids(&all, office, before, &mut next);
+    }
+    crewroom_core::store::save_crew(&data.dir, &next).map_err(|e| e.to_string())?;
+    if open {
+        inner.crew = next;
+    }
+    Ok(())
+}
+
+/// Everyone in every office, or nothing when an office cannot be read: agent files are only ever removed
+/// from a complete list.
+pub fn all_members(all: &[OfficeData]) -> Option<Vec<CrewMember>> {
+    all.iter().map(|o| o.crew.as_ref().map(|c| c.members.clone())).collect::<Option<Vec<_>>>().map(|v| v.concat())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -803,6 +862,8 @@ mod tests {
     #[test]
     fn view_has_the_shape_the_renderer_reads() {
         let inner = Inner {
+            office: offices::MAIN.into(),
+            scanned: None,
             settings: Settings::default(),
             crew: empty_crew(None),
             last: None,
@@ -885,5 +946,89 @@ mod tests {
     fn tilde_replaces_the_home_prefix_case_insensitively() {
         assert_eq!(tilde("C:\\Users\\Me\\.claude\\a.md", "c:\\users\\me"), "~\\.claude\\a.md");
         assert_eq!(tilde("D:\\x", "C:\\Users\\me"), "D:\\x");
+    }
+
+    fn open_inner() -> Inner {
+        Inner {
+            settings: Settings::default(),
+            crew: crewroom_core::staff::crew::empty_crew(None),
+            last: None,
+            office: offices::MAIN.into(),
+            scanned: None,
+            tools: vec![],
+            runner_names: vec![],
+            busy: None,
+            last_error: None,
+            global_agents: Default::default(),
+            launches: vec![],
+            last_presence: Default::default(),
+            limited: Default::default(),
+            last_ai_run: 0,
+            last_archive: 0,
+            archiving: false,
+            crew_skipped: 0,
+            crew_error: None,
+            mcp_check: None,
+            tool_issues: vec![],
+            tool_peak: Default::default(),
+            tool_files: Default::default(),
+            update: None,
+        }
+    }
+
+    fn with(ids: &[&str]) -> Crew {
+        let mut c = crewroom_core::staff::crew::empty_crew(None);
+        c.members = ids.iter().map(|id| tests_member(id)).collect();
+        c
+    }
+
+    #[test]
+    fn a_crew_file_that_cannot_be_read_is_not_saved_over() {
+        let t = tempfile::tempdir().unwrap();
+        let id = offices::create_office(t.path(), "Studio").unwrap();
+        let file = crewroom_core::store::crew_file(&offices::office_dir(t.path(), &id));
+        std::fs::write(&file, "{ broken").unwrap();
+        let mut inner = open_inner();
+        inner.office = id.clone();
+        assert!(save_office_crew(t.path(), &mut inner, &id, with(&["sam"])).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ broken");
+    }
+
+    #[test]
+    fn a_running_conversation_shows_only_in_its_office() {
+        use crewroom_core::model::{LiveSession, Session, ToolId};
+        let t = tempfile::tempdir().unwrap();
+        let id = offices::create_office(t.path(), "Studio").unwrap();
+        let session: Session = serde_json::from_value(serde_json::json!({"tool":"codex","id":"a","kind":"main","workspaceRoots":[],"userMessages":1,"assistantMessages":0,"models":{},"toolCalls":{},"prompts":[],"sourceFile":"x"})).unwrap();
+        let live = |id: &str| LiveSession { tool: ToolId::Codex, session_id: id.into(), pid: 1, process_alive: true, status: None, origin: None, name: None, cwd: None, updated_at: None, tool_version: None };
+        let scanned = Arc::new(Last { sessions: vec![session], live: vec![live("a"), live("unread")] });
+        let all = offices::load_all(t.path());
+        // Nobody lists "a", so it is the first office's; so is one no history was read of yet.
+        assert_eq!(office_last(&all, offices::MAIN, &scanned).live.len(), 2);
+        assert!(office_last(&all, &id, &scanned).live.is_empty());
+    }
+
+    #[test]
+    fn a_task_saves_into_the_office_it_started_in() {
+        let t = tempfile::tempdir().unwrap();
+        let id = offices::create_office(t.path(), "Studio").unwrap();
+        let mut inner = open_inner();
+        save_office_crew(t.path(), &mut inner, &id, with(&["sam"])).unwrap();
+        assert!(inner.crew.members.is_empty());
+        save_office_crew(t.path(), &mut inner, offices::MAIN, with(&["sam"])).unwrap();
+        assert!(t.path().join("crew.json").exists());
+        assert_eq!(inner.crew.members[0].id, "sam-2", "ids stay unique across offices");
+        let studio = crewroom_core::store::load_crew(&offices::office_dir(t.path(), &id)).unwrap();
+        assert_eq!(studio.members[0].id, "sam");
+    }
+
+    #[test]
+    fn agents_are_not_removed_when_an_office_is_unreadable() {
+        let t = tempfile::tempdir().unwrap();
+        let id = offices::create_office(t.path(), "Studio").unwrap();
+        crewroom_core::store::save_crew(t.path(), &with(&["ann"])).unwrap();
+        assert_eq!(all_members(&offices::load_all(t.path())).map(|m| m.len()), Some(1));
+        std::fs::write(offices::office_dir(t.path(), &id).join("crew.json"), "{").unwrap();
+        assert!(all_members(&offices::load_all(t.path())).is_none());
     }
 }
