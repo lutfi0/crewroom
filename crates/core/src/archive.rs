@@ -730,6 +730,7 @@ mod tests {
             cwd: None,
             workspace_roots: vec![],
             title: Some("Fix [the] login | page".into()),
+            named: false,
             started_at: Some("2026-11-12T08:00:00Z".into()),
             ended_at: None,
             user_messages: 3,

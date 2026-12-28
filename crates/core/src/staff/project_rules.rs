@@ -240,7 +240,7 @@ pub enum BriefNeed {
 pub fn brief_need(m: &CrewMember, r: &SessionRef, s: Option<&Session>) -> BriefNeed {
     let Some(p) = m.profile.as_ref() else { return BriefNeed::None };
     // Started as the tool's own agent: the tool loads the current definition every time it resumes.
-    if s.and_then(|s| s.agent.as_deref()) == Some(m.id.as_str()) {
+    if s.and_then(|s| s.agent.as_deref()).map_or(false, |a| m.goes_by(a)) {
         return BriefNeed::None;
     }
     let dirs: Vec<&str> = s.map(|s| [s.workspace_roots.first().map(String::as_str), s.cwd.as_deref()].into_iter().flatten().filter(|d| !d.is_empty()).collect()).unwrap_or_default();

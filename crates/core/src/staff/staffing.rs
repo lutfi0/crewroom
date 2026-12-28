@@ -98,7 +98,7 @@ Rules:
   or project is different work even when the kind of work is the same: building app A and building
   app B are two members, not one. Existing members
   that get no new sessions are simply left out of your answer.
-- name: a short, friendly first name that is common among {language} speakers. role: a job title of two to five words.
+- name: a short, friendly first name that is common among {language} speakers, one nobody in the crew already has. role: a job title of two to five words.
   summary: one sentence on what this member does for the person. reason: one sentence on the evidence.
 - confidence: high when the sessions plainly share a job, low when you are guessing.
 - Write name, role, summary and reason in {language}.
@@ -157,6 +157,11 @@ fn fold(c: char) -> char {
 
 /// The id slug of a name: lowercase ASCII words joined by dashes, at most 32 characters, "member" when empty.
 pub fn slug(s: &str) -> String {
+    slug_up_to(s, 32)
+}
+
+/// Like `slug`, at most `max` characters, cut between words when it is too long.
+pub fn slug_up_to(s: &str, max: usize) -> String {
     let mut folded = String::new();
     for c in s.chars() {
         let c = if c == 'ı' { 'i' } else { c };
@@ -170,7 +175,20 @@ pub fn slug(s: &str) -> String {
     let dashed = NOT_ALNUM.replace_all(&folded, "-");
     let trimmed = dashed.strip_prefix('-').unwrap_or(&dashed);
     let trimmed = trimmed.strip_suffix('-').unwrap_or(trimmed);
-    let out: String = trimmed.chars().take(32).collect();
+    let mut out = String::new();
+    for w in trimmed.split('-') {
+        let more = if out.is_empty() { w.len() } else { out.len() + 1 + w.len() };
+        if more > max {
+            if out.is_empty() {
+                out = w.chars().take(max).collect();
+            }
+            break;
+        }
+        if !out.is_empty() {
+            out.push('-');
+        }
+        out.push_str(w);
+    }
     if out.is_empty() {
         "member".into()
     } else {
@@ -211,7 +229,7 @@ fn or_str(v: &Value, k: &str) -> String {
 /// Merges a model proposal into the crew. Defensive: unknown or repeated session handles are dropped,
 /// existing members keep the name and role the person may have edited, and any session the model
 /// forgot ends up in "unplaced" so nothing is lost silently.
-pub fn apply_proposal(crew: &Crew, raw: &Value, entries: &[DigestEntry], now: Option<&str>) -> Result<ApplyResult> {
+pub fn apply_proposal(crew: &Crew, raw: &Value, entries: &[DigestEntry], now: Option<&str>, language: Option<&str>) -> Result<ApplyResult> {
     let now = now.map(str::to_string).unwrap_or_else(now_iso);
     let (Some(raw_members), Some(raw_unplaced)) = (raw.get("members").and_then(Value::as_array), raw.get("unplaced").and_then(Value::as_array)) else {
         return Err(anyhow!("The staffing answer did not have the expected shape."));
@@ -291,8 +309,13 @@ pub fn apply_proposal(crew: &Crew, raw: &Value, entries: &[DigestEntry], now: Op
         if member_id != "new" {
             warnings.push(format!("{label}: unknown member id \"{member_id}\", created as new"));
         }
-        let name = or_str(p, "name");
         let role = or_str(p, "role");
+        // Never two of the same name, nor a made-up word for one.
+        let name = {
+            let taken: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
+            let raw_name = or_str(p, "name");
+            if raw_name.is_empty() && p.get("name").is_some() { String::new() } else { super::manage::free_name(&raw_name, &role, &taken, language) }
+        };
         let id = unique_id(slug(&format!("{}-{}", if p.get("name").is_some() { &name } else { "undefined" }, if p.get("role").is_some() { &role } else { "undefined" })), &mut ids);
         members.push(CrewMember {
             id: id.clone(),
@@ -405,7 +428,7 @@ pub fn staff(crew: &Crew, sessions: &[Session], opts: &StaffOptions) -> StaffRes
             prompt: user_prompt(&quick.crew, &entries),
             schema: proposal_schema(),
         });
-        let applied = answer.map_err(anyhow::Error::from).and_then(|a| apply_proposal(&quick.crew, &a, &entries, opts.now));
+        let applied = answer.map_err(anyhow::Error::from).and_then(|a| apply_proposal(&quick.crew, &a, &entries, opts.now, opts.language));
         return match applied {
             Ok(r) => {
                 let assigned = r.assigned + quick.assigned;
@@ -490,7 +513,7 @@ mod tests {
             ],
             "unplaced": []
         });
-        let r = apply_proposal(&empty_crew(None), &raw, &entries, Some("2026-11-08T00:00:00Z")).unwrap();
+        let r = apply_proposal(&empty_crew(None), &raw, &entries, Some("2026-11-08T00:00:00Z"), None).unwrap();
         let got: Vec<(String, Vec<String>)> = r.crew.members.iter().map(|m| (m.id.clone(), m.sessions.iter().map(|s| s.id.clone()).collect())).collect();
         assert_eq!(got, vec![("ada-unity-programmer".to_string(), vec!["a".to_string(), "b".to_string()]), ("bo-game-designer".to_string(), vec!["c".to_string()])]);
         assert_eq!(r.crew.members[1].confidence, Confidence::Low);
@@ -505,7 +528,7 @@ mod tests {
     #[test]
     fn apply_proposal_rejects_an_answer_with_the_wrong_shape() {
         let entries = build_digest(&[session("a")], DigestOptions::default());
-        let e = apply_proposal(&empty_crew(None), &json!({ "crew": [] }), &entries, None).unwrap_err();
+        let e = apply_proposal(&empty_crew(None), &json!({ "crew": [] }), &entries, None, None).unwrap_err();
         assert!(e.to_string().contains("expected shape"));
     }
 
@@ -517,7 +540,7 @@ mod tests {
         let b = sess("claude-chat", ToolId::ClaudeCode);
         let entries = vec![DigestEntry { ref_: "s1".into(), session: a, text: String::new() }, DigestEntry { ref_: "s2".into(), session: b, text: String::new() }];
         let raw = json!({ "members": [{ "member": "mindy", "name": "Mindy", "role": "", "summary": "", "confidence": "high", "reason": "", "sessions": ["s1", "s2"] }], "unplaced": [] });
-        let r = apply_proposal(&crew, &raw, &entries, None).unwrap();
+        let r = apply_proposal(&crew, &raw, &entries, None, None).unwrap();
         assert_eq!(r.crew.members[0].sessions.iter().map(|s| format!("{}:{}", s.tool.as_str(), s.id)).collect::<Vec<_>>(), vec!["claude-code:claude-chat"]);
         assert_eq!(r.crew.unplaced.iter().map(|u| format!("{}:{}", u.session.tool.as_str(), u.session.id)).collect::<Vec<_>>(), vec!["codex:codex-chat"]);
     }

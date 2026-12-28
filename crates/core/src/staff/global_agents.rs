@@ -63,8 +63,8 @@ pub fn agent_toml(m: &CrewMember) -> String {
         None => String::new(),
     };
     [
-        format!("# crewroom agent {}: kept by Crewroom. Change this agent in Crewroom; edits here are overwritten.", m.id),
-        format!("name = {}", json(&m.id)),
+        format!("# crewroom agent {}: kept by Crewroom. Change this agent in Crewroom; edits here are overwritten.", m.agent_name()),
+        format!("name = {}", json(m.agent_name())),
         format!("description = {}", json(&description)),
         format!("developer_instructions = {}", json(&instructions)),
         String::new(),
@@ -88,10 +88,10 @@ pub struct GlobalAgent {
 }
 
 fn install(home: &Path, m: &CrewMember, tool: ToolId) -> Option<GlobalAgent> {
-    let file = global_agent_file(tool, home, &m.id)?;
+    let file = global_agent_file(tool, home, m.agent_name())?;
     let had = read(&file);
     if let Some(h) = &had {
-        if mark_of(h).as_deref() != Some(m.id.as_str()) {
+        if mark_of(h).as_deref() != Some(m.agent_name()) {
             return Some(GlobalAgent { tool, file, state: GlobalAgentState::Taken });
         }
     }
@@ -170,7 +170,7 @@ pub fn sync_global_agents(home: &Path, members: &[CrewMember]) -> BTreeMap<Strin
         if dirs_of(tool).is_none() {
             continue;
         }
-        want.insert(m.id.clone(), tool);
+        want.insert(m.agent_name().to_string(), tool);
         if let Some(r) = install(home, m, tool) {
             out.insert(m.id.clone(), r);
         }
@@ -272,5 +272,21 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         install_global_agent(tmp.path(), &m).unwrap();
         assert_eq!(fs::metadata(&a.file).unwrap().modified().unwrap(), before);
+    }
+
+    #[test]
+    fn a_renamed_agent_moves_to_its_new_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let mut m = agent("tara-cv", Some("claude"), &[]);
+        sync_global_agents(home, &[m.clone()]);
+        let old = global_agent_file(ToolId::ClaudeCode, home, "tara-cv").unwrap();
+        assert!(old.exists());
+        m.set_agent_name("lena-cv");
+        let out = sync_global_agents(home, &[m]);
+        let new = global_agent_file(ToolId::ClaudeCode, home, "lena-cv").unwrap();
+        assert_eq!(out["tara-cv"].file, new);
+        assert!(new.exists() && !old.exists());
+        assert!(fs::read_to_string(&new).unwrap().contains("name: lena-cv"));
     }
 }

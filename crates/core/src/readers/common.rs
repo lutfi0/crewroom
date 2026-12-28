@@ -22,6 +22,7 @@ pub fn empty_session(id: &str, tool: ToolId, source_file: &Path) -> Session {
         cwd: None,
         workspace_roots: vec![],
         title: None,
+        named: false,
         started_at: None,
         ended_at: None,
         user_messages: 0,

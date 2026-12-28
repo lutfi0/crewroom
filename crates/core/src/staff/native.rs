@@ -63,7 +63,8 @@ pub fn agent_definition(m: &CrewMember) -> String {
     let body = profile_markdown(m, profile);
     let description = format!("{}, {}. {}", m.name, m.role, m.summary).split_whitespace().collect::<Vec<_>>().join(" ");
     let description = serde_json::to_string(&description).unwrap_or_else(|_| "\"\"".into());
-    format!("---\nname: {}\ndescription: {}\n---\n\n{}\n{}\n", m.id, description, body, agent_file_mark(&m.id))
+    let name = m.agent_name();
+    format!("---\nname: {}\ndescription: {}\n---\n\n{}\n{}\n", name, description, body, agent_file_mark(name))
 }
 
 /// Writes the member's brief and agent definition; returns what the tools are given.
@@ -83,22 +84,31 @@ pub fn save_agent_files(data_dir: &Path, m: &CrewMember) -> Result<Option<AgentR
         plugin_dir.join(".claude-plugin").join("plugin.json"),
         "{\n  \"name\": \"crewroom\",\n  \"version\": \"1.0.0\",\n  \"description\": \"Agents hired in Crewroom.\"\n}\n",
     )?;
-    let file = plugin_dir.join("agents").join(format!("{}.md", m.id));
+    let name = m.agent_name();
+    let file = plugin_dir.join("agents").join(format!("{name}.md"));
     let definition = agent_definition(m);
     fs::write(&file, &definition)?;
     // Antigravity finds agents in a workspace's .agents/agents folder; Crewroom keeps one folder per agent and attaches it.
-    let agy_dir = data_dir.join(ANTIGRAVITY_AGENTS_DIR).join(&m.id);
+    let agy_dir = data_dir.join(ANTIGRAVITY_AGENTS_DIR).join(name);
     fs::create_dir_all(agy_dir.join(".agents").join("agents"))?;
-    fs::write(agy_dir.join(".agents").join("agents").join(format!("{}.md", m.id)), &definition)?;
+    fs::write(agy_dir.join(".agents").join("agents").join(format!("{name}.md")), &definition)?;
+    // Under a name it had before, it is not listed a second time.
+    for was in m.agent_names().into_iter().skip(1).filter(|w| *w != name) {
+        let old = plugin_dir.join("agents").join(format!("{was}.md"));
+        if fs::read_to_string(&old).map_or(false, |t| t.contains(&agent_file_mark(was))) {
+            let _ = fs::remove_file(&old);
+        }
+        let _ = fs::remove_dir_all(data_dir.join(ANTIGRAVITY_AGENTS_DIR).join(was));
+    }
     let s = |p: &Path| p.to_string_lossy().into_owned();
-    Ok(Some(AgentRun { id: m.id.clone(), plugin_dir: s(&plugin_dir), file: s(&file), brief: s(&brief), agy_dir: s(&agy_dir), installed: None }))
+    Ok(Some(AgentRun { id: name.to_string(), plugin_dir: s(&plugin_dir), file: s(&file), brief: s(&brief), agy_dir: s(&agy_dir), installed: None }))
 }
 
 /// Conversations a tool says were started as one of the crew's agents belong to that agent, from
 /// the tool's own records: no time windows, no guessing. Only a person's own move overrides it.
 pub fn claim_agent_sessions(crew: &Crew, sessions: &[Session]) -> Crew {
     let agents: Vec<&CrewMember> = crew.members.iter().filter(|m| m.profile.is_some()).collect();
-    let agent_by_id = |id: &str| -> Option<&CrewMember> { agents.iter().rev().find(|m| m.id == id).copied() };
+    let agent_by_id = |id: &str| -> Option<&CrewMember> { agents.iter().rev().find(|m| m.goes_by(id)).copied() };
     let hidden: HashSet<String> = crew.unplaced.iter().filter(|u| u.hidden == Some(true)).map(|u| ref_key(&u.session)).collect();
     // key -> (member id, placed by the person)
     let mut at_map: HashMap<String, (String, bool)> = HashMap::new();
@@ -407,5 +417,25 @@ mod tests {
         write_project_rules(&dir, &agent("mindy", Some("claude"), &[])).unwrap();
         assert!(fs::read_to_string(dir.join("CLAUDE.md")).unwrap().contains("Never push."));
         assert_eq!(fs::read_to_string(dir.join("AGENTS.md")).unwrap().trim(), "# Team notes");
+    }
+
+    #[test]
+    fn a_renamed_agent_keeps_its_conversations_and_is_listed_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut m = agent("tara-cv", Some("claude"), &[]);
+        let first = save_agent_files(tmp.path(), &m).unwrap().unwrap();
+        assert_eq!(first.id, "tara-cv");
+        m.set_agent_name("lena-cv-assistant");
+        let a = save_agent_files(tmp.path(), &m).unwrap().unwrap();
+        assert_eq!(a.id, "lena-cv-assistant");
+        assert!(fs::read_to_string(&a.file).unwrap().starts_with("---\nname: lena-cv-assistant\n"));
+        assert!(!Path::new(&first.file).exists(), "the old name is not listed too");
+        assert!(Path::new(&a.brief).ends_with("tara-cv.md"), "the brief stays where conversations read it");
+        let mut s = crate::testutil::sess("s1", ToolId::ClaudeCode);
+        s.agent = Some("tara-cv".into());
+        let mut crew = crate::staff::crew::empty_crew(None);
+        crew.members = vec![m];
+        let next = claim_agent_sessions(&crew, &[s]);
+        assert_eq!(next.members[0].sessions.len(), 1, "started under the old name, still its own");
     }
 }

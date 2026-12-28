@@ -368,6 +368,8 @@ body.desk #officeWrap, body.desk #panel { display: none; }
 /* carrying a conversation on from the desk: message box, and the tool's real terminal */
 .desk-title { display: flex; gap: 12px; align-items: flex-start; }
 .desk-title h2 { flex: 1; min-width: 0; }
+.desk-rename { flex: 1; min-width: 0; display: flex; gap: 6px; align-items: center; }
+.desk-rename input { flex: 1; min-width: 0; font: inherit; font-size: 15px; font-weight: 700; }
 .views .tab:disabled { opacity: .5; cursor: default; }
 .desk-body[hidden], .desk-term[hidden] { display: none; }
 .desk-term { flex: 1; min-height: 0; margin: 14px 18px; padding: 10px; background: #17141b; border: 3px solid var(--line); box-shadow: 5px 5px 0 var(--line); }

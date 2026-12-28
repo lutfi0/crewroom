@@ -1001,6 +1001,16 @@ fn desk_tail<T: Clone>(turns: &[T], all: bool, last: Option<usize>) -> (usize, V
     (from, turns[from..].to_vec())
 }
 
+/// The person names a conversation in Crewroom; an empty name gives it back the tool's own.
+#[tauri::command]
+pub async fn desk_rename(app: AppHandle, key: String, title: String) -> CmdResult {
+    run(app, move |app| {
+        crate::naming::rename(app, &key, &title)?;
+        Ok(json!(true))
+    })
+    .await
+}
+
 /// What was said in one conversation, read from the tool's own history file: the person's messages
 /// and the assistant's answers, redacted. Only the `latest` messages are sent (all of them with `all`);
 /// the desk asks for more as the person scrolls back.

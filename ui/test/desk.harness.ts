@@ -66,6 +66,8 @@ interface World {
   readAsks: (number | undefined)[];
   /** Whether a terminal was started for the conversation. */
   started(): boolean;
+  /** Names the person gave conversations. */
+  renames: [string, string][];
 }
 
 const scenarios: Record<string, Scenario> = {
@@ -321,6 +323,41 @@ const scenarios: Record<string, Scenario> = {
       if (document.querySelectorAll(".turn").length !== 40) w.toasts.push(`${document.querySelectorAll(".turn").length} messages shown`);
     },
   },
+  renames: {
+    what: "A conversation is named by hand from its menu; Escape leaves the name as it was",
+    runs: 4000,
+    expect: "none",
+    person: async (w) => {
+      const problem = (x: string) => void w.toasts.push(x);
+      await sleep(1000);
+      const h2 = () => document.querySelector(".desk-title h2")?.textContent ?? "";
+      const before = h2();
+      w.click('[data-act="menu"]');
+      await sleep(200);
+      w.click('[data-act="rename"]');
+      await sleep(200);
+      const inp = document.getElementById("deskRename") as HTMLInputElement | null;
+      if (!inp) return problem("no name field");
+      if (inp.value !== before) problem(`the field starts with "${inp.value}", not the name`);
+      inp.value = "My own name";
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+      inp.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      await sleep(200);
+      if (h2() !== before || w.renames.length) problem("Escape changed the name");
+      w.click('[data-act="menu"]');
+      await sleep(200);
+      w.click('[data-act="rename"]');
+      await sleep(200);
+      const again = document.getElementById("deskRename") as HTMLInputElement;
+      again.value = "  My own name ";
+      again.dispatchEvent(new Event("input", { bubbles: true }));
+      again.form!.requestSubmit();
+      await sleep(300);
+      if (JSON.stringify(w.renames) !== JSON.stringify([[KEY, "My own name"]])) problem(`asked to rename: ${JSON.stringify(w.renames)}`);
+      if (h2() !== "My own name") problem(`shows "${h2()}"`);
+      if (![...document.querySelectorAll(".dr-t")].some((el) => el.textContent?.includes("My own name"))) problem("the list still shows the old name");
+    },
+  },
   remembersTerminal: {
     what: "A conversation left in its terminal opens in its terminal again after a restart, its tool started",
     before: () => localStorage.setItem("crewroom.deskModes", JSON.stringify({ [KEY]: true })),
@@ -363,7 +400,7 @@ async function run(name: string, sc: Scenario): Promise<Record<string, unknown>>
   const live = new Map<string, Live>();
   let ids = 0;
   let typed = "";
-  const world = { got: [] as string[], toasts: [] as string[], reads: "ok", pictureAsks: [] as string[], readAsks: [] as (number | undefined)[] } as World;
+  const world = { got: [] as string[], toasts: [] as string[], reads: "ok", pictureAsks: [] as string[], readAsks: [] as (number | undefined)[], renames: [] as [string, string][] } as World;
 
   function startTool(key: string): Live {
     const l: Live = { id: ++ids, back: "", end: 0, inputs: [], openedAt: at() };
@@ -474,6 +511,7 @@ async function run(name: string, sc: Scenario): Promise<Record<string, unknown>>
     newTerm: async () => ({ key: "" }),
     remove: () => undefined,
     move: () => undefined,
+    rename: async (key, title) => void world.renames.push([key, title]),
     moveOptions: () => [],
     sort: () => undefined,
     pending: () => 0,

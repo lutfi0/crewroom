@@ -20,6 +20,7 @@ export interface Settings {
   companyName?: string;
   notify: boolean;
   updates: boolean;
+  autoTitles?: boolean;
   onboarded: boolean;
   connected: boolean;
   seen: Record<string, string>;
@@ -179,6 +180,7 @@ export interface Api {
   remoteSetPin: Fn<[string], RemoteInfo>;
   updateInstall: Fn<[]>;
   updateCheck: Fn<[], { version: string | null }>;
+  deskRename: Fn<[string, string], boolean>;
   openArchive: Fn<[]>;
   openObsidian: Fn<[]>;
   addMember: Fn<[string, string, string?], { id: string }>;
@@ -415,6 +417,7 @@ const desk = initDesk({
   openLink: (url) => void act(() => api.openLink(url)),
   folders: (memberId) => api.folders(memberId),
   remove: removeTalk,
+  rename: (key, title) => api.deskRename(key, title),
   move: (key, to) => {
     void act(() => api.moveSession(key, to)).then((r) => {
       if (r?.memberId && to === "new") openPerson(r.memberId);
@@ -1821,7 +1824,7 @@ function settingsHtml(): string {
   const look = s.appearance === "light" || s.appearance === "dark" ? s.appearance : "system";
   const phones = remoteInfo?.devices.length ?? 0;
   const phone = !remoteInfo ? "" : remoteInfo.config.enabled ? t("sumPhoneOn", { n: phones }) : t("sumOff");
-  const auto = (["autoPlace", "notify", "archive", "updates"] as const).filter((k) => s[k]).length;
+  const auto = (["autoPlace", "notify", "archive", "updates", "autoTitles"] as const).filter((k) => s[k]).length;
 
   const general = `<label class="field">${esc(t("setLanguage"))}<select data-set="uiLanguage">${choice("auto", s.uiLanguage, t("setLangAuto"))}${choice("tr", s.uiLanguage, "Türkçe")}${choice("en", s.uiLanguage, "English")}</select></label>
     <label class="field">${esc(t("setLook"))}<select data-set="appearance">${choice("system", look, looks.system)}${choice("light", look, looks.light)}${choice("dark", look, looks.dark)}</select></label>
@@ -1840,7 +1843,7 @@ function settingsHtml(): string {
 
   const manager = `${check("autoStart", t("setAutoStart"))}${more("manager", t("setAutoStartWhy"))}`;
   const remote = `<div id="remoteBox">${remoteHtml()}</div>${more("remote", t("remoteWhy"))}`;
-  const chores = `${check("autoPlace", t("setAuto"))}${check("notify", t("setNotify"))}${check("archive", t("setArchive"))}${check("updates", t("setUpdates"))}${updateCheckHtml()}`;
+  const chores = `${check("autoPlace", t("setAuto"))}${check("notify", t("setNotify"))}${check("archive", t("setArchive"))}${check("autoTitles", t("setAutoTitles"))}${check("updates", t("setUpdates"))}${updateCheckHtml()}`;
   const data = `<label class="field">${esc(t("setVaultPath"))}<input type="text" data-set="vaultPath" value="${esc(s.vaultPath ?? "")}" placeholder="${esc(t("setVaultDefault"))}" spellcheck="false"/></label>
     <div class="row"><button class="link" data-act="openObsidian">${esc(t("setOpenObsidian"))}</button><button class="link" data-act="openArchive">${esc(t("setOpenArchive"))}</button><button class="link" data-act="openData">${esc(t("setOpenData"))}</button></div>
     ${more("data", `${t("setVaultWhy")} ${t("setPrivacy")}`)}

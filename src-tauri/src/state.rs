@@ -42,6 +42,8 @@ pub struct Settings {
     pub notify: bool,
     /// Look for a newer Crewroom on GitHub now and then.
     pub updates: bool,
+    /// Name conversations again with the person's AI once their talk has gone on a while.
+    pub auto_titles: bool,
     /// "system" | "light" | "dark"
     pub appearance: String,
     pub theme: String,
@@ -70,6 +72,7 @@ impl Default for Settings {
             archive: true,
             notify: true,
             updates: true,
+            auto_titles: true,
             appearance: "system".into(),
             theme: "classic".into(),
             theme_custom: BTreeMap::new(),
@@ -158,7 +161,7 @@ pub fn apply_settings_patch(s: &mut Settings, patch: &Value, runner_names: &[Str
     if let Some(v) = str_of("aiTool").filter(|v| v.is_empty() || runner_names.iter().any(|r| r == v)) {
         s.ai_tool = v.into();
     }
-    for (k, slot) in [("autoPlace", &mut s.auto_place), ("autoStart", &mut s.auto_start), ("archive", &mut s.archive), ("notify", &mut s.notify), ("updates", &mut s.updates)] {
+    for (k, slot) in [("autoPlace", &mut s.auto_place), ("autoStart", &mut s.auto_start), ("archive", &mut s.archive), ("notify", &mut s.notify), ("updates", &mut s.updates), ("autoTitles", &mut s.auto_titles)] {
         if let Some(b) = patch.get(k).and_then(Value::as_bool) {
             *slot = b;
         }
@@ -318,6 +321,9 @@ pub fn office_last(all: &[OfficeData], office: &str, scanned: &Arc<Last>) -> Arc
 }
 
 /// Saves an office's crew in that office's own folder, whichever office is open by now.
+/// Set when an agent took a new name: its AI's agent folders are brought in step on the next push.
+pub static AGENTS_RENAMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn save_office_crew(root: &Path, inner: &mut Inner, office: &str, mut next: Crew) -> Result<(), String> {
     let all = offices::load_all(root);
     let data = all.iter().find(|o| o.office.id == office).ok_or("unknown-office")?;
@@ -330,6 +336,15 @@ pub fn save_office_crew(root: &Path, inner: &mut Inner, office: &str, mut next: 
     crewroom_core::staff::manage::dedupe(&mut next);
     if let Some(before) = if open { Some(&inner.crew) } else { data.crew.as_ref() } {
         offices::unique_ids(&all, office, before, &mut next);
+    }
+    // An agent renamed, or with a new role, goes by its new name in its AI (no two agents anywhere alike).
+    let taken: HashSet<String> = all.iter().filter(|o| o.office.id != office).filter_map(|o| o.crew.as_ref()).flat_map(|c| c.members.iter()).flat_map(|m| m.agent_names().into_iter().map(str::to_string).collect::<Vec<_>>()).collect();
+    let was: HashMap<String, String> = next.members.iter().map(|m| (m.id.clone(), m.agent_name().to_string())).collect();
+    if crewroom_core::staff::manage::fix_agent_names_besides(&mut next, &taken) {
+        for m in next.members.iter().filter(|m| was.get(&m.id).map(String::as_str) != Some(m.agent_name())) {
+            let _ = crewroom_core::staff::native::save_agent_files(&data.dir, m);
+        }
+        AGENTS_RENAMED.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     crewroom_core::store::save_crew(&data.dir, &next).map_err(|e| e.to_string())?;
     if open {

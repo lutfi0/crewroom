@@ -141,6 +141,7 @@ fn read_one(fs: &SafeFs, file: &Path, home: &str) -> Result<Session> {
     if !tokens_by_answer.is_empty() {
         s.tokens = Some(tokens_by_answer.values().sum());
     }
+    s.named = custom_title.is_some();
     s.title = custom_title.or(ai_title).or(summary);
     if s.workspace_roots.is_empty() {
         if let Some(c) = &s.cwd {

@@ -6,6 +6,7 @@ mod connect;
 mod away;
 mod engine;
 mod offices;
+mod naming;
 mod previews;
 mod talks;
 mod remote;
@@ -206,6 +207,7 @@ fn main() {
             commands::session_open,
             commands::desk_list,
             commands::desk_read,
+            commands::desk_rename,
             commands::desk_picture,
             commands::desk_reveal,
             commands::term_open,

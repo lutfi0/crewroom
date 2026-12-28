@@ -91,6 +91,8 @@ export interface DeskDeps {
   remove(key: string): void;
   /** Hands the conversation to another member, a new one, or nobody. */
   move(key: string, to: string): void;
+  /** Names the conversation in Crewroom; an empty name gives it back its own. */
+  rename?(key: string, title: string): Promise<unknown>;
   /** Who the conversation can be handed to: members that take its tool, without its current owner. */
   moveOptions(key: string, current?: string): { id: string; name: string; role: string }[];
   /** Sorts the conversations that belong to nobody into jobs. */
@@ -375,6 +377,9 @@ export function initDesk(d: DeskDeps): Desk {
   let popped = new Set<string>();
   /** The conversation whose "more" menu is open. */
   let menuFor: string | undefined;
+  /** The conversation being named by hand, and what has been typed so far. */
+  let renaming: string | undefined;
+  let renameText = "";
   /** The conversation whose list of touched files is open. */
   let filesFor: string | undefined;
   /** When a question on a tool's screen was answered from the chat, by key: it stays hidden until the tool prints again. */
@@ -773,7 +778,11 @@ export function initDesk(d: DeskDeps): Desk {
     const views = blocked(r) ? "" : `<span class="views" title="${esc(t("deskModeHint"))}">${tab("chat", t("deskChat"), !term)}${tab("term", t("deskTerminal"), term)}</span>`;
     // The menus float over the conversation under the actions, so opening one moves nothing.
     const pop = menuFor === r.key ? menuHtml(r) : moveFor === r.key ? moveChooserHtml(r) : filesFor === r.key ? filesHtml(files) : "";
-    return `<div class="desk-title"><h2 title="${esc(r.title)}">${esc(r.isNew ? t("deskNew") : r.title || t("deskUntitled"))}</h2>${views}</div>
+    const title =
+      renaming === r.key
+        ? `<form class="desk-rename" data-form="rename"><input id="deskRename" maxlength="60" value="${esc(renameText)}" placeholder="${esc(t("deskRenameHint"))}" aria-label="${esc(t("deskRename"))}"/><button type="submit" class="hbtn">${esc(t("save"))}</button><button type="button" class="hbtn" data-act="rename-cancel">${esc(t("rulesCancel"))}</button></form>`
+        : `<h2 title="${esc(r.title)}">${esc(r.isNew ? t("deskNew") : r.title || t("deskUntitled"))}</h2>`;
+    return `<div class="desk-title">${title}${views}</div>
       <div class="desk-meta"><span class="desk-bits">${bits.filter(Boolean).join("")}</span><span class="desk-acts">${acts.join("")}${pop}</span></div>${limitHtml(m, r)}`;
   }
 
@@ -784,6 +793,7 @@ export function initDesk(d: DeskDeps): Desk {
     return `<div class="chooser desk-menu" role="menu">${[
       // Carrying on outside Crewroom, in a terminal of the system's own. One running here is closed first.
       !blocked(r) && !r.key.startsWith("new:") ? item("outside", t(WINDOWS ? "deskOutsideWin" : "deskOutside"), t("deskOutsideHint", { tool: toolName(r.tool) })) : "",
+      d.rename ? item("rename", t("deskRename"), t("deskRenameHint")) : "",
       item("pin", pins.has(r.key) ? t("deskUnpin") : t("deskPin"), t("deskPinnedHint")),
       item("move", t("deskMoveTo"), t("whose")),
       here ? item("stop", t("deskStop"), t("deskStopHint")) : "",
@@ -1079,6 +1089,12 @@ export function initDesk(d: DeskDeps): Desk {
       headEl.innerHTML = head;
       headEl.hidden = !head;
       paint(headEl);
+      // Drawn again while being typed into: the typing goes on where it was.
+      const inp = renaming ? headEl.querySelector<HTMLInputElement>("#deskRename") : null;
+      if (inp) {
+        inp.focus();
+        inp.setSelectionRange(inp.value.length, inp.value.length);
+      }
     }
     const foot = footHtml(r);
     if (foot !== last.foot) {
@@ -1670,6 +1686,14 @@ export function initDesk(d: DeskDeps): Desk {
       case "pin":
         menuFor = undefined;
         return togglePin(openKey);
+      case "rename":
+        menuFor = undefined;
+        renaming = openKey;
+        renameText = rowOf(openKey)?.title ?? "";
+        return renderMain();
+      case "rename-cancel":
+        renaming = undefined;
+        return renderMain();
       case "files":
         filesFor = filesFor === openKey ? undefined : openKey;
         return renderMain();
@@ -1733,6 +1757,29 @@ export function initDesk(d: DeskDeps): Desk {
   footEl.addEventListener("input", (e) => {
     const el = e.target as HTMLTextAreaElement;
     if (el.id === "deskInput" && openKey) drafts.set(openKey, el.value);
+  });
+  headEl.addEventListener("input", (e) => {
+    if ((e.target as HTMLElement).id === "deskRename") renameText = (e.target as HTMLInputElement).value;
+  });
+  headEl.addEventListener("keydown", (e) => {
+    if ((e.target as HTMLElement).id === "deskRename" && e.key === "Escape") {
+      e.preventDefault();
+      renaming = undefined;
+      renderMain();
+    }
+  });
+  headEl.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const key = renaming;
+    if (!key || !d.rename) return;
+    const title = renameText.trim();
+    renaming = undefined;
+    // Shown at once; the app keeps it, or says why not.
+    const r = rowOf(key);
+    if (r && title) r.title = title;
+    renderMain();
+    renderList();
+    void d.rename(key, title).catch((err) => d.toast(d.explain(err)));
   });
   footEl.addEventListener("keydown", (e) => {
     if ((e.target as HTMLElement).id !== "deskInput" || e.key !== "Enter" || e.shiftKey || e.isComposing || !openKey) return;

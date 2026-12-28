@@ -66,6 +66,9 @@ const RESEND_EVERY: Duration = Duration::from_secs(60);
 
 /// Sends the current View to the window when it changed (and to CREWROOM_DEBUG_VIEW, a test aid).
 pub fn push(app: &AppHandle) {
+    if crate::state::AGENTS_RENAMED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        sync_agents(app);
+    }
     let v = view_now(app);
     if !worth_sending(&v.to_string()) {
         return;
@@ -124,6 +127,11 @@ pub fn snapshot_of(app: &AppHandle, office: &str) -> (Crew, Option<Arc<Last>>, V
 /// The data folder of the office a member works in.
 pub fn dir_of_member(app: &AppHandle, id: &str) -> PathBuf {
     office_dir(&st(app).dir, &office_of_member(app, id))
+}
+
+/// Every name the agents of the other offices go by, so no two agents anywhere share one.
+pub fn agent_names_besides(app: &AppHandle, office: &str) -> std::collections::HashSet<String> {
+    offices_now(app).into_iter().filter(|o| o.office.id != office).filter_map(|o| o.crew).flat_map(|c| c.members).flat_map(|m| m.agent_names().into_iter().map(str::to_string).collect::<Vec<_>>()).collect()
 }
 
 /// Everyone in every office that can be read.
@@ -327,6 +335,9 @@ fn init(app: &AppHandle) {
         // Conversations deleted with an earlier version: forget what was still kept of them.
         crewroom_core::staff::manage::dedupe(&mut next);
         crewroom_core::staff::manage::fix_renamed(&mut next);
+        // Each agent goes by its name and role in its AI, and no two agents in any office share a name.
+        let taken = agent_names_besides(app, &o.office.id);
+        crewroom_core::staff::manage::fix_agent_names_besides(&mut next, &taken);
         crewroom_core::staff::manage::strip_hidden(&mut next);
         if next != crew {
             let mut g = s.lock();
@@ -358,10 +369,11 @@ pub fn refresh(app: &AppHandle) {
 fn refresh_inner(app: &AppHandle) {
     let s = st(app);
     let opts = ScanOptions { home: None, ignore_cwds: vec![default_work_dir(&s.dir).to_string_lossy().into_owned()] };
-    let r = {
+    let mut r = {
         let mut cache = s.cache.lock().unwrap_or_else(|e| e.into_inner());
         scan(&opts, &mut cache)
     };
+    crate::naming::apply(&s.dir, &mut r.sessions);
     {
         let mut g = s.lock();
         let g = &mut *g;
@@ -371,6 +383,7 @@ fn refresh_inner(app: &AppHandle) {
         g.scanned = Some(scanned);
     }
     notify_changes(app);
+    crate::naming::tick(app);
     crate::commands::sync_jobs(app);
     crate::away::tick(app);
     push(app);

@@ -10,6 +10,7 @@ pub mod offices;
 pub mod staff;
 pub mod store;
 pub mod talk;
+pub mod titles;
 pub mod model;
 pub mod paths;
 pub mod readers;

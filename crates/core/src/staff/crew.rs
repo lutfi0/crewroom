@@ -121,6 +121,53 @@ impl CrewMember {
         }
     }
 
+    /// The name this member's agent goes by in its AI: its name and role, kept up to date as they
+    /// change (see `manage::fix_agent_names`). Agents made before that go by their id.
+    pub fn agent_name(&self) -> &str {
+        self.extra.get("agentName").and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or(&self.id)
+    }
+
+    /// Every name this member's agent has gone by, the current one first: conversations started
+    /// under an earlier name still belong to it.
+    pub fn agent_names(&self) -> Vec<&str> {
+        let mut out = vec![self.agent_name(), self.id.as_str()];
+        for n in self.extra.get("agentNamesBefore").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        }
+        out.dedup();
+        out
+    }
+
+    /// Whether a tool's record of an agent name means this member's agent.
+    pub fn goes_by(&self, agent: &str) -> bool {
+        self.agent_names().contains(&agent)
+    }
+
+    /// Gives the agent a new name and remembers the one it had.
+    pub fn set_agent_name(&mut self, name: &str) {
+        let was = self.agent_name().to_string();
+        if was == name {
+            return;
+        }
+        let mut before: Vec<Value> = self.extra.get("agentNamesBefore").and_then(Value::as_array).cloned().unwrap_or_default();
+        if was != self.id && !before.iter().any(|v| v.as_str() == Some(&was)) {
+            before.push(Value::String(was));
+        }
+        before.retain(|v| v.as_str() != Some(name));
+        if before.is_empty() {
+            self.extra.remove("agentNamesBefore");
+        } else {
+            self.extra.insert("agentNamesBefore".into(), Value::Array(before));
+        }
+        if name == self.id {
+            self.extra.remove("agentName");
+        } else {
+            self.extra.insert("agentName".into(), Value::String(name.to_string()));
+        }
+    }
+
     pub fn set_work_folders(&mut self, folders: &[String]) {
         if folders.is_empty() {
             self.extra.remove("workFolders");

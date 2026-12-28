@@ -73,6 +73,7 @@ const api = {
   remoteSetPin: call("remote_set_pin", ["pin"]),
   updateInstall: call("update_install"),
   updateCheck: call("update_check"),
+  deskRename: call("desk_rename", ["key", "title"]),
   openArchive: call("open_archive"),
   openObsidian: call("open_obsidian"),
   addMember: call("member_add", ["name", "role", "folder"]),
