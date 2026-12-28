@@ -45,3 +45,6 @@ Thumbs.db
 
 # Built by the desk scenarios (ui: npm test)
 ui/test/out/
+
+# Planning notes of AI tools and their plugins
+docs/superpowers/
