@@ -639,13 +639,16 @@ fn new_uuid() -> String {
 /// with their brief), or for nobody yet. Returns the terminal and the key it is listed under.
 #[tauri::command]
 pub async fn term_new(app: AppHandle, member: Option<String>, tool: String, cols: u16, rows: u16, cwd: Option<String>) -> CmdResult {
-    run(app, move |app| new_term(app, member, tool, cols, rows, cwd, None)).await
+    // The window joins the terminal right away and says its real size then: the tool starts at that size.
+    run(app, move |app| new_term(app, member, tool, cols, rows, cwd, None, true)).await
 }
 
 /// Starts a new conversation in a terminal here: for a member (in their own AI tool when `tool` is
 /// empty) or for nobody yet. `prompt` is its first message, for a job; a tool that cannot be handed
-/// one errors with `no-prompt:<tool>`.
-pub(crate) fn new_term(app: &AppHandle, member: Option<String>, tool: String, cols: u16, rows: u16, cwd: Option<String>, prompt: Option<String>) -> CmdResult {
+/// one errors with `no-prompt:<tool>`. `when_shown` leaves the tool to start when a window joins its
+/// terminal, at that window's size.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn new_term(app: &AppHandle, member: Option<String>, tool: String, cols: u16, rows: u16, cwd: Option<String>, prompt: Option<String>, when_shown: bool) -> CmdResult {
     {
         let office = member.as_deref().filter(|id| !id.is_empty()).map_or_else(|| current_office(app), |id| office_of_member(app, id));
         let (crew, last, tools) = snapshot_of(app, &office);
@@ -736,7 +739,12 @@ pub(crate) fn new_term(app: &AppHandle, member: Option<String>, tool: String, co
             cwd: path_str(&dir),
             placeholder: key.starts_with("new:"),
         };
-        let mut opened = crate::term::open_as(app, &key, &line, &dir, cols, rows, Some(new))?;
+        let mut opened = if when_shown {
+            crate::term::start_when_shown(&key, &line, &dir, new)?;
+            json!({ "fresh": true, "replay": "", "end": 0 })
+        } else {
+            crate::term::open_as(app, &key, &line, &dir, cols, rows, Some(new))?
+        };
         if let Some(text) = &paste {
             let _ = app.clipboard().write_text(text.clone());
         }
@@ -858,7 +866,7 @@ pub(crate) fn start_job(app: &AppHandle, id: &str, cols: u16, rows: u16, unatten
     };
     let file = jobs::write_task_file(&dir, &j, &manager, &worker).map_err(es)?;
     let prompt = jobs::job_prompt(&manager, &path_str(&file));
-    let opened = new_term(app, Some(j.to.clone()), tool, cols, rows, j.folder.clone(), Some(prompt)).map_err(&failed)?;
+    let opened = new_term(app, Some(j.to.clone()), tool, cols, rows, j.folder.clone(), Some(prompt), false).map_err(&failed)?;
     jobs::advance(&dir, id, &[JobState::Asked], JobState::Running, opened["key"].as_str(), None).map_err(es)?;
     if let Some(key) = opened["key"].as_str().filter(|_| unattended) {
         crate::term::set_unattended(key);

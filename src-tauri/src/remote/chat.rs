@@ -348,7 +348,7 @@ pub(crate) fn deliver(app: &AppHandle, m: &CrewMember, text: &str, new_talk: boo
             (k, true)
         }
         None => {
-            let started = crate::commands::new_term(app, Some(m.id.clone()), tool_for(app, m)?, COLS, ROWS, None, None)?;
+            let started = crate::commands::new_term(app, Some(m.id.clone()), tool_for(app, m)?, COLS, ROWS, None, None, false)?;
             (started["key"].as_str().ok_or("no-key")?.to_string(), true)
         }
     };

@@ -10,7 +10,7 @@ use portable_pty::{native_pty_system, Child, ChildKiller, CommandBuilder, Master
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{AppHandle, Emitter};
 
@@ -178,7 +178,34 @@ fn snapshot(back: &Mutex<Back>, fresh: bool) -> Value {
 
 /// Whether a terminal is open for this conversation.
 pub fn is_open(key: &str) -> bool {
-    lock(terms()).contains_key(key)
+    lock(terms()).contains_key(key) || lock(waiting()).contains_key(key)
+}
+
+/// A new conversation's tool that starts once a window shows its terminal.
+struct Waiting {
+    line: String,
+    cwd: PathBuf,
+    new: NewTalk,
+}
+
+/// New conversations started from a window wait here for it to say how big their terminal is.
+/// A tool started at a guessed size and resized a moment later can leave part of its first screen
+/// behind (Codex's welcome picture), so it is started at the size it will be shown at.
+fn waiting() -> &'static Mutex<HashMap<String, Waiting>> {
+    static W: OnceLock<Mutex<HashMap<String, Waiting>>> = OnceLock::new();
+    W.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Keeps a new conversation's tool until a window joins its terminal (`open` starts it then).
+pub fn start_when_shown(key: &str, command_line: &str, cwd: &Path, new: NewTalk) -> Result<(), String> {
+    if !is_safe_command(command_line) {
+        return Err("Refusing to run a command with shell control characters.".into());
+    }
+    if lock(terms()).contains_key(key) {
+        return Ok(());
+    }
+    lock(waiting()).insert(key.to_string(), Waiting { line: command_line.to_string(), cwd: cwd.to_path_buf(), new });
+    Ok(())
 }
 
 /// The conversations that have a terminal open.
@@ -214,7 +241,9 @@ fn start(command_line: &str, cwd: &Path, cols: u16, rows: u16) -> Result<(Box<dy
 
 /// The terminals started for conversations that were new, by key.
 pub fn new_talks() -> Vec<(String, NewTalk)> {
-    lock(terms()).iter().filter_map(|(k, t)| t.new.clone().map(|n| (k.clone(), n))).collect()
+    let mut out: Vec<(String, NewTalk)> = lock(terms()).iter().filter_map(|(k, t)| t.new.clone().map(|n| (k.clone(), n))).collect();
+    out.extend(lock(waiting()).iter().map(|(k, w)| (k.clone(), w.new.clone())));
+    out
 }
 
 /// Gives a new conversation's terminal its real key, once the tool has written the conversation.
@@ -273,6 +302,15 @@ pub fn open_as(app: &AppHandle, key: &str, command_line: &str, cwd: &Path, cols:
         // A window is joining: it answers for the screen from now on.
         lock(&t.shown).unattended = false;
         return Ok(snapshot(&t.back, false));
+    }
+    // A new conversation that waited for a window to say its size starts now, at that size.
+    let kept = lock(waiting()).remove(key);
+    let (command_line, cwd, new) = match &kept {
+        Some(w) => (w.line.as_str(), w.cwd.as_path(), Some(w.new.clone())),
+        None => (command_line, cwd, new),
+    };
+    if command_line.trim().is_empty() {
+        return Err("gone".into());
     }
     if !is_safe_command(command_line) {
         return Err("Refusing to run a command with shell control characters.".into());
@@ -368,6 +406,7 @@ pub fn resize(key: &str, cols: u16, rows: u16) -> Result<(), String> {
 
 /// Stops the tool and closes its terminal. The conversation itself stays in the tool's history.
 pub fn close(key: &str) {
+    lock(waiting()).remove(key);
     if let Some(mut t) = lock(terms()).remove(key) {
         let _ = t.killer.kill();
     }
@@ -403,6 +442,23 @@ mod tests {
         remember(&mut b, &"ş".repeat(KEEP_BYTES));
         assert_eq!(b.end, 2 * KEEP_BYTES as u64);
         assert!(b.text.len() <= KEEP_BYTES && b.text.chars().all(|c| c == 'ş'));
+    }
+
+    #[test]
+    fn a_new_conversation_waits_for_its_window_and_is_listed_meanwhile() {
+        let new = NewTalk { tool: "codex".into(), member: None, at: 1, cwd: "C:/x".into(), placeholder: true };
+        let key = "new:codex:test-waits";
+        assert!(start_when_shown(key, "codex | evil", Path::new("."), new.clone()).is_err());
+        assert!(!is_open(key));
+        start_when_shown(key, "codex", Path::new("."), new).unwrap();
+        // Listed as a new conversation open here, though its tool has not started.
+        assert!(is_open(key));
+        assert!(new_talks().iter().any(|(k, n)| k == key && n.placeholder));
+        assert!(!lock(terms()).contains_key(key));
+        // Closed before any window showed it: nothing is left.
+        close(key);
+        assert!(!is_open(key));
+        assert!(!new_talks().iter().any(|(k, _)| k == key));
     }
 
     #[test]
